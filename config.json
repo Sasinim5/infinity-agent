@@ -15,7 +15,8 @@
     "ambiguityMargin": 0.03,
     "newTopicThreshold": null,
     "llmFallback": true,
-    "topK": 3
+    "topK": 3,
+    "mode": "off"
   },
   "context": {
     "historyTokenBudget": 24000,
