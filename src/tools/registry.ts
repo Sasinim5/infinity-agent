@@ -1,0 +1,1304 @@
+import { constants as fsConstants } from "node:fs";
+import {
+  access,
+  mkdir,
+  readdir,
+  readFile,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { platform } from "node:os";
+import { spawn } from "node:child_process";
+import type { ChatToolDefinition, JsonSchema } from "../model/port";
+import type { SearchConfig } from "../config";
+import type { MemoryService } from "../memory/service";
+import type { KbService } from "../kb/service";
+import type { TopicTodoItem } from "../topics/topics";
+import { redactSecrets } from "../util/redact";
+import { WebClient } from "./web";
+
+type JsonRecord = Record<string, unknown>;
+
+export interface ToolCallRequest {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface ToolCallResult {
+  ok: boolean;
+  output: string;
+  durationMs: number;
+  isError: boolean;
+}
+
+export interface ToolTraceEvent {
+  name: string;
+  summary: string;
+  ok: boolean;
+  chars: number;
+}
+
+export type ConfirmDecision = "yes" | "no" | "always";
+
+export interface ToolRegistryOptions {
+  cwd: string;
+  maxOutputChars: number;
+  allowOutsideCwd: boolean;
+  autoApprove: string[];
+  search: SearchConfig;
+  confirm: (tool: string, summary: string) => Promise<ConfirmDecision>;
+  memoryService?: MemoryService;
+  kbService?: KbService;
+  onWebPageFetched?: (url: string, text: string) => void;
+  onSpawnTask?: (prompt: string) => Promise<string>;
+  onTodoRead?: () => TopicTodoItem[];
+  onTodoWrite?: (todos: TopicTodoItem[]) => void;
+  allowedTools?: string[];
+  denyPermissionPrompts?: boolean;
+  onSnapshotFile?: (input: {
+    sessionId: string;
+    topicId: string;
+    userMessageId: number | null;
+    path: string;
+    content: string | null;
+  }) => Promise<void> | void;
+}
+
+interface ToolContext {
+  cwd: string;
+}
+
+interface ToolTurnContext {
+  sessionId: string;
+  topicId: string;
+  userMessageId: number | null;
+  sessionCwd: string;
+  userMessage: string;
+  userRememberIntent: boolean;
+}
+
+interface ToolDefinition {
+  schema: ChatToolDefinition;
+  requiresPermission: boolean;
+  run: (args: JsonRecord, ctx: ToolContext) => Promise<string>;
+}
+
+const MAX_GREP_RESULTS = 200;
+const MAX_GREP_BYTES = 2 * 1024 * 1024;
+const DEFAULT_READ_LIMIT = 400;
+
+function isObject(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null;
+}
+
+function truncateOutput(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const truncated = text.slice(0, maxChars);
+  return `${truncated}\n[truncated ${text.length - maxChars} chars]`;
+}
+
+function toHash(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function normalizeEol(value: string): string {
+  return value.replace(/\r\n/g, "\n");
+}
+
+function parseLineNumberAt(content: string, index: number): number {
+  const prefix = content.slice(0, index);
+  return prefix.split("\n").length;
+}
+
+function summarizeArgs(args: JsonRecord): string {
+  const keys = Object.keys(args);
+  if (keys.length === 0) {
+    return "(no args)";
+  }
+  const items = keys.slice(0, 3).map((key) => {
+    const value = args[key];
+    if (typeof value === "string") {
+      return `${key}=${value.length > 40 ? `${value.slice(0, 40)}...` : value}`;
+    }
+    return `${key}=${String(value)}`;
+  });
+  if (keys.length > 3) {
+    items.push(`+${keys.length - 3} more`);
+  }
+  return items.join(", ");
+}
+
+function renderNumberedLines(lines: string[], startLine: number): string {
+  return lines
+    .map((line, idx) => `${String(startLine + idx).padStart(4, " ")}| ${line}`)
+    .join("\n");
+}
+
+function matchesGlob(pathname: string, pattern: string | null): boolean {
+  if (!pattern) {
+    return true;
+  }
+  const glob = new Bun.Glob(pattern);
+  return glob.match(pathname);
+}
+
+export class ToolRegistry {
+  private cwd: string;
+  private readonly allowOutsideCwd: boolean;
+  private readonly maxOutputChars: number;
+  private readonly confirm: ToolRegistryOptions["confirm"];
+  private readonly autoApproved = new Set<string>();
+  private readonly sessionApproved = new Set<string>();
+  private readonly readHashes = new Map<string, string>();
+  private readonly tools = new Map<string, ToolDefinition>();
+  private readonly memoryService?: MemoryService;
+  private readonly kbService?: KbService;
+  private readonly onSpawnTask?: (prompt: string) => Promise<string>;
+  private readonly onTodoRead?: () => TopicTodoItem[];
+  private readonly onTodoWrite?: (todos: TopicTodoItem[]) => void;
+  private readonly allowedTools: Set<string> | null;
+  private readonly denyPermissionPrompts: boolean;
+  private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
+  private readonly webClient: WebClient;
+  private turnContext: ToolTurnContext | null = null;
+  private externalToolObserved = false;
+  private snapshotPaths = new Set<string>();
+
+  constructor(options: ToolRegistryOptions) {
+    this.cwd = options.cwd;
+    this.allowOutsideCwd = options.allowOutsideCwd;
+    this.maxOutputChars = options.maxOutputChars;
+    this.confirm = options.confirm;
+    this.memoryService = options.memoryService;
+    this.kbService = options.kbService;
+    this.onSpawnTask = options.onSpawnTask;
+    this.onTodoRead = options.onTodoRead;
+    this.onTodoWrite = options.onTodoWrite;
+    this.allowedTools = Array.isArray(options.allowedTools)
+      ? new Set(options.allowedTools)
+      : null;
+    this.denyPermissionPrompts = options.denyPermissionPrompts === true;
+    this.onSnapshotFile = options.onSnapshotFile;
+    this.webClient = new WebClient({
+      config: options.search,
+      maxOutputChars: options.maxOutputChars,
+      onWebPageFetched: options.onWebPageFetched,
+    });
+    for (const name of options.autoApprove) {
+      this.autoApproved.add(name);
+    }
+    if (options.search.autoApprove) {
+      this.autoApproved.add("web_search");
+      this.autoApproved.add("web_fetch");
+    }
+    this.autoApproved.add("memory_search");
+    this.autoApproved.add("memory_save");
+    this.autoApproved.add("memory_forget");
+    this.autoApproved.add("todo_read");
+    this.autoApproved.add("todo_write");
+    this.registerBuiltins();
+  }
+
+  setTurnContext(context: ToolTurnContext | null): void {
+    this.turnContext = context;
+    this.externalToolObserved = false;
+    this.snapshotPaths = new Set<string>();
+  }
+
+  setCwd(cwd: string): void {
+    this.cwd = cwd;
+  }
+
+  getSchemas(): ChatToolDefinition[] {
+    return [...this.tools.values()].map((tool) => tool.schema);
+  }
+
+  async run(
+    request: ToolCallRequest,
+    onTrace?: (event: ToolTraceEvent) => void,
+  ): Promise<ToolCallResult> {
+    const started = Date.now();
+    const tool = this.tools.get(request.name);
+    if (!tool) {
+      const output = `unknown tool: ${request.name}`;
+      onTrace?.({
+        name: request.name,
+        summary: "(unknown)",
+        ok: false,
+        chars: output.length,
+      });
+      return {
+        ok: false,
+        output,
+        durationMs: Date.now() - started,
+        isError: true,
+      };
+    }
+    if (this.allowedTools && !this.allowedTools.has(request.name)) {
+      const output = `tool disabled in this context: ${request.name}`;
+      onTrace?.({
+        name: request.name,
+        summary: "(disabled)",
+        ok: false,
+        chars: output.length,
+      });
+      return {
+        ok: false,
+        output,
+        durationMs: Date.now() - started,
+        isError: true,
+      };
+    }
+
+    let parsedArgs: JsonRecord = {};
+    try {
+      if (request.arguments.trim()) {
+        const parsed = JSON.parse(request.arguments);
+        if (!isObject(parsed)) {
+          throw new Error("arguments must be a JSON object");
+        }
+        parsedArgs = parsed;
+      }
+    } catch (error) {
+      const output = `invalid arguments JSON: ${error instanceof Error ? error.message : String(error)}`;
+      onTrace?.({
+        name: request.name,
+        summary: "(invalid arguments)",
+        ok: false,
+        chars: output.length,
+      });
+      return {
+        ok: false,
+        output,
+        durationMs: Date.now() - started,
+        isError: true,
+      };
+    }
+
+    const validationError = this.validate(tool.schema.function.parameters, parsedArgs);
+    if (validationError) {
+      const output = `invalid arguments: ${validationError}`;
+      onTrace?.({
+        name: request.name,
+        summary: summarizeArgs(parsedArgs),
+        ok: false,
+        chars: output.length,
+      });
+      return {
+        ok: false,
+        output,
+        durationMs: Date.now() - started,
+        isError: true,
+      };
+    }
+
+    const summary = summarizeArgs(parsedArgs);
+    if (
+      tool.requiresPermission &&
+      !this.autoApproved.has(request.name) &&
+      !this.sessionApproved.has(request.name)
+    ) {
+      if (this.denyPermissionPrompts) {
+        const output = `tool denied in non-interactive context: ${request.name}`;
+        onTrace?.({
+          name: request.name,
+          summary,
+          ok: false,
+          chars: output.length,
+        });
+        return {
+          ok: false,
+          output,
+          durationMs: Date.now() - started,
+          isError: true,
+        };
+      }
+      const decision = await this.confirm(request.name, summary);
+      if (decision === "no") {
+        const output = "user denied";
+        onTrace?.({
+          name: request.name,
+          summary,
+          ok: false,
+          chars: output.length,
+        });
+        return {
+          ok: false,
+          output,
+          durationMs: Date.now() - started,
+          isError: true,
+        };
+      }
+      if (decision === "always") {
+        this.sessionApproved.add(request.name);
+      }
+    }
+
+    try {
+      const rawOutput = await tool.run(parsedArgs, { cwd: this.cwd });
+      let output = truncateOutput(rawOutput, this.maxOutputChars);
+      if (request.name === "edit_file" || request.name === "write_file") {
+        const path = this.readString(parsedArgs, "path");
+        if (path && this.memoryService) {
+          const notes = this.memoryService.getConfirmedDecisionNotesForPath(path);
+          if (notes.length > 0) {
+            output += `\nNote: confirmed decisions related to this file:\n${notes
+              .map((note) => `- ${note}`)
+              .join("\n")}`;
+          }
+        }
+      }
+      if (!request.name.startsWith("memory_")) {
+        this.externalToolObserved = true;
+      }
+      onTrace?.({
+        name: request.name,
+        summary,
+        ok: true,
+        chars: output.length,
+      });
+      return {
+        ok: true,
+        output,
+        durationMs: Date.now() - started,
+        isError: false,
+      };
+    } catch (error) {
+      const rawOutput = error instanceof Error ? error.message : String(error);
+      const output = truncateOutput(rawOutput, this.maxOutputChars);
+      onTrace?.({
+        name: request.name,
+        summary,
+        ok: false,
+        chars: output.length,
+      });
+      return {
+        ok: false,
+        output,
+        durationMs: Date.now() - started,
+        isError: true,
+      };
+    }
+  }
+
+  private registerBuiltins(): void {
+    this.registerMemoryTools();
+    this.registerKbTools();
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "web_fetch",
+          description: "Fetch and clean web page text",
+          parameters: {
+            type: "object",
+            properties: {
+              url: { type: "string" },
+            },
+            required: ["url"],
+          },
+        },
+      },
+      requiresPermission: true,
+      run: async (args) => {
+        const url = this.readString(args, "url");
+        if (!url) {
+          throw new Error("url is required");
+        }
+        return this.webClient.webFetch(url);
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "web_search",
+          description: "Search the web and return top results",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              limit: { type: "integer" },
+            },
+            required: ["query"],
+          },
+        },
+      },
+      requiresPermission: true,
+      run: async (args) => {
+        const query = this.readString(args, "query");
+        if (!query) {
+          throw new Error("query is required");
+        }
+        const limit = this.readInteger(args, "limit") ?? 5;
+        const results = await this.webClient.webSearch(query, limit);
+        if (results.length === 0) {
+          return "(no web results)";
+        }
+        return results
+          .map((item, index) => `${index + 1}. ${item.title}\n${item.url}\n${item.snippet}`)
+          .join("\n\n");
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "read_file",
+          description: "Read a file with line numbers",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              offset: { type: "integer" },
+              limit: { type: "integer" },
+            },
+            required: ["path"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const absolutePath = this.resolvePath(this.readString(args, "path"));
+        const content = await readFile(absolutePath, "utf8");
+        this.readHashes.set(absolutePath, toHash(content));
+        const lines = content.split(/\r?\n/);
+        const offset = Math.max(1, this.readInteger(args, "offset") ?? 1);
+        const limit = Math.max(1, this.readInteger(args, "limit") ?? DEFAULT_READ_LIMIT);
+        const start = Math.min(offset - 1, lines.length);
+        const end = Math.min(start + limit, lines.length);
+        const shown = lines.slice(start, end);
+        const numbered = renderNumberedLines(shown, start + 1);
+        return `${numbered}\n\n[lines ${start + 1}-${end} of ${lines.length}]`;
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "list_dir",
+          description: "List entries in a directory",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+            },
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const basePath = this.resolvePath(this.readString(args, "path") ?? ".");
+        const entries = await readdir(basePath, { withFileTypes: true });
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        return entries
+          .map((entry) => `${entry.isDirectory() ? "d" : "f"} ${entry.name}`)
+          .join("\n");
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "glob",
+          description: "Find files by glob pattern",
+          parameters: {
+            type: "object",
+            properties: {
+              pattern: { type: "string" },
+              path: { type: "string" },
+            },
+            required: ["pattern"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const pattern = this.readString(args, "pattern");
+        if (!pattern) {
+          throw new Error("pattern is required");
+        }
+        const basePath = this.resolvePath(this.readString(args, "path") ?? ".");
+        const glob = new Bun.Glob(pattern);
+        const results: string[] = [];
+        for await (const match of glob.scan({ cwd: basePath })) {
+          results.push(match);
+        }
+        results.sort((a, b) => a.localeCompare(b));
+        return results.join("\n");
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "grep",
+          description: "Search files for regex matches",
+          parameters: {
+            type: "object",
+            properties: {
+              pattern: { type: "string" },
+              path: { type: "string" },
+              glob: { type: "string" },
+            },
+            required: ["pattern"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const pattern = this.readString(args, "pattern");
+        if (!pattern) {
+          throw new Error("pattern is required");
+        }
+        const basePath = this.resolvePath(this.readString(args, "path") ?? ".");
+        const globPattern = this.readString(args, "glob") ?? null;
+        const regex = new RegExp(pattern);
+        const results: string[] = [];
+        const skipDirs = new Set(["node_modules", ".git", "data"]);
+
+        const walk = async (dirPath: string): Promise<void> => {
+          if (results.length >= MAX_GREP_RESULTS) {
+            return;
+          }
+          const entries = await readdir(dirPath, { withFileTypes: true });
+          for (const entry of entries) {
+            if (results.length >= MAX_GREP_RESULTS) {
+              return;
+            }
+            const absolutePath = resolve(dirPath, entry.name);
+            if (entry.isDirectory()) {
+              if (skipDirs.has(entry.name)) {
+                continue;
+              }
+              await walk(absolutePath);
+              continue;
+            }
+            if (!entry.isFile()) {
+              continue;
+            }
+            const relPath = relative(basePath, absolutePath).replace(/\\/g, "/");
+            if (!matchesGlob(relPath, globPattern)) {
+              continue;
+            }
+            const fileStat = await stat(absolutePath);
+            if (fileStat.size > MAX_GREP_BYTES) {
+              continue;
+            }
+            const sample = await readFile(absolutePath);
+            const probe = sample.subarray(0, Math.min(1024, sample.byteLength));
+            if (probe.includes(0)) {
+              continue;
+            }
+            const text = sample.toString("utf8");
+            const lines = text.split(/\r?\n/);
+            for (let idx = 0; idx < lines.length; idx += 1) {
+              if (regex.test(lines[idx])) {
+                results.push(`${relPath}:${idx + 1}: ${lines[idx]}`);
+                if (results.length >= MAX_GREP_RESULTS) {
+                  return;
+                }
+              }
+              regex.lastIndex = 0;
+            }
+          }
+        };
+
+        await walk(basePath);
+        return results.length === 0
+          ? "(no matches)"
+          : `${results.join("\n")}\n[${results.length} matches capped at ${MAX_GREP_RESULTS}]`;
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "edit_file",
+          description: "Edit a file by exact string replacement",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              old_string: { type: "string" },
+              new_string: { type: "string" },
+            },
+            required: ["path", "old_string", "new_string"],
+          },
+        },
+      },
+      requiresPermission: true,
+      run: async (args) => {
+        const absolutePath = this.resolvePath(this.readString(args, "path"));
+        const oldString = this.readString(args, "old_string");
+        const newString = this.readString(args, "new_string");
+        if (typeof oldString !== "string" || typeof newString !== "string") {
+          throw new Error("old_string and new_string are required");
+        }
+
+        const original = await readFile(absolutePath, "utf8");
+        this.ensureOptimisticLock(absolutePath, original);
+        await this.ensureWritableFile(absolutePath);
+        await this.captureSnapshotIfNeeded(absolutePath, original);
+
+        const normalizedSource = normalizeEol(original);
+        const normalizedOld = normalizeEol(oldString);
+        const normalizedNew = normalizeEol(newString);
+
+        const matches: number[] = [];
+        let searchFrom = 0;
+        while (true) {
+          const found = normalizedSource.indexOf(normalizedOld, searchFrom);
+          if (found < 0) {
+            break;
+          }
+          matches.push(found);
+          searchFrom = found + normalizedOld.length;
+        }
+
+        if (matches.length !== 1) {
+          const lineNumbers = matches.map((idx) => parseLineNumberAt(normalizedSource, idx));
+          if (matches.length === 0) {
+            throw new Error("exact unique match required, found 0 matches at lines (none)");
+          }
+          throw new Error(
+            `exact unique match required, found ${matches.length} matches at lines ${lineNumbers.join(", ")}`,
+          );
+        }
+
+        const replaced = normalizedSource.replace(normalizedOld, normalizedNew);
+        const keepCrlf = original.includes("\r\n");
+        const nextContent = keepCrlf ? replaced.replace(/\n/g, "\r\n") : replaced;
+        await writeFile(absolutePath, nextContent, "utf8");
+        this.readHashes.set(absolutePath, toHash(nextContent));
+        return `edited ${this.displayPath(absolutePath)}`;
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "write_file",
+          description: "Write a file (create or overwrite)",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              content: { type: "string" },
+            },
+            required: ["path", "content"],
+          },
+        },
+      },
+      requiresPermission: true,
+      run: async (args) => {
+        const absolutePath = this.resolvePath(this.readString(args, "path"));
+        const content = this.readString(args, "content");
+        if (typeof content !== "string") {
+          throw new Error("content is required");
+        }
+        const exists = await this.exists(absolutePath);
+        if (exists) {
+          const current = await readFile(absolutePath, "utf8");
+          const known = this.readHashes.get(absolutePath);
+          if (!known) {
+            throw new Error("file exists and was not read in this session; read it first");
+          }
+          if (known !== toHash(current)) {
+            throw new Error("file changed since you read it, re-read first");
+          }
+          await this.ensureWritableFile(absolutePath);
+          await this.captureSnapshotIfNeeded(absolutePath, current);
+        } else {
+          await this.captureSnapshotIfNeeded(absolutePath, null);
+          await mkdir(dirname(absolutePath), { recursive: true });
+        }
+        await writeFile(absolutePath, content, "utf8");
+        this.readHashes.set(absolutePath, toHash(content));
+        return `wrote ${this.displayPath(absolutePath)} (${content.length} chars)`;
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "shell",
+          description: "Run a shell command in the session cwd",
+          parameters: {
+            type: "object",
+            properties: {
+              command: { type: "string" },
+              timeoutSec: { type: "integer" },
+            },
+            required: ["command"],
+          },
+        },
+      },
+      requiresPermission: true,
+      run: async (args, ctx) => {
+        const command = this.readString(args, "command");
+        if (!command) {
+          throw new Error("command is required");
+        }
+        const timeoutSec = this.readInteger(args, "timeoutSec") ?? 120;
+        const result = await this.runShell(command, timeoutSec, ctx.cwd);
+        return [
+          `exit_code: ${result.exitCode}`,
+          "stdout:",
+          result.stdout || "(empty)",
+          "stderr:",
+          result.stderr || "(empty)",
+        ].join("\n");
+      },
+    });
+    if (this.onSpawnTask) {
+      this.register({
+        schema: {
+          type: "function",
+          function: {
+            name: "spawn_task",
+            description: "Spawn a background task with its own topic",
+            parameters: {
+              type: "object",
+              properties: {
+                prompt: { type: "string" },
+              },
+              required: ["prompt"],
+            },
+          },
+        },
+        requiresPermission: true,
+        run: async (args) => {
+          const prompt = this.readString(args, "prompt");
+          if (!prompt) {
+            throw new Error("prompt is required");
+          }
+          return this.onSpawnTask!(prompt);
+        },
+      });
+    }
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "todo_read",
+          description: "Read the current topic todo list",
+          parameters: {
+            type: "object",
+            properties: {},
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async () => {
+        if (!this.onTodoRead) {
+          return "[]";
+        }
+        return JSON.stringify(this.onTodoRead());
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "todo_write",
+          description: "Replace the current topic todo list",
+          parameters: {
+            type: "object",
+            properties: {
+              todos: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    content: { type: "string" },
+                    status: { type: "string", enum: ["pending", "in_progress", "done"] },
+                  },
+                  required: ["content", "status"],
+                },
+              },
+            },
+            required: ["todos"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        if (!this.onTodoWrite) {
+          return "(todo unavailable)";
+        }
+        const rawTodos = args.todos;
+        if (!Array.isArray(rawTodos)) {
+          throw new Error("todos must be an array");
+        }
+        const todos: TopicTodoItem[] = rawTodos
+          .filter(
+            (item): item is { content: string; status: "pending" | "in_progress" | "done" } =>
+              typeof item === "object" &&
+              item !== null &&
+              typeof (item as Record<string, unknown>).content === "string" &&
+              ((item as Record<string, unknown>).status === "pending" ||
+                (item as Record<string, unknown>).status === "in_progress" ||
+                (item as Record<string, unknown>).status === "done"),
+          )
+          .map((item) => ({
+            content: item.content,
+            status: item.status,
+          }));
+        this.onTodoWrite(todos);
+        return `saved ${todos.length} todos`;
+      },
+    });
+  }
+
+  private registerMemoryTools(): void {
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "memory_search",
+          description: "Search memory chunks and facts",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              scope: { type: "string", enum: ["user", "project", "topic"] },
+              limit: { type: "integer" },
+            },
+            required: ["query"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        if (!this.memoryService || !this.turnContext) {
+          return "(memory unavailable)";
+        }
+        const query = this.readString(args, "query");
+        if (!query) {
+          throw new Error("query is required");
+        }
+        const scope = this.readString(args, "scope");
+        const limit = this.readInteger(args, "limit") ?? 8;
+        const injected = await this.memoryService.buildInjection({
+          sessionId: "",
+          topic: {
+            id: this.turnContext.topicId,
+            session_id: "",
+            title: "",
+            card_json: "",
+            todos_json: null,
+            vector: null,
+            vector_model: null,
+            created_at: "",
+            last_active_at: "",
+            status: "active",
+            working_state: null,
+          },
+          userMessage: query,
+          limit,
+        });
+        const filtered =
+          scope === "topic"
+            ? injected.items.filter((item) => item.topicId === this.turnContext?.topicId)
+            : scope === "user"
+              ? injected.items.filter((item) => item.kind === "fact" && item.scope === "user")
+              : scope === "project"
+                ? injected.items.filter((item) => item.kind === "chunk" || item.scope === "project")
+                : injected.items;
+        if (filtered.length === 0) {
+          return "(no memory matches)";
+        }
+        return filtered
+          .slice(0, limit)
+          .map((item) => `${item.kind}#${item.id} score=${item.score.toFixed(3)} ${item.text}`)
+          .join("\n");
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "memory_save",
+          description:
+            "Save a fact/correction/preference/decision to long-term memory. Choose scope deliberately: conclusions, decisions and corrections the user states as generally valid should be 'project' (visible in every topic of this working directory), global user preferences 'user'; use 'topic' only for details that matter solely within the current topic.",
+          parameters: {
+            type: "object",
+            properties: {
+              type: {
+                type: "string",
+                enum: ["correction", "preference", "decision", "fact"],
+                description:
+                  "correction = user corrected the agent; preference = user preference; decision = a decision the user confirmed; fact = general conclusion or knowledge",
+              },
+              content: { type: "string", description: "Self-contained fact text" },
+              scope: {
+                type: "string",
+                enum: ["user", "project", "topic"],
+                description:
+                  "Visibility: 'user' = all sessions; 'project' = all topics in this working directory; 'topic' = current topic only (default). Prefer 'project' for stated conclusions/decisions/corrections unless clearly topic-specific.",
+              },
+              related_files: {
+                type: "array",
+                items: { type: "string" },
+              },
+              supersedes_id: { type: "integer" },
+            },
+            required: ["type", "content"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        if (!this.memoryService || !this.turnContext) {
+          return "(memory unavailable)";
+        }
+        const type = this.readString(args, "type") as
+          | "correction"
+          | "preference"
+          | "decision"
+          | "fact"
+          | undefined;
+        const content = this.readString(args, "content");
+        if (!type || !content) {
+          throw new Error("type and content are required");
+        }
+        const scope = this.readString(args, "scope") as "user" | "project" | "topic" | undefined;
+        const relatedFilesRaw = args.related_files;
+        const relatedFiles = Array.isArray(relatedFilesRaw)
+          ? relatedFilesRaw.filter((v): v is string => typeof v === "string")
+          : [];
+        const supersedesId = this.readInteger(args, "supersedes_id");
+        const saved = this.memoryService.saveFact({
+          type,
+          content: redactSecrets(content),
+          topicId: this.turnContext.topicId,
+          sessionCwd: this.turnContext.sessionCwd,
+          scope,
+          relatedFiles,
+          supersedesId,
+          source: "agent_saved",
+          userRememberIntent: this.turnContext.userRememberIntent,
+          disallowAutoConfirm: this.externalToolObserved,
+          evidence: this.turnContext.userMessage,
+        });
+        return `saved fact #${saved.id} (${saved.status})`;
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "memory_forget",
+          description: "Invalidate a memory fact by id",
+          parameters: {
+            type: "object",
+            properties: {
+              id: { type: "integer" },
+            },
+            required: ["id"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        if (!this.memoryService) {
+          return "(memory unavailable)";
+        }
+        const id = this.readInteger(args, "id");
+        if (!id) {
+          throw new Error("id is required");
+        }
+        this.memoryService.forgetFact(id);
+        return `forgot fact #${id}`;
+      },
+    });
+  }
+
+  private registerKbTools(): void {
+    if (!this.kbService) {
+      return;
+    }
+    this.autoApproved.add("kb_search");
+    this.autoApproved.add("kb_read");
+    this.autoApproved.add("kb_outline");
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "kb_search",
+          description: "Search the local knowledge base",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              domain: { type: "string" },
+              limit: { type: "integer" },
+            },
+            required: ["query"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const query = this.readString(args, "query");
+        if (!query) {
+          throw new Error("query is required");
+        }
+        const domain = this.readString(args, "domain");
+        const limit = this.readInteger(args, "limit") ?? 8;
+        return this.kbService!.search({
+          query,
+          domain,
+          limit,
+          topicId: this.turnContext?.topicId,
+        });
+      },
+    });
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "kb_read",
+          description: "Read a knowledge base node by id",
+          parameters: {
+            type: "object",
+            properties: {
+              node_id: { type: "integer" },
+            },
+            required: ["node_id"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const id = this.readInteger(args, "node_id");
+        if (!id) {
+          throw new Error("node_id is required");
+        }
+        return this.kbService!.readNode(id);
+      },
+    });
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "kb_outline",
+          description: "Read outline nodes for a domain",
+          parameters: {
+            type: "object",
+            properties: {
+              domain: { type: "string" },
+            },
+            required: ["domain"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const domain = this.readString(args, "domain");
+        if (!domain) {
+          throw new Error("domain is required");
+        }
+        return this.kbService!.outlineTree(domain);
+      },
+    });
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "kb_ingest",
+          description: "Ingest local path or URL into the knowledge base",
+          parameters: {
+            type: "object",
+            properties: {
+              path_or_url: { type: "string" },
+              domain: { type: "string" },
+            },
+            required: ["path_or_url"],
+          },
+        },
+      },
+      requiresPermission: true,
+      run: async (args) => {
+        const target = this.readString(args, "path_or_url");
+        if (!target) {
+          throw new Error("path_or_url is required");
+        }
+        const domain = this.readString(args, "domain");
+        return this.kbService!.ingestPathOrUrl(target, domain);
+      },
+    });
+  }
+
+  private register(tool: ToolDefinition): void {
+    this.tools.set(tool.schema.function.name, tool);
+  }
+
+  private validate(schema: JsonSchema, args: JsonRecord): string | null {
+    if (schema.type && schema.type !== "object") {
+      return null;
+    }
+    const required = schema.required ?? [];
+    for (const key of required) {
+      if (!(key in args)) {
+        return `missing required parameter "${key}"`;
+      }
+    }
+    const properties = schema.properties ?? {};
+    for (const [key, value] of Object.entries(args)) {
+      const shape = properties[key];
+      if (!shape?.type) {
+        continue;
+      }
+      if (shape.type === "string" && typeof value !== "string") {
+        return `parameter "${key}" must be string`;
+      }
+      if (shape.type === "number" && typeof value !== "number") {
+        return `parameter "${key}" must be number`;
+      }
+      if (
+        shape.type === "integer" &&
+        (typeof value !== "number" || !Number.isInteger(value))
+      ) {
+        return `parameter "${key}" must be integer`;
+      }
+    }
+    return null;
+  }
+
+  private readString(args: JsonRecord, key: string): string | undefined {
+    const value = args[key];
+    return typeof value === "string" ? value : undefined;
+  }
+
+  private readInteger(args: JsonRecord, key: string): number | undefined {
+    const value = args[key];
+    return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+  }
+
+  private resolvePath(pathInput: string | undefined): string {
+    const cwd = this.cwd;
+    const resolved = resolve(cwd, pathInput ?? ".");
+    if (this.allowOutsideCwd) {
+      return resolved;
+    }
+    const rel = relative(cwd, resolved);
+    const outside = rel.startsWith("..") || isAbsolute(rel);
+    if (outside) {
+      throw new Error("path is outside cwd");
+    }
+    return resolved;
+  }
+
+  private displayPath(absolutePath: string): string {
+    return relative(this.cwd, absolutePath) || ".";
+  }
+
+  private ensureOptimisticLock(absolutePath: string, current: string): void {
+    const expected = this.readHashes.get(absolutePath);
+    if (expected && expected !== toHash(current)) {
+      throw new Error("file changed since you read it, re-read first");
+    }
+  }
+
+  private async ensureWritableFile(absolutePath: string): Promise<void> {
+    try {
+      await access(absolutePath, fsConstants.W_OK);
+    } catch {
+      throw new Error(
+        `file is read-only; run "p4 edit ${this.displayPath(absolutePath)}" first`,
+      );
+    }
+  }
+
+  private async exists(pathValue: string): Promise<boolean> {
+    try {
+      await stat(pathValue);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async runShell(
+    command: string,
+    timeoutSec: number,
+    cwd: string,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const isWin = platform() === "win32";
+    const executable = isWin ? "powershell" : "bash";
+    const args = isWin
+      ? ["-NoProfile", "-Command", command]
+      : ["-lc", command];
+    const child = spawn(executable, args, {
+      cwd,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += chunk.toString();
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += chunk.toString();
+    });
+
+    const timeoutMs = Math.max(1, timeoutSec) * 1000;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      setTimeout(() => child.kill("SIGKILL"), 1500);
+    }, timeoutMs);
+
+    const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
+      child.on("error", rejectExit);
+      child.on("close", (code) => resolveExit(code ?? -1));
+    }).finally(() => clearTimeout(timer));
+
+    if (timedOut) {
+      stderr += `\n[timeout after ${timeoutSec}s]`;
+    }
+    return { exitCode, stdout, stderr };
+  }
+
+  private async captureSnapshotIfNeeded(
+    absolutePath: string,
+    current: string | null,
+  ): Promise<void> {
+    if (!this.turnContext || !this.onSnapshotFile) {
+      return;
+    }
+    const path = this.displayPath(absolutePath);
+    if (this.snapshotPaths.has(path)) {
+      return;
+    }
+    this.snapshotPaths.add(path);
+    await this.onSnapshotFile({
+      sessionId: this.turnContext.sessionId,
+      topicId: this.turnContext.topicId,
+      userMessageId: this.turnContext.userMessageId,
+      path,
+      content: current,
+    });
+  }
+}

@@ -1,0 +1,863 @@
+import type { MemoryConfig } from "../config";
+import type { AgentStore, MessageRow, TopicRow } from "../store/db";
+import type { VectorStore } from "./vectors";
+import { estimateTokens } from "../util/tokens";
+import { redactSecrets } from "../util/redact";
+import { tokenizeHybrid, toFtsOrQuery, toHybridSearchText, toLikePatterns } from "../util/text";
+
+type FactType = "correction" | "preference" | "decision" | "fact";
+type FactScope = "user" | "project" | "topic";
+type FactStatus = "proposed" | "confirmed";
+type FactSource = "user_stated" | "agent_saved" | "extracted";
+
+export interface MemoryItem {
+  id: number;
+  kind: "chunk" | "fact";
+  text: string;
+  score: number;
+  createdAt: string;
+  topicId: string | null;
+  scope?: FactScope;
+  status?: FactStatus;
+  type?: FactType;
+  source?: FactSource;
+  cwd?: string;
+}
+
+export interface MemoryInjectionResult {
+  injectedBlock: string;
+  confirmedBlock: string;
+  items: MemoryItem[];
+  conflictCheckCount: number;
+  injectedCount: number;
+  tokenEstimate: number;
+}
+
+export interface LastInjectionDebug {
+  query: string;
+  items: Array<{
+    id: number;
+    kind: "chunk" | "fact";
+    score: number;
+    tokens: number;
+  }>;
+  conflictCheckCount: number;
+  tokenEstimate: number;
+}
+
+export interface MemorySaveInput {
+  type: FactType;
+  content: string;
+  topicId: string;
+  sessionCwd: string;
+  scope?: FactScope;
+  relatedFiles?: string[];
+  source?: FactSource;
+  supersedesId?: number;
+  userRememberIntent?: boolean;
+  disallowAutoConfirm?: boolean;
+  evidence?: string;
+}
+
+const CONFIRMATION_PHRASES = [
+  "就这样定了",
+  "就这么定",
+  "确定了",
+  "定了",
+  "confirmed",
+  "let's go with",
+  "decided",
+];
+
+const REMEMBER_PHRASES = ["记住", "remember", "以后都", "不要再", "别再"];
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function normalizeLower(value: string): string {
+  return value.toLowerCase().trim();
+}
+
+function parseScope(
+  scope: FactScope | undefined,
+  topicId: string,
+  cwd: string,
+): { scope: FactScope; scopeKey: string } {
+  const resolved = scope ?? "topic";
+  if (resolved === "user") {
+    return { scope: "user", scopeKey: "" };
+  }
+  if (resolved === "project") {
+    return { scope: "project", scopeKey: cwd };
+  }
+  return { scope: "topic", scopeKey: topicId };
+}
+
+function relativeTimeText(iso: string): string {
+  const then = Date.parse(iso);
+  if (!Number.isFinite(then)) {
+    return "unknown time";
+  }
+  const diffMs = Math.max(0, Date.now() - then);
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  const week = 7 * day;
+  if (diffMs < hour) {
+    const mins = Math.max(1, Math.floor(diffMs / minute));
+    return `${mins} min ago`;
+  }
+  if (diffMs < day) {
+    return `${Math.floor(diffMs / hour)} h ago`;
+  }
+  if (diffMs < week) {
+    return `${Math.floor(diffMs / day)} days ago`;
+  }
+  return `${Math.floor(diffMs / week)} weeks ago`;
+}
+
+function splitLongText(text: string, limit = 2000): string[] {
+  if (text.length <= limit) {
+    return [text];
+  }
+  const parts: string[] = [];
+  for (let start = 0; start < text.length; start += limit) {
+    parts.push(text.slice(start, start + limit));
+  }
+  return parts;
+}
+
+function computeOverlapBoost(queryTokens: string[], text: string): number {
+  if (queryTokens.length === 0) {
+    return 1;
+  }
+  const tokenSet = new Set(tokenizeHybrid(text));
+  let overlap = 0;
+  for (const token of queryTokens) {
+    if (tokenSet.has(token)) {
+      overlap += 1;
+    }
+  }
+  return 1 + 0.3 * (overlap / queryTokens.length);
+}
+
+function resolveTimeWindowDays(query: string): number | null {
+  const q = normalizeLower(query);
+  if (q.includes("今天") || q.includes("today")) {
+    return 1;
+  }
+  if (q.includes("昨天") || q.includes("yesterday")) {
+    return 2;
+  }
+  if (q.includes("上周") || q.includes("last week")) {
+    return 7;
+  }
+  if (q.includes("上次")) {
+    return 14;
+  }
+  return null;
+}
+
+function recencyDecay(createdAt: string): number {
+  const ts = Date.parse(createdAt);
+  if (!Number.isFinite(ts)) {
+    return 1;
+  }
+  const days = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
+  const halfLife = 30;
+  return Math.pow(0.5, days / halfLife);
+}
+
+function timeWindowBoost(createdAt: string, windowDays: number | null): number {
+  if (!windowDays) {
+    return 0;
+  }
+  const ts = Date.parse(createdAt);
+  if (!Number.isFinite(ts)) {
+    return 0;
+  }
+  const daysDiff = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
+  const ratio = Math.max(0, 1 - daysDiff / windowDays);
+  return 0.4 * ratio;
+}
+
+function normalizeBm25<T extends { bm25: number }>(rows: T[]): Array<T & { bm25Norm: number }> {
+  if (rows.length === 0) {
+    return [];
+  }
+  const values = rows.map((row) => row.bm25);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const range = max - min;
+  return rows.map((row) => ({
+    ...row,
+    bm25Norm: range <= 1e-9 ? 1 : (max - row.bm25) / range,
+  }));
+}
+
+function hasPhrase(text: string, phrases: string[]): boolean {
+  const lower = normalizeLower(text);
+  return phrases.some((phrase) => lower.includes(phrase.toLowerCase()));
+}
+
+export class MemoryService {
+  private readonly store: AgentStore;
+  private readonly config: MemoryConfig;
+  private readonly vectorStore: VectorStore | null;
+
+  constructor(store: AgentStore, config: MemoryConfig, vectorStore?: VectorStore | null) {
+    this.store = store;
+    this.config = config;
+    this.vectorStore = vectorStore ?? null;
+  }
+
+  hasConfirmationPhrase(text: string): boolean {
+    return hasPhrase(text, CONFIRMATION_PHRASES);
+  }
+
+  hasRememberPhrase(text: string): boolean {
+    return hasPhrase(text, REMEMBER_PHRASES);
+  }
+
+  insertExchangeChunk(input: {
+    sessionId: string;
+    topicId: string;
+    userMessageId: number;
+    assistantMessageId: number | null;
+    userText: string;
+    assistantText: string;
+    cwd: string;
+  }): void {
+    const user = redactSecrets(input.userText);
+    const assistant = redactSecrets(input.assistantText);
+    const exchangeText = `user: ${user}\nassistant: ${assistant}`;
+    const totalLen = user.length + assistant.length;
+    const ts = nowIso();
+    const db = this.store.db;
+    db.transaction(() => {
+      if (totalLen < 40) {
+        const last = db
+          .query(
+            "SELECT id, text FROM chunks WHERE topic_id = ?1 ORDER BY id DESC LIMIT 1",
+          )
+          .get(input.topicId) as { id: number; text: string } | null;
+        if (last) {
+          const merged = `${last.text}\n\n${exchangeText}`;
+          db.query("UPDATE chunks SET text = ?1 WHERE id = ?2").run(merged, last.id);
+          db.query("DELETE FROM chunks_fts WHERE rowid = ?1").run(last.id);
+          db.query("INSERT INTO chunks_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
+            last.id,
+            toHybridSearchText(merged),
+          );
+          return;
+        }
+      }
+
+      const parts = splitLongText(exchangeText, 2000);
+      for (const part of parts) {
+        db.query(
+          `INSERT INTO chunks(session_id, topic_id, user_message_id, assistant_message_id, text, created_at, cwd)
+           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+        ).run(
+          input.sessionId,
+          input.topicId,
+          input.userMessageId,
+          input.assistantMessageId,
+          part,
+          ts,
+          input.cwd,
+        );
+        const row = db.query("SELECT last_insert_rowid() as id").get() as { id: number };
+        db.query("INSERT INTO chunks_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
+          row.id,
+          toHybridSearchText(part),
+        );
+        if (this.vectorStore?.enabled) {
+          this.vectorStore.enqueueChunk(row.id, part);
+        }
+      }
+    })();
+  }
+
+  saveFact(input: MemorySaveInput): { id: number; status: FactStatus } {
+    const cleanedContent = redactSecrets(input.content.trim());
+    if (!cleanedContent) {
+      throw new Error("content is empty");
+    }
+    const source: FactSource = input.source ?? "agent_saved";
+    const parsedScope = parseScope(input.scope, input.topicId, input.sessionCwd);
+    const shouldConfirmFromRemember =
+      input.userRememberIntent &&
+      !input.disallowAutoConfirm &&
+      (input.type === "preference" || input.type === "correction");
+    const status: FactStatus =
+      input.type === "decision" ? "proposed" : shouldConfirmFromRemember ? "confirmed" : "proposed";
+    const relatedFiles = (input.relatedFiles ?? []).map((file) => redactSecrets(file));
+    const evidence = redactSecrets(input.evidence ?? "");
+    const createdAt = nowIso();
+    const db = this.store.db;
+    let insertedId = 0;
+    db.transaction(() => {
+      if (input.supersedesId && status === "confirmed" && input.type === "decision") {
+        db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(
+          createdAt,
+          input.supersedesId,
+        );
+      }
+      db.query(
+        `INSERT INTO facts(
+            scope, scope_key, type, content, status, source, evidence, topic_id, related_files,
+            valid_from, valid_to, supersedes_id, use_count, last_used_at, created_at
+          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, 0, NULL, ?12)`,
+      ).run(
+        parsedScope.scope,
+        parsedScope.scopeKey,
+        input.type,
+        cleanedContent,
+        status,
+        source,
+        evidence,
+        input.topicId,
+        JSON.stringify(relatedFiles),
+        createdAt,
+        input.supersedesId ?? null,
+        createdAt,
+      );
+      const row = db.query("SELECT last_insert_rowid() as id").get() as { id: number };
+      insertedId = row.id;
+      db.query("INSERT INTO facts_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
+        insertedId,
+        toHybridSearchText(cleanedContent),
+      );
+      if (this.vectorStore?.enabled) {
+        this.vectorStore.enqueueFact(insertedId, cleanedContent);
+      }
+    })();
+    return { id: insertedId, status };
+  }
+
+  forgetFact(id: number): void {
+    const ts = nowIso();
+    const db = this.store.db;
+    db.transaction(() => {
+      db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(ts, id);
+      db.query("INSERT INTO tombstones(kind, ref_id, created_at) VALUES('fact', ?1, ?2)").run(id, ts);
+    })();
+  }
+
+  confirmFact(id: number): void {
+    const ts = nowIso();
+    const db = this.store.db;
+    db.transaction(() => {
+      const current = db
+        .query("SELECT supersedes_id, type FROM facts WHERE id = ?1 LIMIT 1")
+        .get(id) as { supersedes_id: number | null; type: string } | null;
+      db.query("UPDATE facts SET status = 'confirmed' WHERE id = ?1 AND valid_to IS NULL").run(id);
+      if (current?.type === "decision" && current.supersedes_id) {
+        db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(
+          ts,
+          current.supersedes_id,
+        );
+      }
+    })();
+  }
+
+  confirmLatestProposedDecision(topicId: string, explicitId?: number): number | null {
+    const db = this.store.db;
+    if (explicitId) {
+      db.query(
+        "UPDATE facts SET status = 'confirmed' WHERE id = ?1 AND type = 'decision' AND status = 'proposed' AND valid_to IS NULL",
+      ).run(explicitId);
+      const row = db
+        .query("SELECT changes() as c")
+        .get() as { c: number };
+      return row.c > 0 ? explicitId : null;
+    }
+    const latest = db
+      .query(
+        "SELECT id FROM facts WHERE topic_id = ?1 AND type = 'decision' AND status = 'proposed' AND valid_to IS NULL ORDER BY id DESC LIMIT 1",
+      )
+      .get(topicId) as { id: number } | null;
+    if (!latest) {
+      return null;
+    }
+    this.confirmFact(latest.id);
+    return latest.id;
+  }
+
+  confirmRecentTopicProposedDecisions(topicId: string, topicMessages: MessageRow[]): number {
+    const lastThreeUser = topicMessages.filter((msg) => msg.role === "user").slice(-3);
+    if (lastThreeUser.length === 0) {
+      return 0;
+    }
+    const oldestTs = lastThreeUser[0].created_at;
+    this.store.db
+      .query(
+        "UPDATE facts SET status = 'confirmed' WHERE topic_id = ?1 AND type = 'decision' AND status = 'proposed' AND created_at >= ?2 AND valid_to IS NULL",
+      )
+      .run(topicId, oldestTs);
+    const row = this.store.db
+      .query("SELECT changes() as c")
+      .get() as { c: number };
+    return row.c ?? 0;
+  }
+
+  listFacts(topicId: string, query?: string, limit = 20): Array<{
+    id: number;
+    type: string;
+    status: string;
+    scope: string;
+    createdAt: string;
+    content: string;
+  }> {
+    const cleanedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    if (!query || !query.trim()) {
+      return this.store.db
+        .query(
+          `SELECT id, type, status, scope, created_at as createdAt, content
+           FROM facts
+           WHERE valid_to IS NULL AND (topic_id = ?1 OR scope = 'user' OR (scope = 'project' AND scope_key = ?2))
+           ORDER BY id DESC
+           LIMIT ?3`,
+        )
+        .all(topicId, this.store.getSessionCwd(), cleanedLimit) as Array<{
+        id: number;
+        type: string;
+        status: string;
+        scope: string;
+        createdAt: string;
+        content: string;
+      }>;
+    }
+    const ftsQuery = toFtsOrQuery(query);
+    if (!ftsQuery) {
+      return [];
+    }
+    return this.store.db
+      .query(
+        `SELECT f.id, f.type, f.status, f.scope, f.created_at as createdAt, f.content
+         FROM facts_fts fx
+         JOIN facts f ON f.id = fx.rowid
+         LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+         WHERE facts_fts MATCH ?1
+           AND f.valid_to IS NULL
+           AND t.id IS NULL
+           AND (f.topic_id = ?2 OR f.scope = 'user' OR (f.scope = 'project' AND f.scope_key = ?3))
+         ORDER BY bm25(facts_fts) ASC
+         LIMIT ?4`,
+      )
+      .all(ftsQuery, topicId, this.store.getSessionCwd(), cleanedLimit) as Array<{
+      id: number;
+      type: string;
+      status: string;
+      scope: string;
+      createdAt: string;
+      content: string;
+    }>;
+  }
+
+  async buildInjection(input: {
+    sessionId: string;
+    topic: TopicRow;
+    userMessage: string;
+    previousUserMessage?: string | null;
+    limit?: number;
+    excludeChunkIds?: number[];
+  }): Promise<MemoryInjectionResult> {
+    const queryText =
+      input.userMessage.length < 12 && input.previousUserMessage
+        ? `${input.previousUserMessage}\n${input.userMessage}`
+        : input.userMessage;
+    const scopeCwd = this.store.getSessionCwd();
+    const ftsQuery = toFtsOrQuery(queryText);
+    // Queries with no FTS-searchable terms (e.g. "1+1=3", "4.6.1") fall back
+    // to substring matching so numeric/symbol content stays retrievable.
+    const likePatterns = ftsQuery ? [] : toLikePatterns(queryText);
+    if (!ftsQuery && likePatterns.length === 0) {
+      return {
+        injectedBlock: "",
+        confirmedBlock: "",
+        items: [],
+        conflictCheckCount: 0,
+        injectedCount: 0,
+        tokenEstimate: 0,
+      };
+    }
+    const queryTokens = tokenizeHybrid(queryText);
+    const windowDays = resolveTimeWindowDays(queryText);
+    const maxRows = Math.max(1, Math.min(80, input.limit ?? 24));
+    const excludeIds = input.excludeChunkIds ?? [];
+    const excludeSet = new Set(excludeIds);
+
+    type ChunkRow = {
+      id: number;
+      text: string;
+      created_at: string;
+      topic_id: string;
+      cwd: string;
+      bm25: number;
+    };
+    let rawChunkRows: ChunkRow[];
+    if (ftsQuery) {
+      rawChunkRows = this.store.db
+        .query(
+          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, bm25(chunks_fts) as bm25
+           FROM chunks_fts
+           JOIN chunks c ON c.id = chunks_fts.rowid
+           LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
+           WHERE chunks_fts MATCH ?1 AND t.id IS NULL
+           ORDER BY bm25(chunks_fts) ASC
+           LIMIT ?2`,
+        )
+        .all(ftsQuery, maxRows) as ChunkRow[];
+    } else {
+      const likeWhere = likePatterns
+        .map((_, i) => `c.text LIKE ?${i + 1} ESCAPE '\\'`)
+        .join(" OR ");
+      rawChunkRows = this.store.db
+        .query(
+          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, 0 as bm25
+           FROM chunks c
+           LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
+           WHERE t.id IS NULL AND (${likeWhere})
+           ORDER BY c.id DESC
+           LIMIT ?${likePatterns.length + 1}`,
+        )
+        .all(...likePatterns, maxRows) as ChunkRow[];
+    }
+
+    const filteredChunkRows = rawChunkRows.filter((row) => !excludeSet.has(row.id));
+    const chunkBm25Map = new Map<number, number>();
+    for (const row of normalizeBm25(filteredChunkRows)) {
+      chunkBm25Map.set(row.id, row.bm25Norm);
+    }
+
+    const chunkVectorScores = new Map<number, number>();
+    if (this.vectorStore?.enabled) {
+      const topVectors = await this.vectorStore.searchChunks(queryText, maxRows);
+      for (const row of topVectors) {
+        chunkVectorScores.set(row.id, row.score);
+      }
+    }
+
+    const chunkRowsById = new Map<number, (typeof filteredChunkRows)[number]>();
+    for (const row of filteredChunkRows) {
+      chunkRowsById.set(row.id, row);
+    }
+    for (const id of chunkVectorScores.keys()) {
+      if (chunkRowsById.has(id) || excludeSet.has(id)) {
+        continue;
+      }
+      const row = this.store.db
+        .query(
+          "SELECT id, text, created_at, topic_id, cwd FROM chunks WHERE id = ?1 LIMIT 1",
+        )
+        .get(id) as
+        | { id: number; text: string; created_at: string; topic_id: string; cwd: string }
+        | null;
+      if (row) {
+        chunkRowsById.set(id, { ...row, bm25: 0 });
+      }
+    }
+
+    const normalizedChunks = [...chunkRowsById.values()].map((row) => {
+      const overlapBoost = computeOverlapBoost(queryTokens, row.text);
+      const scopeBoost =
+        row.topic_id === input.topic.id ? 1.5 : row.cwd === scopeCwd ? 1.3 : 1;
+      const baseScore = this.vectorStore?.enabled
+        ? 0.6 * (chunkVectorScores.get(row.id) ?? 0) + 0.4 * (chunkBm25Map.get(row.id) ?? 0)
+        : chunkBm25Map.get(row.id) ?? 0;
+      const score =
+        baseScore * overlapBoost * scopeBoost * recencyDecay(row.created_at) +
+        timeWindowBoost(row.created_at, windowDays);
+      return {
+        id: row.id,
+        kind: "chunk" as const,
+        text: row.text,
+        score,
+        createdAt: row.created_at,
+        topicId: row.topic_id,
+        cwd: row.cwd,
+      };
+    });
+
+    type FactRow = {
+      id: number;
+      type: FactType;
+      content: string;
+      status: FactStatus;
+      source: FactSource;
+      scope: FactScope;
+      scope_key: string;
+      created_at: string;
+      topic_id: string | null;
+      bm25: number;
+    };
+    let factRows: FactRow[];
+    if (ftsQuery) {
+      factRows = this.store.db
+        .query(
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25
+           FROM facts_fts
+           JOIN facts f ON f.id = facts_fts.rowid
+           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           WHERE facts_fts MATCH ?1
+             AND f.valid_to IS NULL
+             AND t.id IS NULL
+             AND (
+               f.scope = 'user'
+               OR (f.scope = 'project' AND f.scope_key = ?2)
+               OR (f.scope = 'topic' AND f.scope_key = ?3)
+             )
+           ORDER BY bm25(facts_fts) ASC
+           LIMIT ?4`,
+        )
+        .all(ftsQuery, scopeCwd, input.topic.id, maxRows) as FactRow[];
+    } else {
+      const likeWhere = likePatterns
+        .map((_, i) => `f.content LIKE ?${i + 3} ESCAPE '\\'`)
+        .join(" OR ");
+      factRows = this.store.db
+        .query(
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25
+           FROM facts f
+           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           WHERE f.valid_to IS NULL
+             AND t.id IS NULL
+             AND (
+               f.scope = 'user'
+               OR (f.scope = 'project' AND f.scope_key = ?1)
+               OR (f.scope = 'topic' AND f.scope_key = ?2)
+             )
+             AND (${likeWhere})
+           ORDER BY f.id DESC
+           LIMIT ?${likePatterns.length + 3}`,
+        )
+        .all(scopeCwd, input.topic.id, ...likePatterns, maxRows) as FactRow[];
+    }
+
+    const factBm25Map = new Map<number, number>();
+    for (const row of normalizeBm25(factRows)) {
+      factBm25Map.set(row.id, row.bm25Norm);
+    }
+    const factVectorScores = new Map<number, number>();
+    if (this.vectorStore?.enabled) {
+      const topVectors = await this.vectorStore.searchFacts(queryText, maxRows);
+      for (const row of topVectors) {
+        factVectorScores.set(row.id, row.score);
+      }
+    }
+    const factRowsById = new Map<number, (typeof factRows)[number]>();
+    for (const row of factRows) {
+      factRowsById.set(row.id, row);
+    }
+    for (const id of factVectorScores.keys()) {
+      if (factRowsById.has(id)) {
+        continue;
+      }
+      const row = this.store.db
+        .query(
+          `SELECT id, type, content, status, source, scope, scope_key, created_at, topic_id
+           FROM facts WHERE id = ?1 AND valid_to IS NULL LIMIT 1`,
+        )
+        .get(id) as
+        | {
+            id: number;
+            type: FactType;
+            content: string;
+            status: FactStatus;
+            source: FactSource;
+            scope: FactScope;
+            scope_key: string;
+            created_at: string;
+            topic_id: string | null;
+          }
+        | null;
+      if (!row) {
+        continue;
+      }
+      if (
+        row.scope !== "user" &&
+        !(row.scope === "project" && row.scope_key === scopeCwd) &&
+        !(row.scope === "topic" && row.scope_key === input.topic.id)
+      ) {
+        continue;
+      }
+      factRowsById.set(id, { ...row, bm25: 0 });
+    }
+
+    const normalizedFacts = [...factRowsById.values()].map((row) => {
+      const overlapBoost = computeOverlapBoost(queryTokens, row.content);
+      const scopeBoost =
+        row.scope === "topic" && row.scope_key === input.topic.id
+          ? 1.5
+          : row.scope === "project" && row.scope_key === scopeCwd
+            ? 1.3
+            : 1;
+      const noDecay =
+        row.type === "decision" || row.type === "preference" || row.type === "correction";
+      const baseScore = this.vectorStore?.enabled
+        ? 0.6 * (factVectorScores.get(row.id) ?? 0) + 0.4 * (factBm25Map.get(row.id) ?? 0)
+        : factBm25Map.get(row.id) ?? 0;
+      const score =
+        baseScore * overlapBoost * scopeBoost * (noDecay ? 1 : recencyDecay(row.created_at)) +
+        timeWindowBoost(row.created_at, windowDays);
+      return {
+        id: row.id,
+        kind: "fact" as const,
+        text: row.content,
+        score,
+        createdAt: row.created_at,
+        topicId: row.topic_id,
+        scope: row.scope,
+        status: row.status,
+        type: row.type,
+        source: row.source,
+      };
+    });
+
+    const merged = [...normalizedChunks, ...normalizedFacts].sort((a, b) => b.score - a.score);
+    const items: MemoryItem[] = [];
+    let usedTokens = 0;
+    for (const row of merged) {
+      const estimate = estimateTokens(row.text);
+      if (usedTokens + estimate > this.config.injectTokenBudget) {
+        continue;
+      }
+      items.push(row);
+      usedTokens += estimate;
+    }
+
+    const confirmed = items.filter(
+      (item) =>
+        item.kind === "fact" &&
+        item.status === "confirmed" &&
+        (item.type === "decision" || item.type === "preference" || item.type === "correction"),
+    );
+
+    const injectedLines = items.map((item) => {
+      const topicText = item.topicId ? `topic "${item.topicId}"` : "global";
+      const sourceText =
+        item.kind === "fact"
+          ? `${item.type}/${item.status}/${item.source ?? "unknown"}`
+          : "exchange";
+      return `- [${relativeTimeText(item.createdAt)} · ${topicText} · ${sourceText}] ${item.text}`;
+    });
+
+    const confirmedLines = confirmed.map(
+      (item) => `- (${item.id}) ${item.text}`,
+    );
+    const injectedBlock =
+      injectedLines.length === 0
+        ? ""
+        : [
+            "Relevant memory retrieved for this request:",
+            ...injectedLines,
+          ].join("\n");
+    const confirmedBlock =
+      confirmedLines.length === 0
+        ? ""
+        : [
+            "Prior confirmed decisions relevant to this request:",
+            ...confirmedLines,
+            "If the user's request conflicts with any of these, still answer, and at the END of your answer add a short section `⚠ Possible conflict with earlier decisions:` listing each conflict and asking the user to confirm; do not mention it if there is no real conflict.",
+          ].join("\n");
+
+    if (items.length > 0) {
+      for (const item of items) {
+        if (item.kind === "fact") {
+          this.store.db
+            .query(
+              "UPDATE facts SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2",
+            )
+            .run(nowIso(), item.id);
+        }
+      }
+    }
+
+    return {
+      injectedBlock,
+      confirmedBlock,
+      items,
+      conflictCheckCount: confirmedLines.length,
+      injectedCount: items.length,
+      tokenEstimate: usedTokens,
+    };
+  }
+
+  async reindexVectors(): Promise<void> {
+    if (!this.vectorStore?.enabled) {
+      return;
+    }
+    await this.vectorStore.reindexAll();
+  }
+
+  buildCoreMemorySystemPrefix(topic: TopicRow, maxTokens = 1000): string {
+    const rows = this.store.db
+      .query(
+        `SELECT id, type, content
+         FROM facts
+         WHERE scope = 'user'
+           AND status = 'confirmed'
+           AND valid_to IS NULL
+           AND type IN ('preference', 'correction')
+         ORDER BY id DESC
+         LIMIT 200`,
+      )
+      .all() as Array<{ id: number; type: string; content: string }>;
+    if (rows.length === 0) {
+      return "";
+    }
+    const picked: string[] = [];
+    let used = 0;
+    for (const row of rows) {
+      const line = `- (${row.id}) [${row.type}] ${row.content}`;
+      const tok = estimateTokens(line);
+      if (used + tok > maxTokens) {
+        break;
+      }
+      picked.push(line);
+      used += tok;
+    }
+    if (picked.length === 0) {
+      return "";
+    }
+    return ["User confirmed core preferences/corrections:", ...picked].join("\n");
+  }
+
+  getConfirmedDecisionNotesForPath(path: string): string[] {
+    const baseName = path.split(/[\\/]/).pop() ?? path;
+    const rows = this.store.db
+      .query(
+        `SELECT id, content, related_files
+         FROM facts
+         WHERE type = 'decision'
+           AND status = 'confirmed'
+           AND valid_to IS NULL
+         ORDER BY id DESC
+         LIMIT 200`,
+      )
+      .all() as Array<{ id: number; content: string; related_files: string | null }>;
+    const hits: string[] = [];
+    for (const row of rows) {
+      let related: string[] = [];
+      try {
+        related = row.related_files ? (JSON.parse(row.related_files) as string[]) : [];
+      } catch {
+        related = [];
+      }
+      const match = related.some((entry) => {
+        const normalized = normalizeLower(entry);
+        return (
+          normalized.includes(normalizeLower(path)) ||
+          normalized.endsWith(normalizeLower(baseName))
+        );
+      });
+      if (match) {
+        hits.push(`(${row.id}) ${row.content}`);
+      }
+    }
+    return hits;
+  }
+}

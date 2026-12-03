@@ -1,0 +1,420 @@
+import type { AgentStore, TopicCard, TopicRow } from "../store/db";
+import { float32ToBlob } from "../store/vectors";
+import type { ModelPort } from "../model/port";
+import type { UnifiedSimilarityBackend } from "../embed/index";
+import { extractFirstJsonObject, normalizeText, toHybridSearchText } from "../util/text";
+import { redactSecrets } from "../util/redact";
+import type { MemoryConfig } from "../config";
+
+export function topicTitleFromMessage(message: string): string {
+  const cleaned = normalizeText(message);
+  if (!cleaned) {
+    return "new topic";
+  }
+  return cleaned.length > 40 ? `${cleaned.slice(0, 40)}...` : cleaned;
+}
+
+export function buildTopicRepresentationText(
+  topic: TopicRow,
+  card: TopicCard,
+  recentMessages: Array<{ role: string; content: string }>,
+): string {
+  const lines: string[] = [];
+  lines.push(`title: ${topic.title}`);
+  if (card.summary) {
+    lines.push(`summary: ${card.summary}`);
+  }
+  for (const msg of recentMessages) {
+    lines.push(`${msg.role}: ${msg.content}`);
+  }
+  return lines.join("\n");
+}
+
+export function parseTopicCard(topic: TopicRow): TopicCard {
+  try {
+    const parsed = JSON.parse(topic.card_json) as Partial<TopicCard>;
+    return {
+      title: typeof parsed.title === "string" ? parsed.title : topic.title,
+      summary: typeof parsed.summary === "string" ? parsed.summary : "",
+      titleLocked: parsed.titleLocked === true,
+      decisions: Array.isArray(parsed.decisions)
+        ? parsed.decisions.filter((v): v is string => typeof v === "string")
+        : [],
+      files: Array.isArray(parsed.files)
+        ? parsed.files.filter((v): v is string => typeof v === "string")
+        : [],
+      todo: Array.isArray(parsed.todo)
+        ? parsed.todo.filter((v): v is string => typeof v === "string")
+        : [],
+    };
+  } catch {
+    return {
+      title: topic.title,
+      summary: "",
+      titleLocked: false,
+      decisions: [],
+      files: [],
+      todo: [],
+    };
+  }
+}
+
+export type TopicTodoStatus = "pending" | "in_progress" | "done";
+
+export interface TopicTodoItem {
+  content: string;
+  status: TopicTodoStatus;
+}
+
+export function parseTopicTodos(topic: TopicRow): TopicTodoItem[] {
+  try {
+    const parsed = JSON.parse(topic.todos_json ?? "[]");
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter(
+        (item): item is { content: string; status: TopicTodoStatus } =>
+          typeof item === "object" &&
+          item !== null &&
+          typeof (item as Record<string, unknown>).content === "string" &&
+          ((item as Record<string, unknown>).status === "pending" ||
+            (item as Record<string, unknown>).status === "in_progress" ||
+            (item as Record<string, unknown>).status === "done"),
+      )
+      .map((item) => ({
+        content: item.content.trim(),
+        status: item.status,
+      }))
+      .filter((item) => item.content.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+interface TopicServiceOptions {
+  store: AgentStore;
+  similarity: UnifiedSimilarityBackend;
+  model: ModelPort | null;
+  memoryConfig: MemoryConfig;
+  showWarnings?: (text: string) => void;
+}
+
+export class TopicService {
+  private readonly store: AgentStore;
+  private readonly similarity: UnifiedSimilarityBackend;
+  private readonly model: ModelPort | null;
+  private readonly memoryConfig: MemoryConfig;
+  private readonly showWarnings?: (text: string) => void;
+  private readonly compactionRunning = new Set<string>();
+  private readonly pendingCompactionNotice = new Map<string, number>();
+
+  constructor(options: TopicServiceOptions) {
+    this.store = options.store;
+    this.similarity = options.similarity;
+    this.model = options.model;
+    this.memoryConfig = options.memoryConfig;
+    this.showWarnings = options.showWarnings;
+  }
+
+  createTopic(sessionId: string, seedMessage: string, forcedTitle?: string): TopicRow {
+    const title = forcedTitle?.trim() || topicTitleFromMessage(seedMessage);
+    return this.store.createTopic(sessionId, title);
+  }
+
+  async refreshTopicRepresentation(topicId: string): Promise<void> {
+    const topic = this.store.getTopic(topicId);
+    if (!topic) {
+      return;
+    }
+    if (this.similarity.kind !== "vector") {
+      return;
+    }
+
+    const recent = this.store.getTopicMessages(topicId, 8)
+      .reverse()
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+    const card = parseTopicCard(topic);
+    const repText = buildTopicRepresentationText(topic, card, recent);
+    const vector = await this.similarity.represent(repText);
+    if (!(vector instanceof Float32Array)) {
+      return;
+    }
+    this.store.updateTopicVector(
+      topic.id,
+      float32ToBlob(vector),
+      this.similarity.name,
+    );
+  }
+
+  scheduleTopicCardUpdate(topicId: string): void {
+    if (!this.model || !this.model.available) {
+      return;
+    }
+    const messageCount = this.store.countTopicMessages(topicId);
+    const shouldUpdate =
+      messageCount === 2 ||
+      messageCount === 6 ||
+      (messageCount >= 10 && messageCount % 10 === 0);
+    if (!shouldUpdate) {
+      return;
+    }
+    void this.generateTopicCard(topicId).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.showWarnings?.(`[warn] topic card update failed: ${message}`);
+    });
+  }
+
+  consumeCompactionNotice(topicId: string): number {
+    const count = this.pendingCompactionNotice.get(topicId) ?? 0;
+    this.pendingCompactionNotice.delete(topicId);
+    return count;
+  }
+
+  maybeStartBackgroundCompaction(topicId: string): void {
+    if (!this.memoryConfig.compaction.enabled) {
+      return;
+    }
+    if (!this.model?.available) {
+      return;
+    }
+    if (this.compactionRunning.has(topicId)) {
+      return;
+    }
+    const trigger = this.memoryConfig.compaction.contextBudgetTokens * this.memoryConfig.compaction.triggerRatio;
+    const uncompacted = this.store.getUncompactedMessages(topicId);
+    const totalTokens = uncompacted.reduce((sum, msg) => sum + msg.token_estimate, 0);
+    if (totalTokens < trigger) {
+      return;
+    }
+    const keepMessages = this.memoryConfig.compaction.keepRecentExchanges * 2;
+    if (uncompacted.length <= keepMessages) {
+      return;
+    }
+    const compactCandidates = uncompacted.slice(0, Math.max(0, uncompacted.length - keepMessages));
+    if (compactCandidates.length < 2) {
+      return;
+    }
+    this.compactionRunning.add(topicId);
+    void this.runCompaction(topicId, compactCandidates).finally(() => {
+      this.compactionRunning.delete(topicId);
+    });
+  }
+
+  setTopicTodos(topicId: string, todos: TopicTodoItem[]): void {
+    const cleaned = todos
+      .map((item) => ({
+        content: item.content.trim(),
+        status: item.status,
+      }))
+      .filter((item) => item.content.length > 0);
+    this.store.updateTopicTodos(topicId, cleaned.length > 0 ? JSON.stringify(cleaned) : null);
+  }
+
+  getTopicTodos(topicId: string): TopicTodoItem[] {
+    const topic = this.store.getTopic(topicId);
+    if (!topic) {
+      return [];
+    }
+    return parseTopicTodos(topic);
+  }
+
+  async compactNow(topicId: string): Promise<{
+    ok: boolean;
+    reason?: string;
+    compactedMessages: number;
+    factsExtracted: number;
+  }> {
+    if (!this.memoryConfig.compaction.enabled) {
+      return { ok: false, reason: "compaction disabled", compactedMessages: 0, factsExtracted: 0 };
+    }
+    if (!this.model?.available) {
+      return { ok: false, reason: "aux model unavailable", compactedMessages: 0, factsExtracted: 0 };
+    }
+    if (this.compactionRunning.has(topicId)) {
+      return { ok: false, reason: "already running", compactedMessages: 0, factsExtracted: 0 };
+    }
+    const uncompacted = this.store.getUncompactedMessages(topicId);
+    const keepMessages = this.memoryConfig.compaction.keepRecentExchanges * 2;
+    if (uncompacted.length <= keepMessages) {
+      return { ok: false, reason: "not enough messages to compact", compactedMessages: 0, factsExtracted: 0 };
+    }
+    const compactCandidates = uncompacted.slice(0, Math.max(0, uncompacted.length - keepMessages));
+    if (compactCandidates.length < 2) {
+      return { ok: false, reason: "not enough messages to compact", compactedMessages: 0, factsExtracted: 0 };
+    }
+    this.compactionRunning.add(topicId);
+    try {
+      return await this.runCompaction(topicId, compactCandidates);
+    } finally {
+      this.compactionRunning.delete(topicId);
+    }
+  }
+
+  private async generateTopicCard(topicId: string): Promise<void> {
+    const topic = this.store.getTopic(topicId);
+    if (!topic) {
+      return;
+    }
+    const messages = this.store.getTopicMessages(topicId, 8).reverse();
+    if (messages.length < 2) {
+      return;
+    }
+
+    const text = messages
+      .map((m) => `${m.role}: ${m.content}`)
+      .join("\n");
+    const prompt = `Create a short topic card from this conversation.
+Output JSON only:
+{"title":"short title <= 10 words","summary":"one-line summary <= 30 words"}
+
+Conversation:
+${text}`;
+    const result = await this.model!.complete([{ role: "user", content: prompt }]);
+    const jsonText = extractFirstJsonObject(result.text);
+    if (!jsonText) {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      return;
+    }
+    const card = parseTopicCard(topic);
+    const title =
+      typeof (parsed as Record<string, unknown>).title === "string"
+        ? (parsed as Record<string, string>).title
+        : card.title;
+    const summary =
+      typeof (parsed as Record<string, unknown>).summary === "string"
+        ? (parsed as Record<string, string>).summary
+        : card.summary;
+    const nextTitle = card.titleLocked ? topic.title : title || topic.title;
+
+    if (!card.titleLocked && nextTitle !== topic.title) {
+      this.store.renameTopic(topic.id, nextTitle);
+    }
+    this.store.updateTopicCard(topic.id, {
+      title: nextTitle,
+      summary,
+      titleLocked: card.titleLocked,
+    });
+  }
+
+  private async runCompaction(
+    topicId: string,
+    compactCandidates: Array<{ id: number; role: string; content: string }>,
+  ): Promise<{ ok: boolean; compactedMessages: number; factsExtracted: number }> {
+    if (!this.model?.available) {
+      return { ok: false, compactedMessages: 0, factsExtracted: 0 };
+    }
+    const topic = this.store.getTopic(topicId);
+    if (!topic) {
+      return { ok: false, compactedMessages: 0, factsExtracted: 0 };
+    }
+    const card = parseTopicCard(topic);
+    const transcript = compactCandidates
+      .map((msg) => `${msg.role}: ${msg.content}`)
+      .join("\n");
+    const workingState = topic.working_state ?? "";
+    const prompt = [
+      "Compact earlier topic conversation and output JSON only.",
+      'Schema: {"topic_card":{"title":"...","summary":"...","decisions":[],"files":[],"todo":[]},"working_state":"<=500 tokens","facts":[{"type":"decision|correction|preference","content":"...","evidence":"..."}]}',
+      "Do not include markdown fences.",
+      `Current topic title: ${topic.title}`,
+      `Current topic card: ${JSON.stringify(card)}`,
+      `Previous working_state: ${workingState}`,
+      "Conversation segment to compact:",
+      transcript,
+    ].join("\n\n");
+    const completion = await this.model.complete([{ role: "user", content: prompt }]);
+    const jsonText = extractFirstJsonObject(completion.text);
+    if (!jsonText) {
+      return { ok: false, compactedMessages: 0, factsExtracted: 0 };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      return { ok: false, compactedMessages: 0, factsExtracted: 0 };
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      return { ok: false, compactedMessages: 0, factsExtracted: 0 };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const cardObj =
+      typeof obj.topic_card === "object" && obj.topic_card !== null
+        ? (obj.topic_card as Record<string, unknown>)
+        : {};
+    const nextCard: TopicCard = {
+      title: typeof cardObj.title === "string" ? cardObj.title : card.title,
+      summary: typeof cardObj.summary === "string" ? cardObj.summary : card.summary,
+      titleLocked: card.titleLocked,
+      decisions: Array.isArray(cardObj.decisions)
+        ? cardObj.decisions.filter((v): v is string => typeof v === "string")
+        : [],
+      files: Array.isArray(cardObj.files)
+        ? cardObj.files.filter((v): v is string => typeof v === "string")
+        : [],
+      todo: Array.isArray(cardObj.todo)
+        ? cardObj.todo.filter((v): v is string => typeof v === "string")
+        : [],
+    };
+    const nextWorkingState =
+      typeof obj.working_state === "string" ? obj.working_state.slice(0, 4000) : workingState;
+    const facts = Array.isArray(obj.facts)
+      ? obj.facts.filter(
+          (item): item is { type: string; content: string; evidence?: string } =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>).type === "string" &&
+            typeof (item as Record<string, unknown>).content === "string",
+        )
+      : [];
+    const ts = new Date().toISOString();
+    this.store.db.transaction(() => {
+      if (!card.titleLocked && nextCard.title !== topic.title) {
+        this.store.renameTopic(topic.id, nextCard.title);
+      }
+      this.store.updateTopicCard(topic.id, nextCard);
+      this.store.updateTopicWorkingState(topic.id, nextWorkingState);
+      this.store.markMessagesCompacted(compactCandidates.map((m) => m.id));
+      for (const fact of facts) {
+        if (
+          fact.type !== "decision" &&
+          fact.type !== "preference" &&
+          fact.type !== "correction"
+        ) {
+          continue;
+        }
+        this.store.db
+          .query(
+            `INSERT INTO facts(
+               scope, scope_key, type, content, status, source, evidence, topic_id, related_files,
+               valid_from, valid_to, supersedes_id, use_count, last_used_at, created_at
+             ) VALUES('topic', ?1, ?2, ?3, 'proposed', 'extracted', ?4, ?1, '[]', ?5, NULL, NULL, 0, NULL, ?5)`,
+          )
+          .run(topic.id, fact.type, redactSecrets(fact.content), redactSecrets(fact.evidence ?? ""), ts);
+        const inserted = this.store.db
+          .query("SELECT last_insert_rowid() as id")
+          .get() as { id: number };
+        this.store.db
+          .query("INSERT INTO facts_fts(rowid, tokenized_text) VALUES(?1, ?2)")
+          .run(inserted.id, toHybridSearchText(redactSecrets(fact.content)));
+      }
+    })();
+    this.pendingCompactionNotice.set(topicId, facts.length);
+    return {
+      ok: true,
+      compactedMessages: compactCandidates.length,
+      factsExtracted: facts.length,
+    };
+  }
+}

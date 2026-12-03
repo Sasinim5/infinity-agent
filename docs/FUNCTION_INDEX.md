@@ -1,0 +1,156 @@
+# Function Index
+
+Scope: routing subsystem (router / embed / topics / text utils). Generated during the M0 routing fix.
+
+## src/router/router.ts
+
+### decide(input)
+- **File**: src/router/router.ts:147
+- **Description**: Core routing entry. Order: no-topics create → ack rule → similarity ranking → assistant_question rule (with yield) → sticky margin → new-topic threshold → LLM fallback → stay/switch.
+- **Side Effects**: Reads DB (topics, messages); may call LLM.
+- **System Tags**: #core #routing
+- **Risk Level**: HIGH ⚠️
+- **Call Relationships**:
+  - Called by: CLI main loop (src/index.ts)
+  - Calls: looksLikeAck(), looksLikeIndependentQuestion(), rankTopics(), decideByLlm(), normalizeText(), buildTopicRepresentationText(), parseTopicCard()
+
+### rankTopics(queryRepresentation, topics)
+- **File**: src/router/router.ts:266
+- **Description**: Scores all candidate topics against the query representation and sorts descending.
+- **Side Effects**: None (pure scoring, but reads topic messages via getTopicRepresentation).
+- **System Tags**: #routing
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: decide()
+  - Calls: getTopicRepresentation(), clampScore()
+
+### getTopicRepresentation(topic)
+- **File**: src/router/router.ts:287
+- **Description**: Returns stored vector for vector backends, else builds text from title/card/recent-8-messages and represents it.
+- **Side Effects**: Reads DB messages.
+- **System Tags**: #routing
+- **Risk Level**: MEDIUM
+- **Call Relationships**:
+  - Called by: rankTopics()
+  - Calls: parseTopicCard(), buildTopicRepresentationText(), blobToFloat32()
+
+### decideByLlm(input, candidates)
+- **File**: src/router/router.ts:303
+- **Description**: LLM fallback arbiter; validates action/topic_id consistency, returns null on any parse/validation failure.
+- **Side Effects**: Network request (model completion).
+- **System Tags**: #routing #IO_operation
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: decide()
+  - Calls: extractFirstJsonObject()
+
+### looksLikeAck(message)
+- **File**: src/router/router.ts:90
+- **Description**: True for ≤2-char messages or ack vocabulary (好/嗯/继续/ok...).
+- **Side Effects**: None
+- **System Tags**: #routing
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: decide()
+
+### looksLikeIndependentQuestion(normalizedMessage)
+- **File**: src/router/router.ts:96
+- **Description**: True when message ≥6 chars and contains question markers (什么/怎么/为什么/多少/谁/？/what/how/why...). Used to yield the assistant_question rule.
+- **Side Effects**: None
+- **System Tags**: #routing
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: decide()
+
+### containsReferenceWords(message) / clampScore(score)
+- **File**: src/router/router.ts:85 / :105
+- **Description**: Reference-word detection for LLM fallback trigger; score clamp to [0,1].
+- **Side Effects**: None
+- **System Tags**: #routing
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: decide() / rankTopics()
+
+## src/embed/lexical.ts
+
+### LexicalSimilarityBackend.represent(text)
+- **File**: src/embed/lexical.ts:30
+- **Description**: Term-frequency map from hybrid tokens. defaultNewTopicThreshold = 0.08 (calibrated for short Chinese queries; was 0.35).
+- **Side Effects**: None
+- **System Tags**: #routing #embedding
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: Router.decide(), Router.getTopicRepresentation()
+  - Calls: tokenizeHybrid()
+
+### LexicalSimilarityBackend.compare(query, topic)
+- **File**: src/embed/lexical.ts:34
+- **Description**: Cosine similarity over term-frequency maps.
+- **Side Effects**: None
+- **System Tags**: #routing #embedding
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: Router.rankTopics()
+
+## src/util/text.ts
+
+### tokenizeHybrid(input)
+- **File**: src/util/text.ts:45
+- **Description**: ASCII words (≥2 chars) + CJK bigrams (single CJK chars kept as unigrams).
+- **Side Effects**: None
+- **System Tags**: #routing #embedding
+- **Risk Level**: MEDIUM
+- **Call Relationships**:
+  - Called by: LexicalSimilarityBackend.represent()
+
+### normalizeText(value) / endsWithQuestion(text)
+- **File**: src/util/text.ts:4 / :88
+- **Description**: Trim + whitespace collapse; checks trailing ?/？ (drives previousAssistantAskedQuestion in src/index.ts).
+- **Side Effects**: None
+- **System Tags**: #routing
+- **Risk Level**: MEDIUM
+- **Call Relationships**:
+  - Called by: Router.decide(), looksLikeAck(), topicTitleFromMessage(), CLI main loop
+
+## src/topics/topics.ts
+
+### TopicService.createTopic(sessionId, seedMessage, forcedTitle?)
+- **File**: src/topics/topics.ts:63
+- **Description**: Creates topic with title from forcedTitle or truncated seed message (40 chars).
+- **Side Effects**: Writes DB.
+- **System Tags**: #routing #core
+- **Risk Level**: LOW
+- **Call Relationships**:
+  - Called by: CLI main loop (src/index.ts)
+  - Calls: topicTitleFromMessage(), store.createTopic()
+
+### buildTopicRepresentationText(topic, card, recentMessages) / parseTopicCard(topic)
+- **File**: src/topics/topics.ts:15 / :31
+- **Description**: Topic representation text (title + summary + recent messages); safe card_json parser.
+- **Side Effects**: None
+- **System Tags**: #routing
+- **Risk Level**: MEDIUM
+- **Call Relationships**:
+  - Called by: Router.getTopicRepresentation(), TopicService.refreshTopicRepresentation()
+
+## Change Log
+
+- 2026-12-03: Added session-aware runtime and project-rules/todo/compact features. New `src/context/rules.ts` loads user/project rule files (`~/.infinity-agent/AGENTS.md`, per-directory `AGENTS.md|CLAUDE.md|.github/copilot-instructions.md`) with budget control (`rules.enabled`, `rules.maxTokens`) and truncation notes; context builder injects rules between base system instructions and topic card, and records a `rules` composition entry. Added session commands (`/session`, `/session list`, `/session new`, `/session switch`, `/session rename`) with runtime cwd switching (tools/kb/memory scope/status line follow current session without `process.chdir`). Added topic todo persistence (`topics.todos_json`) with `todo_write`/`todo_read` tools and per-turn "Current todo list" injection (<=600 tokens), plus `/todo` command. Added `/compact` to trigger immediate compaction for current topic and report compacted message/fact counts. Updated README/HANDOFF command and checklist docs accordingly.
+- 2026-12-03: Added models.dev catalog integration and key persistence. New `src/model/catalog.ts` loads cache synchronously from `<dataDir>/cache/models-dev.json`, parses provider/model metadata defensively, refreshes in background on TTL expiry (`catalog.enabled`, `catalog.ttlHours`), and supports forced `/model refresh`. Added `src/auth/credentials.ts` to persist API keys at `%USERPROFILE%\.infinity-agent\auth.json` with non-Windows chmod best effort and masked display. Updated model/provider resolution order to config > catalog > presets with catalog metadata backfilling configured model limits, key lookup order (configured env, catalog env list, saved credential), startup missing-key hint, and `/model` picker behavior (key-aware provider list, filter search, 60-item cap, context-window display). Added new commands `/login`, `/logout`, `/keys`, removed `start.bat` session key prompt, and updated README/HANDOFF docs.
+- 2026-12-03: Updated `/model` command UX to interactive numbered picker. `/model` now shows main/aux then prompts selection; `/model <filter>` filters by provider/model (case-insensitive) and prompts; `/model <provider>/<model>` keeps direct switching. Added preset model suggestion list in `src/model/presets.ts` (with verification note), provider/key-aware model option aggregation from config + eligible presets (env-key gated, `ollama` always included as local), deduped sorted listing with key status markers.
+- 2026-12-03: Pass D implemented. Anthropic adapter now merges consecutive same-role messages and fallback assistant conversion no longer emits unsigned `thinking` blocks (raw Anthropic blocks preserved). Added KB subsystem (`src/kb/chunker.ts`, `src/kb/service.ts`) with domain/node/chunk/history schema, structural chunking, ingest/add/outline/pin/forget/status flows, web-fetch auto-upsert for seeded domains, retrieval injection (`kb N` status + `kb_injection` log), heat/decay, background level expansion, and capacity-based shrinking. Added background task subsystem (`src/tasks/service.ts`) with `tasks` + `inbox` tables, `/task` and `/tasks` commands, `spawn_task` tool, read-only default tool subset, parent-topic notifications, and between-step inbox injection. Added file snapshot + `/undo` support via `file_snapshots`, write-time snapshot hooks, and restore confirmation flow. Added config keys `kb.*` and `tasks.*`, README/config command updates, and help coverage for new commands.
+- 2026-12-03: Pass C implemented: multi-provider model config (`providers` + `models.main/aux`) with legacy `provider` mapping and built-in presets; added model factory and Anthropic Messages adapter (stream/tool/reasoning handling, raw block replay). OpenAI-compatible adapter now supports `reasoning_effort`, optional `max_tokens`, no-auth mode (`apiKeyEnv=""`), and retry for 429/5xx. Added runtime `/model` switch/status and main/aux split (main for chat, aux for routing/card/compaction/check). Added grounding stack: web tools (`web_search`, `web_fetch`), pre-retrieval injection + status/logging, shell-error-triggered related search, and date/outdated-data prompt line. Added optional vector memory store (`chunk_vectors`, `fact_vectors`) with async embedding queue, hybrid union scoring (vector+BM25), model-aware re-embed behavior, and `/memory reindex`. Added optional persona/language prompt controls and new provider example config file.
+- 2026-12-03: Pass B memory architecture implemented. Added global chunk/fact memory schema (`chunks`, `facts`, FTS5 with pre-tokenized unicode61 bigram text, `tombstones`) and additive migrations; added `MemoryService` (chunk write/merge/split, fact save/search/confirm/forget, injection scoring, core memory prefix, decision-file note lookup). Context builder now injects retrieved memory and confirmed-decision conflict instructions before user message, plus working_state in system context. Added memory tools (`memory_search`, `memory_save`, `memory_forget`) with auto-approval and edit/write post-tool decision notes. Added background compaction scheduling/swap (`topics.working_state`, `messages.compacted`) and new CLI commands `/memory`, `/decide`, `/debug memory`. Added secret redaction for message/tool/log persistence and memory config defaults.
+- 2026-12-03: Fixed assistant_question rule contamination (rule now runs after similarity ranking and yields on independent-question form or better-matching other topic ≥0.05); lowered lexical defaultNewTopicThreshold 0.35 → 0.08. Verified via full-conversation replay: 3 contamination misroutes and 4 fragmentation cases eliminated, legit rule-stays preserved.
+- 2026-12-03: Added low-confidence LLM arbitration band in Router.decide() (trigger: sticky would hold with current.score < 0.02, or best==current below create threshold; LLM failure falls back to previous sticky/create defaults). Fixes recurring sticky-margin contamination (weather/stocks glued to unrelated topics) and elliptical follow-up splits. Verified with stub-model scenarios A–G (all pass).
+- 2026-12-03: Removed the 0.02 floor from the sticky arbitration trigger — any sticky hold (best≠current within stickyMargin) now goes to LLM arbitration, matching the switch path's ambiguity philosophy. Root cause: function-word noise pushed current.score to 0.045 (bun/Mac message), crossing the floor and bypassing arbitration. Verified with stub-model scenarios A–I (all pass), including high-confidence switch staying LLM-free.
+- 2026-12-03: Router LLM prompt enriched with current-topic card + previous exchange and top-K candidate summaries; added elliptical follow-up stay preference rule while keeping output contract/validation unchanged. Topic card updater now runs only at message counts 2/6/10n and respects `card_json.titleLocked` set by `/rename`. Fixed TS2345 narrowing by guarding `refreshTopicRepresentation` vector output with `instanceof Float32Array` before `float32ToBlob`.
+- 2026-12-03: Pass A update: added `router.mode` (`off` default), `agent.maxSteps`, and `tools.*` config keys; global-tail default changed to `false`. Added streaming OpenAI tool-call parsing + agent tool loop (`src/agent/loop.ts`) with assistant `tool_calls`/`reasoning_content` replay and `tool` role messages. Added built-in tool registry (`src/tools/registry.ts`) with JSON-schema validation, cwd path guards, optimistic file-lock hashes, CRLF-preserving exact edits, per-tool permission prompts, and output truncation. Added `tool_events` table persistence and JSONL `tool_call` logging.
+
+- 2026-12-03: P0 typecheck fixes (14 errors to 0). Root causes: (1) `TopicTodoStatus`/`TopicTodoItem`/`parseTopicTodos` were nested inside `parseTopicCard` body in topics.ts (TS1184 + 6 import errors) - moved to module level; (2) index.ts passed optional `catalogApiKeyEnvs` without fallback - added `?? []` matching existing call sites; (3) index.ts vector-store init accessed `.embedding` via `kind === "vector"` which cannot narrow `UnifiedSimilarityBackend` (`SimilarityBackend.kind` also includes "vector") - switched to ` "embedding" in similarity ` guard; (4) anthropic.ts tool_result conversion accessed `message.tool_call_id` on a union TS failed to narrow - added explicit `message.role !== "tool"` guard. Verified: `bun run typecheck` 0 errors; startup banner OK (routing=off per V1); no-key startup warns cleanly; `/exit` works.
+
+- 2026-12-03: /model picker now shows catalog display names. `ModelCapabilityConfig` gains optional `name`; `mergeModelMetadata` carries `name` through config/catalog merge (config wins); `ModelOption.displayName` rendered as `provider/model (Display Name)` when present and different from the model id. Verified: `kimi-code-plan-cn/kimi-for-coding (Kimi K2.8 Preview)` appears in picker; typecheck clean.
+
+- 2026-12-03: Fixed memory retrieval blind spot for numeric/symbol-only queries. `toFtsOrQuery` yields zero terms for inputs like `1+1=3`/`4.6.1` (tokenizer drops sub-2-char alnum), causing buildInjection to return empty. Added `buildSubstringTerms`/`toLikePatterns` in util/text.ts and a LIKE-based fallback path in `MemoryService.buildInjection` (chunks + facts, scope filters unchanged) used when FTS terms are zero; `memory_search` tool inherits the fix since it reuses buildInjection. Also enriched `memory_save` schema descriptions so the model picks scope deliberately (project for general conclusions/decisions/corrections, topic only when topic-specific). Verified against real DB copy: 1+1=3 recalls the 1+1=2 chunk cross-topic, fact visible in owning topic only, FTS path unaffected; typecheck clean.
+
+- 2026-12-03: Added `search.proxyURL` config (default null) and proxy support in WebClient: `fetchWithTimeout` accepts an optional proxy and all 5 call sites (webFetch, duckduckgo, searxng, brave, tavily) pass `config.proxyURL`. Root cause of search failures: VPN runs as local system proxy (127.0.0.1:7897) which Bun fetch does not use by default; model API traffic stays direct by design. Verified live: webSearch via proxy returns 5 parsed DDG results; typecheck clean.

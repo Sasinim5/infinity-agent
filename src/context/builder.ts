@@ -1,0 +1,242 @@
+import type { ContextConfig, LanguageConfig, PersonaConfig } from "../config";
+import type { ChatMessage, ChatToolDefinition } from "../model/port";
+import type { AgentStore, TopicRow } from "../store/db";
+import { estimateTokens } from "../util/tokens";
+import { parseTopicCard, type TopicTodoItem } from "../topics/topics";
+
+export interface ContextCompositionEntry {
+  block: string;
+  source: string;
+  tokens: number;
+}
+
+export interface BuiltContext {
+  messages: ChatMessage[];
+  composition: ContextCompositionEntry[];
+  tokenEstimate: number;
+}
+
+function makeSystemPrompt(input: {
+  topicTitle: string;
+  cwd: string;
+  os: string;
+  now: Date;
+  persona?: PersonaConfig;
+  language?: LanguageConfig;
+  modelId?: string;
+}): string {
+  const dateText = input.now.toISOString().slice(0, 10);
+  const base = [
+    "You are a coding and general assistant.",
+    `Current working directory: ${input.cwd}`,
+    `Operating system: ${input.os}`,
+    `Current date: ${dateText}`,
+    `You are in topic "${input.topicTitle}".`,
+    "Only use information from this topic's conversation unless the user explicitly asks to reference other topics.",
+    "If uncertainty exists, ask for clarification instead of importing assumptions from other topics.",
+    "Tool usage guidance: read before edit; prefer edit_file for small precise changes; verify files after changes.",
+    "For multi-step tasks, maintain a todo list with todo_write and update statuses as you go.",
+    "Reply in the language of the user's latest message.",
+    "Your training data may be outdated; for versions, APIs, prices and recent events, prefer provided web results or use web_search; cite URLs.",
+  ].join(" ");
+  const persona = input.persona;
+  if (!persona?.enabled) {
+    return base;
+  }
+  const styleAdjust = input.modelId ? persona.styleAdjust[input.modelId] ?? "" : "";
+  const personaLines = [
+    persona.tone ? `Tone: ${persona.tone}.` : "",
+    persona.detail ? `Detail: ${persona.detail}.` : "",
+    persona.format ? `Format: ${persona.format}.` : "",
+    styleAdjust ? `Model-specific style guidance: ${styleAdjust}.` : "",
+    input.language?.thinking === "en"
+      ? "Think in English internally when possible."
+      : "",
+    input.language?.reply === "follow_user"
+      ? "Final response language must follow the latest user message."
+      : "",
+  ]
+    .filter((line) => line.length > 0)
+    .join(" ");
+  if (!personaLines) {
+    return base;
+  }
+  return `${base} ${personaLines}`;
+}
+
+function buildTodoBlock(todos: TopicTodoItem[]): string {
+  if (todos.length === 0) {
+    return "";
+  }
+  const lines = todos.map((todo, index) => {
+    return `${index + 1}. [${todo.status}] ${todo.content}`;
+  });
+  return ["Current todo list", ...lines].join("\n");
+}
+
+function buildGlobalTailBlock(lines: string[]): string {
+  return [
+    "[Reference: recent messages from other topics - for reference only, do not mix them in unless I ask]",
+    ...lines,
+    "[End reference]",
+  ].join("\n");
+}
+
+export function buildMainContext(input: {
+  store: AgentStore;
+  sessionId: string;
+  topic: TopicRow;
+  userMessage: string;
+  config: ContextConfig;
+  tools: ChatToolDefinition[];
+  cwd: string;
+  os: string;
+  now: Date;
+  coreMemoryPrefix?: string;
+  injectedMemoryBlock?: string;
+  confirmedDecisionsBlock?: string;
+  webResultsBlock?: string;
+  persona?: PersonaConfig;
+  language?: LanguageConfig;
+  modelId?: string;
+  rulesBlock?: string;
+  topicTodos?: TopicTodoItem[];
+  todoTokenBudget?: number;
+}): BuiltContext {
+  const { store, sessionId, topic, userMessage, config } = input;
+  const messages: ChatMessage[] = [];
+  const composition: ContextCompositionEntry[] = [];
+  let tokenEstimate = 0;
+
+  const systemPrompt = makeSystemPrompt({
+    topicTitle: topic.title,
+    cwd: input.cwd,
+    os: input.os,
+    now: input.now,
+    persona: input.persona,
+    language: input.language,
+    modelId: input.modelId,
+  });
+  const card = parseTopicCard(topic);
+  const cardText = `Topic card\nTitle: ${card.title}\nSummary: ${card.summary || "(empty)"}`;
+  const workingStateText = topic.working_state?.trim()
+    ? `Working state\n${topic.working_state.trim()}`
+    : "";
+  const coreMemoryText = input.coreMemoryPrefix?.trim() ?? "";
+  const rulesText = input.rulesBlock?.trim() ?? "";
+  const systemBaseText = [systemPrompt, coreMemoryText, cardText, workingStateText]
+    .filter((block) => block.length > 0)
+    .join("\n\n");
+  const mergedSystem = [systemPrompt, rulesText, coreMemoryText, cardText, workingStateText]
+    .filter((block) => block.length > 0)
+    .join("\n\n");
+  messages.push({ role: "system", content: mergedSystem });
+
+  const systemTokens = estimateTokens(mergedSystem);
+  tokenEstimate += systemTokens;
+  composition.push({
+    block: "system",
+    source: "stable prompt + core memory + topic card + working state",
+    tokens: estimateTokens(systemBaseText),
+  });
+  if (rulesText) {
+    composition.push({
+      block: "rules",
+      source: "session-rules",
+      tokens: estimateTokens(rulesText),
+    });
+  }
+
+  const toolsText = JSON.stringify(input.tools);
+  const toolTokens = estimateTokens(toolsText);
+  tokenEstimate += toolTokens;
+  composition.push({
+    block: "tools",
+    source: "tool-registry",
+    tokens: toolTokens,
+  });
+
+  const history = store.getRecentTopicMessagesWithinBudget(
+    topic.id,
+    config.historyTokenBudget,
+  );
+  for (const msg of history) {
+    messages.push({
+      role: msg.role === "assistant" ? "assistant" : "user",
+      content: msg.content,
+    });
+    const tok = msg.token_estimate;
+    tokenEstimate += tok;
+    composition.push({
+      block: "topic-history",
+      source: `message:${msg.id}`,
+      tokens: tok,
+    });
+  }
+
+  let finalUserMessage = userMessage;
+  const memoryPrefixBlocks = [
+    input.webResultsBlock?.trim() ?? "",
+    input.confirmedDecisionsBlock?.trim() ?? "",
+    input.injectedMemoryBlock?.trim() ?? "",
+  ].filter((block) => block.length > 0);
+  if (memoryPrefixBlocks.length > 0) {
+    const memoryPrefix = `${memoryPrefixBlocks.join("\n\n")}\n\n`;
+    finalUserMessage = `${memoryPrefix}${finalUserMessage}`;
+    const memoryTokens = estimateTokens(memoryPrefix);
+    tokenEstimate += memoryTokens;
+    composition.push({
+      block: "retrieved-memory",
+      source: "memory-service",
+      tokens: memoryTokens,
+    });
+  }
+  if (config.globalTail) {
+    const tailRows = store.getGlobalTailFromOtherTopics(
+      sessionId,
+      topic.id,
+      config.globalTailExchanges,
+    );
+    if (tailRows.length > 0) {
+      const tailLines = tailRows.map(
+        (m) => `[topic:${m.topic_id}] ${m.role}: ${m.content.slice(0, 300)}`,
+      );
+      const tailText = buildGlobalTailBlock(tailLines);
+      const tailPrefix = `${tailText}\n\n`;
+      finalUserMessage = `${tailPrefix}${finalUserMessage}`;
+
+      const tailTokens = estimateTokens(tailPrefix);
+      tokenEstimate += tailTokens;
+      composition.push({
+        block: "global-tail",
+        source: "other-topics",
+        tokens: tailTokens,
+      });
+    }
+  }
+
+  const todoBlock = buildTodoBlock(input.topicTodos ?? []);
+  if (todoBlock) {
+    const todoTokens = estimateTokens(todoBlock);
+    if (todoTokens <= (input.todoTokenBudget ?? 600)) {
+      finalUserMessage = `${todoBlock}\n\n${finalUserMessage}`;
+      tokenEstimate += todoTokens;
+      composition.push({
+        block: "todo",
+        source: "topic-todos",
+        tokens: todoTokens,
+      });
+    }
+  }
+
+  messages.push({ role: "user", content: finalUserMessage });
+  const userTokens = estimateTokens(finalUserMessage);
+  tokenEstimate += userTokens;
+  composition.push({
+    block: "user",
+    source: "current",
+    tokens: userTokens,
+  });
+
+  return { messages, composition, tokenEstimate };
+}

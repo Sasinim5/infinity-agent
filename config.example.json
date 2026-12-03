@@ -1,0 +1,108 @@
+{
+  "providers": {
+    "kimi-code-cn": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.kimi.com/coding/v1",
+      "apiKeyEnv": "KIMI_API_KEY",
+      "headers": {},
+      "models": {
+        "kimi-for-coding": {
+          "contextWindow": 32000,
+          "maxOutput": 8192,
+          "reasoning": true
+        },
+        "kimi-for-coding-highspeed": {
+          "contextWindow": 32000,
+          "maxOutput": 8192
+        }
+      }
+    }
+  },
+  "models": {
+    "main": {
+      "provider": "kimi-code-cn",
+      "model": "kimi-for-coding"
+    },
+    "aux": {
+      "provider": "kimi-code-cn",
+      "model": "kimi-for-coding-highspeed"
+    }
+  },
+  "embedding": {
+    "backend": "lexical",
+    "model": "Xenova/multilingual-e5-small",
+    "prefix": "query: "
+  },
+  "router": {
+    "mode": "off",
+    "stickyMargin": 0.05,
+    "ambiguityMargin": 0.03,
+    "newTopicThreshold": null,
+    "llmFallback": true,
+    "topK": 3
+  },
+  "context": {
+    "historyTokenBudget": 24000,
+    "globalTail": false,
+    "globalTailExchanges": 2
+  },
+  "agent": {
+    "maxSteps": 25
+  },
+  "memory": {
+    "injectTokenBudget": 4000,
+    "compaction": {
+      "enabled": true,
+      "contextBudgetTokens": 24000,
+      "triggerRatio": 0.65,
+      "keepRecentExchanges": 6
+    }
+  },
+  "kb": {
+    "injectTokenBudget": 2500
+  },
+  "tasks": {
+    "maxConcurrent": 1,
+    "allowWrite": false
+  },
+  "search": {
+    "backend": "duckduckgo",
+    "searxngURL": "http://localhost:8080",
+    "autoApprove": true,
+    "preRetrieval": true,
+    "injectTokenBudget": 2500,
+    "timeoutMs": 8000,
+    "onToolError": true,
+    "proxyURL": null
+  },
+  "tools": {
+    "maxOutputChars": 12000,
+    "allowOutsideCwd": false,
+    "autoApprove": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep",
+      "memory_search",
+      "memory_save",
+      "memory_forget"
+    ]
+  },
+  "catalog": {
+    "enabled": true,
+    "ttlHours": 24
+  },
+  "persona": {
+    "enabled": false,
+    "tone": "",
+    "detail": "",
+    "format": "",
+    "styleAdjust": {}
+  },
+  "language": {
+    "thinking": "auto",
+    "reply": "follow_user"
+  },
+  "showReasoning": false,
+  "dataDir": "./data"
+}

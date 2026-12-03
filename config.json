@@ -1,0 +1,30 @@
+{
+  "provider": {
+    "baseURL": "https://api.kimi.com/coding/v1",
+    "apiKeyEnv": "KIMI_API_KEY",
+    "model": "kimi-for-coding",
+    "headers": {}
+  },
+  "embedding": {
+    "backend": "lexical",
+    "model": "Xenova/multilingual-e5-small",
+    "prefix": "query: "
+  },
+  "router": {
+    "stickyMargin": 0.05,
+    "ambiguityMargin": 0.03,
+    "newTopicThreshold": null,
+    "llmFallback": true,
+    "topK": 3
+  },
+  "context": {
+    "historyTokenBudget": 24000,
+    "globalTail": true,
+    "globalTailExchanges": 2
+  },
+  "search": {
+    "proxyURL": "http://127.0.0.1:7897"
+  },
+  "showReasoning": false,
+  "dataDir": "./data"
+}

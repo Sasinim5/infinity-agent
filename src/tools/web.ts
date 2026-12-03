@@ -1,0 +1,367 @@
+import type { SearchConfig } from "../config";
+import { estimateTokens } from "../util/tokens";
+
+export interface SearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export interface WebGroundingResult {
+  block: string;
+  resultCount: number;
+  timedOut: boolean;
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&#39;/g, "'");
+}
+
+function stripTags(value: string): string {
+  return decodeHtmlEntities(value.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+}
+
+function decodeDuckduckgoHref(href: string): string {
+  if (!href.startsWith("/l/?")) {
+    return href;
+  }
+  const query = href.slice(4);
+  const params = new URLSearchParams(query);
+  return params.get("uddg") ? decodeURIComponent(params.get("uddg") ?? "") : href;
+}
+
+function truncateChars(value: string, limit: number): string {
+  if (value.length <= limit) {
+    return value;
+  }
+  return `${value.slice(0, limit)}\n[truncated ${value.length - limit} chars]`;
+}
+
+function htmlToReadableText(html: string): string {
+  let text = html;
+  text = text.replace(/<script[\s\S]*?<\/script>/gi, " ");
+  text = text.replace(/<style[\s\S]*?<\/style>/gi, " ");
+  text = text.replace(/<nav[\s\S]*?<\/nav>/gi, " ");
+  text = text.replace(/<footer[\s\S]*?<\/footer>/gi, " ");
+  text = text.replace(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi, "\n## $1\n");
+  text = text.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1");
+  text = text.replace(
+    /<a [^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
+    "\n[$2]($1)\n",
+  );
+  text = stripTags(text);
+  return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  proxyURL?: string | null,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(proxyURL ? { proxy: proxyURL } : {}),
+      signal: controller.signal,
+      redirect: "follow",
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchTextCapped(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const merged = new Uint8Array(
+    chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0),
+  );
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export class WebClient {
+  private readonly config: SearchConfig;
+  private readonly maxOutputChars: number;
+  private readonly onWebPageFetched: (url: string, text: string) => void;
+
+  constructor(options: {
+    config: SearchConfig;
+    maxOutputChars: number;
+    onWebPageFetched?: (url: string, text: string) => void;
+  }) {
+    this.config = options.config;
+    this.maxOutputChars = options.maxOutputChars;
+    this.onWebPageFetched = options.onWebPageFetched ?? (() => {});
+  }
+
+  async webFetch(url: string): Promise<string> {
+    const response = await fetchWithTimeout(url, { method: "GET" }, 15_000, this.config.proxyURL);
+    if (!response.ok) {
+      throw new Error(`fetch failed: ${response.status} ${response.statusText}`);
+    }
+    const raw = await fetchTextCapped(response, 2 * 1024 * 1024);
+    const contentType = response.headers.get("content-type") ?? "";
+    const body = contentType.includes("text/html") ? htmlToReadableText(raw) : raw;
+    const truncated = truncateChars(body, this.maxOutputChars);
+    this.onWebPageFetched(url, truncated);
+    return truncated;
+  }
+
+  async webSearch(query: string, limit = 5): Promise<SearchResult[]> {
+    if (this.config.backend === "off") {
+      return [];
+    }
+    const cappedLimit = Math.max(1, Math.min(10, Math.floor(limit)));
+    if (this.config.backend === "duckduckgo") {
+      const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      const response = await fetchWithTimeout(url, { method: "GET" }, this.config.timeoutMs, this.config.proxyURL);
+      if (!response.ok) {
+        throw new Error(`search failed: ${response.status} ${response.statusText}`);
+      }
+      const html = await response.text();
+      const matches = [...html.matchAll(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="result__snippet"[^>]*>|<div[^>]*class="result__snippet"[^>]*>)([\s\S]*?)(?:<\/a>|<\/div>)/gi)];
+      const results: SearchResult[] = [];
+      for (const match of matches.slice(0, cappedLimit)) {
+        results.push({
+          title: stripTags(match[2] ?? ""),
+          url: decodeDuckduckgoHref(match[1] ?? ""),
+          snippet: stripTags(match[3] ?? ""),
+        });
+      }
+      return results;
+    }
+    if (this.config.backend === "searxng") {
+      const root = this.config.searxngURL.replace(/\/+$/, "");
+      const url = `${root}/search?q=${encodeURIComponent(query)}&format=json`;
+      const response = await fetchWithTimeout(url, { method: "GET" }, this.config.timeoutMs, this.config.proxyURL);
+      if (!response.ok) {
+        throw new Error(`search failed: ${response.status} ${response.statusText}`);
+      }
+      const payload = (await response.json()) as {
+        results?: Array<{ title?: string; url?: string; content?: string }>;
+      };
+      return (payload.results ?? []).slice(0, cappedLimit).map((row) => ({
+        title: row.title ?? "",
+        url: row.url ?? "",
+        snippet: row.content ?? "",
+      }));
+    }
+    if (this.config.backend === "brave") {
+      const key = process.env.BRAVE_API_KEY;
+      if (!key) {
+        throw new Error("BRAVE_API_KEY is not set");
+      }
+      const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${cappedLimit}`;
+      const response = await fetchWithTimeout(
+        url,
+        {
+          method: "GET",
+          headers: {
+            "X-Subscription-Token": key,
+            accept: "application/json",
+          },
+        },
+        this.config.timeoutMs,
+        this.config.proxyURL,
+      );
+      if (!response.ok) {
+        throw new Error(`search failed: ${response.status} ${response.statusText}`);
+      }
+      const payload = (await response.json()) as {
+        web?: {
+          results?: Array<{ title?: string; url?: string; description?: string }>;
+        };
+      };
+      return (payload.web?.results ?? []).slice(0, cappedLimit).map((row) => ({
+        title: row.title ?? "",
+        url: row.url ?? "",
+        snippet: row.description ?? "",
+      }));
+    }
+    const key = process.env.TAVILY_API_KEY;
+    if (!key) {
+      throw new Error("TAVILY_API_KEY is not set");
+    }
+    const response = await fetchWithTimeout(
+      "https://api.tavily.com/search",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          api_key: key,
+          query,
+          max_results: cappedLimit,
+        }),
+      },
+      this.config.timeoutMs,
+      this.config.proxyURL,
+    );
+    if (!response.ok) {
+      throw new Error(`search failed: ${response.status} ${response.statusText}`);
+    }
+    const payload = (await response.json()) as {
+      results?: Array<{ title?: string; url?: string; content?: string }>;
+    };
+    return (payload.results ?? []).slice(0, cappedLimit).map((row) => ({
+      title: row.title ?? "",
+      url: row.url ?? "",
+      snippet: row.content ?? "",
+    }));
+  }
+
+  async preRetrieveWebContext(userMessage: string, now: Date): Promise<WebGroundingResult> {
+    if (!this.config.preRetrieval || this.config.backend === "off") {
+      return { block: "", resultCount: 0, timedOut: false };
+    }
+    const trigger = shouldTriggerWebGrounding(userMessage);
+    if (!trigger) {
+      return { block: "", resultCount: 0, timedOut: false };
+    }
+    const rewritten = rewriteSearchQuery(userMessage);
+    const run = async (): Promise<WebGroundingResult> => {
+      const searchResults = await this.webSearch(rewritten, 3);
+      if (searchResults.length === 0) {
+        return { block: "", resultCount: 0, timedOut: false };
+      }
+      const pages = await Promise.all(
+        searchResults.slice(0, 2).map(async (item) => {
+          try {
+            const text = await this.webFetch(item.url);
+            return { url: item.url, text: truncateChars(text, 3000) };
+          } catch {
+            return { url: item.url, text: "" };
+          }
+        }),
+      );
+      const blocks: string[] = [];
+      blocks.push(
+        `Web results (fetched ${now.toISOString().slice(0, 10)}), verify before relying:`,
+      );
+      for (const item of searchResults) {
+        blocks.push(`- ${item.title}\n  ${item.url}\n  ${item.snippet}`);
+      }
+      for (const page of pages) {
+        if (!page.text) {
+          continue;
+        }
+        blocks.push(`\nSource: ${page.url}\n${page.text}`);
+      }
+      const merged = blocks.join("\n");
+      const maxTokens = Math.max(200, this.config.injectTokenBudget);
+      let out = merged;
+      while (estimateTokens(out) > maxTokens && out.length > 200) {
+        out = out.slice(0, Math.floor(out.length * 0.9));
+      }
+      return { block: out, resultCount: searchResults.length, timedOut: false };
+    };
+    const timeoutPromise = new Promise<WebGroundingResult>((resolve) => {
+      setTimeout(
+        () => resolve({ block: "", resultCount: 0, timedOut: true }),
+        this.config.timeoutMs,
+      );
+    });
+    return Promise.race([run(), timeoutPromise]);
+  }
+}
+
+export function shouldTriggerWebGrounding(text: string): boolean {
+  const patterns = [
+    "最新",
+    "现在",
+    "目前",
+    "当前版本",
+    "今年",
+    "2025",
+    "2026",
+    "latest",
+    "current",
+    "newest",
+    "release",
+    "price",
+    "价格",
+    "发布",
+    "不对",
+    "错了",
+    "不是这样",
+    "过时",
+    "wrong",
+    "outdated",
+  ];
+  const lowered = text.toLowerCase();
+  return patterns.some((item) => lowered.includes(item.toLowerCase()));
+}
+
+function rewriteSearchQuery(query: string): string {
+  return query
+    .replace(/\b(please|帮我|请问|可以|一下|谢谢|thx|thanks)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function shellErrorLine(output: string): string | null {
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^stdout:|^stderr:|^exit_code:/i.test(line));
+  return lines[0] ?? null;
+}
+
+export function isToolErrorSearchTrigger(output: string): boolean {
+  const exitMatch = output.match(/exit_code:\s*(-?\d+)/i);
+  const exitCode = exitMatch ? Number.parseInt(exitMatch[1], 10) : 0;
+  if (!Number.isFinite(exitCode) || exitCode === 0) {
+    return false;
+  }
+  const patterns = [
+    /not found/i,
+    /unknown option/i,
+    /unrecognized/i,
+    /deprecated/i,
+    /ModuleNotFoundError/i,
+    /Cannot find module/i,
+    /command not found/i,
+    /error TS\d+/i,
+  ];
+  return patterns.some((pattern) => pattern.test(output));
+}

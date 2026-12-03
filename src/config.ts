@@ -1,0 +1,667 @@
+import { mkdir, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import {
+  getProviderPreset,
+  type ModelCapabilityConfig,
+  type ProviderType,
+} from "./model/presets";
+
+export interface ProviderConfig {
+  type: ProviderType;
+  baseURL: string;
+  apiKeyEnv: string;
+  headers: Record<string, string>;
+  models?: Record<string, ModelCapabilityConfig>;
+}
+
+export interface ModelSelectionConfig {
+  provider: string;
+  model: string;
+  temperature?: number;
+  reasoningEffort?: string;
+}
+
+export interface EmbeddingConfig {
+  backend: "auto" | "transformers" | "lexical";
+  model: string;
+  prefix: string;
+}
+
+export interface RouterConfig {
+  mode: "off" | "auto";
+  stickyMargin: number;
+  ambiguityMargin: number;
+  newTopicThreshold: number | null;
+  llmFallback: boolean;
+  topK: number;
+}
+
+export interface ContextConfig {
+  historyTokenBudget: number;
+  globalTail: boolean;
+  globalTailExchanges: number;
+}
+
+export interface AgentRuntimeConfig {
+  maxSteps: number;
+}
+
+export interface MemoryCompactionConfig {
+  enabled: boolean;
+  contextBudgetTokens: number;
+  triggerRatio: number;
+  keepRecentExchanges: number;
+}
+
+export interface MemoryConfig {
+  injectTokenBudget: number;
+  compaction: MemoryCompactionConfig;
+}
+
+export interface KbConfig {
+  injectTokenBudget: number;
+}
+
+export interface TasksConfig {
+  maxConcurrent: number;
+  allowWrite: boolean;
+}
+
+export interface SearchConfig {
+  backend: "duckduckgo" | "searxng" | "brave" | "tavily" | "off";
+  searxngURL: string;
+  autoApprove: boolean;
+  preRetrieval: boolean;
+  injectTokenBudget: number;
+  timeoutMs: number;
+  onToolError: boolean;
+  proxyURL: string | null;
+}
+
+export interface ToolsConfig {
+  maxOutputChars: number;
+  allowOutsideCwd: boolean;
+  autoApprove: string[];
+}
+
+export interface RulesConfig {
+  enabled: boolean;
+  maxTokens: number;
+}
+
+export interface CatalogConfig {
+  enabled: boolean;
+  ttlHours: number;
+}
+
+export interface PersonaConfig {
+  enabled: boolean;
+  tone: string;
+  detail: string;
+  format: string;
+  styleAdjust: Record<string, string>;
+}
+
+export interface LanguageConfig {
+  thinking: "auto" | "en";
+  reply: "follow_user";
+}
+
+export interface AgentConfig {
+  providers: Record<string, ProviderConfig>;
+  models: {
+    main: ModelSelectionConfig;
+    aux: ModelSelectionConfig;
+  };
+  embedding: EmbeddingConfig;
+  router: RouterConfig;
+  context: ContextConfig;
+  agent: AgentRuntimeConfig;
+  memory: MemoryConfig;
+  kb: KbConfig;
+  tasks: TasksConfig;
+  search: SearchConfig;
+  tools: ToolsConfig;
+  rules: RulesConfig;
+  catalog: CatalogConfig;
+  persona: PersonaConfig;
+  language: LanguageConfig;
+  showReasoning: boolean;
+  dataDir: string;
+}
+
+const defaults: AgentConfig = {
+  providers: {
+    "kimi-code-cn": {
+      type: "openai-compatible",
+      baseURL: "https://api.kimi.com/coding/v1",
+      apiKeyEnv: "KIMI_API_KEY",
+      headers: {},
+    },
+  },
+  models: {
+    main: {
+      provider: "kimi-code-cn",
+      model: "kimi-for-coding",
+    },
+    aux: {
+      provider: "kimi-code-cn",
+      model: "kimi-for-coding",
+    },
+  },
+  embedding: {
+    backend: "lexical",
+    model: "Xenova/multilingual-e5-small",
+    prefix: "query: ",
+  },
+  router: {
+    mode: "off",
+    stickyMargin: 0.05,
+    ambiguityMargin: 0.03,
+    newTopicThreshold: null,
+    llmFallback: true,
+    topK: 3,
+  },
+  context: {
+    historyTokenBudget: 24000,
+    globalTail: false,
+    globalTailExchanges: 2,
+  },
+  agent: {
+    maxSteps: 25,
+  },
+  memory: {
+    injectTokenBudget: 4000,
+    compaction: {
+      enabled: true,
+      contextBudgetTokens: 24000,
+      triggerRatio: 0.65,
+      keepRecentExchanges: 6,
+    },
+  },
+  kb: {
+    injectTokenBudget: 2500,
+  },
+  tasks: {
+    maxConcurrent: 1,
+    allowWrite: false,
+  },
+  search: {
+    backend: "duckduckgo",
+    searxngURL: "http://localhost:8080",
+    autoApprove: true,
+    preRetrieval: true,
+    injectTokenBudget: 2500,
+    timeoutMs: 8000,
+    onToolError: true,
+    proxyURL: null,
+  },
+  tools: {
+    maxOutputChars: 12000,
+    allowOutsideCwd: false,
+    autoApprove: [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep",
+      "memory_search",
+      "memory_save",
+      "memory_forget",
+    ],
+  },
+  rules: {
+    enabled: true,
+    maxTokens: 4000,
+  },
+  catalog: {
+    enabled: true,
+    ttlHours: 24,
+  },
+  persona: {
+    enabled: false,
+    tone: "",
+    detail: "",
+    format: "",
+    styleAdjust: {},
+  },
+  language: {
+    thinking: "auto",
+    reply: "follow_user",
+  },
+  showReasoning: false,
+  dataDir: "./data",
+};
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function normalizeHeaders(value: unknown): Record<string, string> {
+  if (!isObject(value)) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(value).filter(([, v]) => typeof v === "string") as Array<
+      [string, string]
+    >,
+  );
+}
+
+function mergeProviders(partial: Record<string, unknown>): Record<string, ProviderConfig> {
+  const providersInput = isObject(partial.providers) ? partial.providers : {};
+  const providers: Record<string, ProviderConfig> = {};
+  for (const [name, rawProvider] of Object.entries(providersInput)) {
+    if (!isObject(rawProvider)) {
+      continue;
+    }
+    const type =
+      rawProvider.type === "openai-compatible" || rawProvider.type === "anthropic"
+        ? rawProvider.type
+        : "openai-compatible";
+    const modelsInput = isObject(rawProvider.models) ? rawProvider.models : {};
+    const models: Record<string, ModelCapabilityConfig> = {};
+    for (const [modelId, rawModel] of Object.entries(modelsInput)) {
+      if (!isObject(rawModel)) {
+        continue;
+      }
+      models[modelId] = {
+        contextWindow:
+          typeof rawModel.contextWindow === "number" && rawModel.contextWindow > 0
+            ? Math.floor(rawModel.contextWindow)
+            : undefined,
+        maxOutput:
+          typeof rawModel.maxOutput === "number" && rawModel.maxOutput > 0
+            ? Math.floor(rawModel.maxOutput)
+            : undefined,
+        reasoning:
+          typeof rawModel.reasoning === "boolean" ? rawModel.reasoning : undefined,
+      };
+    }
+    providers[name] = {
+      type,
+      baseURL:
+        typeof rawProvider.baseURL === "string"
+          ? rawProvider.baseURL
+          : defaults.providers["kimi-code-cn"].baseURL,
+      apiKeyEnv:
+        typeof rawProvider.apiKeyEnv === "string"
+          ? rawProvider.apiKeyEnv
+          : defaults.providers["kimi-code-cn"].apiKeyEnv,
+      headers: normalizeHeaders(rawProvider.headers),
+      models,
+    };
+  }
+  return providers;
+}
+
+function mapLegacyProvider(partial: Record<string, unknown>): {
+  providers: Record<string, ProviderConfig>;
+  modelsMain: ModelSelectionConfig;
+} | null {
+  if (!isObject(partial.provider)) {
+    return null;
+  }
+  const legacy = partial.provider;
+  const model =
+    typeof legacy.model === "string" ? legacy.model : defaults.models.main.model;
+  const provider: ProviderConfig = {
+    type: "openai-compatible",
+    baseURL:
+      typeof legacy.baseURL === "string"
+        ? legacy.baseURL
+        : defaults.providers["kimi-code-cn"].baseURL,
+    apiKeyEnv:
+      typeof legacy.apiKeyEnv === "string"
+        ? legacy.apiKeyEnv
+        : defaults.providers["kimi-code-cn"].apiKeyEnv,
+    headers: normalizeHeaders(legacy.headers),
+    models: {
+      [model]: {},
+    },
+  };
+  return {
+    providers: { default: provider },
+    modelsMain: {
+      provider: "default",
+      model,
+      temperature: typeof legacy.temperature === "number" ? legacy.temperature : undefined,
+    },
+  };
+}
+
+function resolveProviderConfig(
+  name: string,
+  providers: Record<string, ProviderConfig>,
+): ProviderConfig | null {
+  if (providers[name]) {
+    return providers[name];
+  }
+  const preset = getProviderPreset(name);
+  if (!preset) {
+    return null;
+  }
+  return {
+    type: preset.type,
+    baseURL: preset.baseURL,
+    apiKeyEnv: preset.apiKeyEnv,
+    headers: preset.headers ?? {},
+    models: preset.models ?? {},
+  };
+}
+
+function normalizeModelSelection(
+  raw: unknown,
+  fallback: ModelSelectionConfig,
+): ModelSelectionConfig {
+  const base = isObject(raw) ? raw : {};
+  return {
+    provider:
+      typeof base.provider === "string" ? base.provider : fallback.provider,
+    model: typeof base.model === "string" ? base.model : fallback.model,
+    temperature:
+      typeof base.temperature === "number" ? base.temperature : fallback.temperature,
+    reasoningEffort:
+      typeof base.reasoningEffort === "string"
+        ? base.reasoningEffort
+        : fallback.reasoningEffort,
+  };
+}
+
+function mergeConfig(partial: unknown): AgentConfig {
+  if (!isObject(partial)) {
+    return structuredClone(defaults);
+  }
+
+  const legacy = mapLegacyProvider(partial);
+  const providerMap =
+    Object.keys(mergeProviders(partial)).length > 0
+      ? mergeProviders(partial)
+      : legacy?.providers ?? structuredClone(defaults.providers);
+  const modelsInput = isObject(partial.models) ? partial.models : {};
+  const mainSelection = normalizeModelSelection(
+    modelsInput.main,
+    legacy?.modelsMain ?? defaults.models.main,
+  );
+  const auxSelection = normalizeModelSelection(modelsInput.aux, mainSelection);
+
+  for (const selection of [mainSelection, auxSelection]) {
+    const provider = resolveProviderConfig(selection.provider, providerMap);
+    if (!provider) {
+      selection.provider = defaults.models.main.provider;
+      selection.model = defaults.models.main.model;
+      continue;
+    }
+    providerMap[selection.provider] = provider;
+  }
+
+  const embeddingInput = isObject(partial.embedding) ? partial.embedding : {};
+  const routerInput = isObject(partial.router) ? partial.router : {};
+  const contextInput = isObject(partial.context) ? partial.context : {};
+  const agentInput = isObject(partial.agent) ? partial.agent : {};
+  const memoryInput = isObject(partial.memory) ? partial.memory : {};
+  const memoryCompactionInput = isObject(memoryInput.compaction)
+    ? memoryInput.compaction
+    : {};
+  const searchInput = isObject(partial.search) ? partial.search : {};
+  const kbInput = isObject(partial.kb) ? partial.kb : {};
+  const tasksInput = isObject(partial.tasks) ? partial.tasks : {};
+  const toolsInput = isObject(partial.tools) ? partial.tools : {};
+  const rulesInput = isObject(partial.rules) ? partial.rules : {};
+  const personaInput = isObject(partial.persona) ? partial.persona : {};
+  const languageInput = isObject(partial.language) ? partial.language : {};
+  const catalogInput = isObject(partial.catalog) ? partial.catalog : {};
+
+  const config: AgentConfig = {
+    providers: providerMap,
+    models: {
+      main: mainSelection,
+      aux: auxSelection,
+    },
+    embedding: {
+      backend:
+        embeddingInput.backend === "auto" ||
+        embeddingInput.backend === "transformers" ||
+        embeddingInput.backend === "lexical"
+          ? embeddingInput.backend
+          : defaults.embedding.backend,
+      model:
+        typeof embeddingInput.model === "string"
+          ? embeddingInput.model
+          : defaults.embedding.model,
+      prefix:
+        typeof embeddingInput.prefix === "string"
+          ? embeddingInput.prefix
+          : defaults.embedding.prefix,
+    },
+    router: {
+      mode:
+        routerInput.mode === "off" || routerInput.mode === "auto"
+          ? routerInput.mode
+          : defaults.router.mode,
+      stickyMargin:
+        typeof routerInput.stickyMargin === "number"
+          ? routerInput.stickyMargin
+          : defaults.router.stickyMargin,
+      ambiguityMargin:
+        typeof routerInput.ambiguityMargin === "number"
+          ? routerInput.ambiguityMargin
+          : defaults.router.ambiguityMargin,
+      newTopicThreshold:
+        typeof routerInput.newTopicThreshold === "number"
+          ? routerInput.newTopicThreshold
+          : defaults.router.newTopicThreshold,
+      llmFallback:
+        typeof routerInput.llmFallback === "boolean"
+          ? routerInput.llmFallback
+          : defaults.router.llmFallback,
+      topK:
+        typeof routerInput.topK === "number" && routerInput.topK > 0
+          ? Math.floor(routerInput.topK)
+          : defaults.router.topK,
+    },
+    context: {
+      historyTokenBudget:
+        typeof contextInput.historyTokenBudget === "number"
+          ? contextInput.historyTokenBudget
+          : defaults.context.historyTokenBudget,
+      globalTail:
+        typeof contextInput.globalTail === "boolean"
+          ? contextInput.globalTail
+          : defaults.context.globalTail,
+      globalTailExchanges:
+        typeof contextInput.globalTailExchanges === "number" &&
+        contextInput.globalTailExchanges > 0
+          ? Math.floor(contextInput.globalTailExchanges)
+          : defaults.context.globalTailExchanges,
+    },
+    agent: {
+      maxSteps:
+        typeof agentInput.maxSteps === "number" && agentInput.maxSteps > 0
+          ? Math.floor(agentInput.maxSteps)
+          : defaults.agent.maxSteps,
+    },
+    memory: {
+      injectTokenBudget:
+        typeof memoryInput.injectTokenBudget === "number" &&
+        memoryInput.injectTokenBudget > 0
+          ? Math.floor(memoryInput.injectTokenBudget)
+          : defaults.memory.injectTokenBudget,
+      compaction: {
+        enabled:
+          typeof memoryCompactionInput.enabled === "boolean"
+            ? memoryCompactionInput.enabled
+            : defaults.memory.compaction.enabled,
+        contextBudgetTokens:
+          typeof memoryCompactionInput.contextBudgetTokens === "number" &&
+          memoryCompactionInput.contextBudgetTokens > 0
+            ? Math.floor(memoryCompactionInput.contextBudgetTokens)
+            : defaults.memory.compaction.contextBudgetTokens,
+        triggerRatio:
+          typeof memoryCompactionInput.triggerRatio === "number" &&
+          memoryCompactionInput.triggerRatio > 0 &&
+          memoryCompactionInput.triggerRatio <= 1
+            ? memoryCompactionInput.triggerRatio
+            : defaults.memory.compaction.triggerRatio,
+        keepRecentExchanges:
+          typeof memoryCompactionInput.keepRecentExchanges === "number" &&
+          memoryCompactionInput.keepRecentExchanges > 0
+            ? Math.floor(memoryCompactionInput.keepRecentExchanges)
+            : defaults.memory.compaction.keepRecentExchanges,
+      },
+    },
+    kb: {
+      injectTokenBudget:
+        typeof kbInput.injectTokenBudget === "number" && kbInput.injectTokenBudget > 0
+          ? Math.floor(kbInput.injectTokenBudget)
+          : defaults.kb.injectTokenBudget,
+    },
+    tasks: {
+      maxConcurrent:
+        typeof tasksInput.maxConcurrent === "number" && tasksInput.maxConcurrent > 0
+          ? Math.floor(tasksInput.maxConcurrent)
+          : defaults.tasks.maxConcurrent,
+      allowWrite:
+        typeof tasksInput.allowWrite === "boolean"
+          ? tasksInput.allowWrite
+          : defaults.tasks.allowWrite,
+    },
+    search: {
+      backend:
+        searchInput.backend === "duckduckgo" ||
+        searchInput.backend === "searxng" ||
+        searchInput.backend === "brave" ||
+        searchInput.backend === "tavily" ||
+        searchInput.backend === "off"
+          ? searchInput.backend
+          : defaults.search.backend,
+      searxngURL:
+        typeof searchInput.searxngURL === "string"
+          ? searchInput.searxngURL
+          : defaults.search.searxngURL,
+      autoApprove:
+        typeof searchInput.autoApprove === "boolean"
+          ? searchInput.autoApprove
+          : defaults.search.autoApprove,
+      preRetrieval:
+        typeof searchInput.preRetrieval === "boolean"
+          ? searchInput.preRetrieval
+          : defaults.search.preRetrieval,
+      injectTokenBudget:
+        typeof searchInput.injectTokenBudget === "number" &&
+        searchInput.injectTokenBudget > 0
+          ? Math.floor(searchInput.injectTokenBudget)
+          : defaults.search.injectTokenBudget,
+      timeoutMs:
+        typeof searchInput.timeoutMs === "number" && searchInput.timeoutMs > 0
+          ? Math.floor(searchInput.timeoutMs)
+          : defaults.search.timeoutMs,
+      onToolError:
+        typeof searchInput.onToolError === "boolean"
+          ? searchInput.onToolError
+          : defaults.search.onToolError,
+      proxyURL:
+        typeof searchInput.proxyURL === "string" && searchInput.proxyURL.trim()
+          ? searchInput.proxyURL.trim()
+          : defaults.search.proxyURL,
+    },
+    tools: {
+      maxOutputChars:
+        typeof toolsInput.maxOutputChars === "number" && toolsInput.maxOutputChars > 0
+          ? Math.floor(toolsInput.maxOutputChars)
+          : defaults.tools.maxOutputChars,
+      allowOutsideCwd:
+        typeof toolsInput.allowOutsideCwd === "boolean"
+          ? toolsInput.allowOutsideCwd
+          : defaults.tools.allowOutsideCwd,
+      autoApprove: Array.isArray(toolsInput.autoApprove)
+        ? toolsInput.autoApprove.filter((v): v is string => typeof v === "string")
+        : defaults.tools.autoApprove,
+    },
+    rules: {
+      enabled:
+        typeof rulesInput.enabled === "boolean"
+          ? rulesInput.enabled
+          : defaults.rules.enabled,
+      maxTokens:
+        typeof rulesInput.maxTokens === "number" && rulesInput.maxTokens > 0
+          ? Math.floor(rulesInput.maxTokens)
+          : defaults.rules.maxTokens,
+    },
+    catalog: {
+      enabled:
+        typeof catalogInput.enabled === "boolean"
+          ? catalogInput.enabled
+          : defaults.catalog.enabled,
+      ttlHours:
+        typeof catalogInput.ttlHours === "number" && catalogInput.ttlHours > 0
+          ? Math.floor(catalogInput.ttlHours)
+          : defaults.catalog.ttlHours,
+    },
+    persona: {
+      enabled:
+        typeof personaInput.enabled === "boolean"
+          ? personaInput.enabled
+          : defaults.persona.enabled,
+      tone: typeof personaInput.tone === "string" ? personaInput.tone : defaults.persona.tone,
+      detail:
+        typeof personaInput.detail === "string"
+          ? personaInput.detail
+          : defaults.persona.detail,
+      format:
+        typeof personaInput.format === "string"
+          ? personaInput.format
+          : defaults.persona.format,
+      styleAdjust: isObject(personaInput.styleAdjust)
+        ? Object.fromEntries(
+            Object.entries(personaInput.styleAdjust).filter(
+              ([, v]) => typeof v === "string",
+            ) as Array<[string, string]>,
+          )
+        : defaults.persona.styleAdjust,
+    },
+    language: {
+      thinking: languageInput.thinking === "en" ? "en" : defaults.language.thinking,
+      reply: "follow_user",
+    },
+    showReasoning:
+      typeof partial.showReasoning === "boolean"
+        ? partial.showReasoning
+        : defaults.showReasoning,
+    dataDir:
+      typeof partial.dataDir === "string" ? partial.dataDir : defaults.dataDir,
+  };
+
+  const mainProvider = config.providers[config.models.main.provider];
+  const mainModelMeta = mainProvider?.models?.[config.models.main.model];
+  if (typeof mainModelMeta?.contextWindow === "number" && mainModelMeta.contextWindow > 0) {
+    const cap = Math.floor(mainModelMeta.contextWindow * 0.7);
+    config.memory.compaction.contextBudgetTokens = Math.min(
+      config.memory.compaction.contextBudgetTokens,
+      cap,
+    );
+  }
+
+  return config;
+}
+
+export interface LoadedConfig {
+  config: AgentConfig;
+  configPath: string;
+  dataDirAbs: string;
+}
+
+export async function loadConfig(cwd: string): Promise<LoadedConfig> {
+  const configPath = resolve(cwd, "config.json");
+  let parsed: unknown = {};
+  try {
+    const raw = await readFile(configPath, "utf8");
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = {};
+  }
+  const config = mergeConfig(parsed);
+  const dataDirAbs = resolve(cwd, config.dataDir);
+  await mkdir(dataDirAbs, { recursive: true });
+
+  return { config, configPath, dataDirAbs };
+}

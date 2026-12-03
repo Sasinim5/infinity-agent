@@ -1,0 +1,68 @@
+{
+  "providers": {
+    "kimi-code-global": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.kimi.ai/coding/v1",
+      "apiKeyEnv": "KIMI_API_KEY",
+      "headers": {}
+    },
+    "moonshot-cn": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.moonshot.cn/v1",
+      "apiKeyEnv": "MOONSHOT_API_KEY",
+      "headers": {}
+    },
+    "moonshot": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.moonshot.ai/v1",
+      "apiKeyEnv": "MOONSHOT_API_KEY",
+      "headers": {}
+    },
+    "openai": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.openai.com/v1",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "headers": {}
+    },
+    "deepseek": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "headers": {}
+    },
+    "openrouter": {
+      "type": "openai-compatible",
+      "baseURL": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "headers": {}
+    },
+    "zai-coding": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.z.ai/api/coding/paas/v4",
+      "apiKeyEnv": "ZAI_API_KEY",
+      "headers": {}
+    },
+    "ollama": {
+      "type": "openai-compatible",
+      "baseURL": "http://localhost:11434/v1",
+      "apiKeyEnv": "",
+      "headers": {}
+    },
+    "anthropic": {
+      "type": "anthropic",
+      "baseURL": "https://api.anthropic.com/v1",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "headers": {}
+    }
+  },
+  "models": {
+    "main": {
+      "provider": "openai",
+      "model": "gpt-4.1"
+    },
+    "aux": {
+      "provider": "anthropic",
+      "model": "claude-3-7-sonnet-latest"
+    }
+  }
+}
