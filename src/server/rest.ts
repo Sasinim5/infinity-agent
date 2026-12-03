@@ -1,5 +1,7 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, readdir, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
@@ -103,6 +105,53 @@ export async function handleRest(
   }
 
   try {
+    // ---- Filesystem browsing (workspace folder picker; local single-user server) ----
+    if (path === "/api/fs/list" && method === "GET") {
+      const requested = url.searchParams.get("path")?.trim() ?? "";
+      const isWin = process.platform === "win32";
+      if (!requested && isWin) {
+        // no path on Windows → drive letter list
+        const drives: Array<{ name: string; path: string }> = [];
+        for (const letter of "CDEFGHIJKLMNOPQRSTUVWXYZAB") {
+          const root = `${letter}:\\`;
+          try {
+            await readdir(root);
+            drives.push({ name: root, path: root });
+          } catch {
+            // drive not present / not readable
+          }
+        }
+        return json({ path: "", parent: null, sep: "\\", dirs: drives });
+      }
+      const abs = resolve(requested || homedir());
+      let entries;
+      try {
+        entries = await readdir(abs, { withFileTypes: true });
+      } catch (error) {
+        return jsonError(
+          `cannot list ${abs}: ${error instanceof Error ? error.message : String(error)}`,
+          400,
+        );
+      }
+      const dirs = entries
+        .filter((entry) => {
+          try {
+            return (
+              entry.isDirectory() ||
+              (entry.isSymbolicLink() && statSync(join(abs, entry.name)).isDirectory())
+            );
+          } catch {
+            return false;
+          }
+        })
+        .map((entry) => ({ name: entry.name, path: join(abs, entry.name) }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const parentAbs = dirname(abs);
+      // at a drive/filesystem root, parent of "C:\" is itself → signal drive list with ""
+      const parent = parentAbs === abs ? (isWin ? "" : null) : parentAbs;
+      return json({ path: abs, parent, sep: isWin ? "\\" : "/", dirs });
+    }
+
     // ---- Sessions ----
     if (path === "/api/sessions" && method === "GET") {
       return json(sessionSummaries(ctx));
