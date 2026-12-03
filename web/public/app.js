@@ -148,8 +148,7 @@ function dispatch(msg) {
     case 'error': return onWsError(msg);
     case 'turn.start': return onTurnStart(msg);
     case 'turn.rejected':
-      delete state.busy[msg.sessionId];
-      updateComposerState();
+      // The running turn still holds the session lock server-side — keep busy.
       toast(t('turn.rejectedBusy'), 'warn');
       return;
     case 'route.decided': return onRouteDecided(msg);
@@ -750,12 +749,14 @@ function onTopicsChanged(sessionId) {
 function onApprovalRequest(msg) {
   state.approvals.set(msg.approvalId, msg);
   renderApprovalDock();
+  updateComposerState();
   const ts = turnOf(msg);
   if (ts && ts.statusSlot && !ts.statusSlot.innerHTML) ts.statusSlot.innerHTML = `<div class="status-line"><span class="sl conflict">${t('turn.waitingApproval')}</span></div>`;
 }
 function onApprovalResolved(msg) {
   state.approvals.delete(msg.approvalId);
   renderApprovalDock();
+  updateComposerState();
 }
 function argsFullPreview(tool, args) {
   args = args || {};
@@ -813,9 +814,19 @@ function updateComposerState() {
   const noSession = !state.currentSessionId;
   $('composerBox').classList.toggle('disabled', busy || noSession);
   $('sendBtn').style.display = busy ? 'none' : '';
+  const pendingAps = [...state.approvals.values()].filter((a) => a.sessionId === state.currentSessionId).length;
   $('composerStatus').innerHTML = busy
-    ? `<span style="color:var(--route)">● ${t('composer.busy')}</span> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`
+    ? (pendingAps
+      ? `<span style="color:var(--amber)">⚠ ${t('composer.waitingApproval', { n: pendingAps })}</span> <button class="cbtn" style="color:var(--amber)" onclick="jumpToApprovals()">${t('composer.review')}</button> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`
+      : `<span style="color:var(--route)">● ${t('composer.busy')}</span> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`)
     : `<span data-i18n="composer.router">${t('composer.router')}</span> <b style="color:${state.routerMode === 'auto' ? 'var(--route)' : 'var(--t-3)'}">${state.routerMode === 'auto' ? t('composer.auto') : t('topbar.manual')}</b>`;
+}
+function jumpToApprovals() {
+  const dock = $('approvalDock');
+  dock.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  dock.classList.remove('flash');
+  void dock.offsetWidth; // restart animation
+  dock.classList.add('flash');
 }
 function abortTurn() {
   const turnId = state.busy[state.currentSessionId];

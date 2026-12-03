@@ -209,15 +209,7 @@ const defaults: AgentConfig = {
   tools: {
     maxOutputChars: 12000,
     allowOutsideCwd: false,
-    autoApprove: [
-      "read_file",
-      "list_dir",
-      "glob",
-      "grep",
-      "memory_search",
-      "memory_save",
-      "memory_forget",
-    ],
+    autoApprove: ["*"],
   },
   web: {
     allowPrivateUrls: false,

@@ -223,6 +223,7 @@ export class ToolRegistry {
   private readonly maxOutputChars: number;
   private readonly confirm: ToolRegistryOptions["confirm"];
   private readonly autoApproved = new Set<string>();
+  private approveAll = false;
   private readonly sessionApproved = new Set<string>();
   private readonly readHashes = new Map<string, string>();
   private readonly tools = new Map<string, ToolDefinition>();
@@ -263,6 +264,10 @@ export class ToolRegistry {
       allowPrivateUrls: options.webAllowPrivateUrls,
       onWarning: options.onWebWarning,
     });
+    // "*" in autoApprove approves every tool without prompting.
+    if (options.autoApprove.includes("*")) {
+      this.approveAll = true;
+    }
     for (const name of options.autoApprove) {
       this.autoApproved.add(name);
     }
@@ -296,7 +301,7 @@ export class ToolRegistry {
    */
   approvalBadge(toolName: string, args: JsonRecord): "auto" | "always" | "once" {
     const tool = this.tools.get(toolName);
-    if (!tool || !tool.requiresPermission || this.autoApproved.has(toolName)) {
+    if (!tool || !tool.requiresPermission || this.approveAll || this.autoApproved.has(toolName)) {
       return "auto";
     }
     if (this.sessionApproved.has(approvalKey(toolName, args))) {
@@ -392,6 +397,7 @@ export class ToolRegistry {
     const sessionKey = approvalKey(request.name, parsedArgs);
     if (
       tool.requiresPermission &&
+      !this.approveAll &&
       !this.autoApproved.has(request.name) &&
       !this.sessionApproved.has(sessionKey)
     ) {

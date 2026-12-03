@@ -3,3 +3,4 @@ data/
 config.json
 docs/
 .slim/deepwork/
+.tmp_oc/

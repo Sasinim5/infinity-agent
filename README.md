@@ -183,7 +183,7 @@ Single CLI chat with hidden topic sessions (manual by default, optional auto rou
 - `memory.compaction`: background compaction controls.
 - `tools.maxOutputChars`: truncate tool output (default `12000`).
 - `tools.allowOutsideCwd`: allow paths outside cwd (default `false`).
-- `tools.autoApprove`: default includes `memory_search`, `memory_save`, `memory_forget`.
+- `tools.autoApprove`: tool names that skip the confirmation prompt; `"*"` (the default) auto-approves all tools.
 - `rules.enabled` / `rules.maxTokens`: project-rules loading and token budget.
 - `catalog.enabled` + `catalog.ttlHours`: models.dev catalog refresh toggle/TTL.
 

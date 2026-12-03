@@ -17,6 +17,14 @@ if not exist "config.json" if exist "config.example.json" (
 
 if "%IA_PORT%"=="" set "IA_PORT=8788"
 
+set "PORT_IN_USE="
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:":%IA_PORT% .*LISTENING"') do (
+  echo Port %IA_PORT% is in use by PID %%P, killing it...
+  taskkill /PID %%P /F >nul 2>nul
+  set "PORT_IN_USE=1"
+)
+if defined PORT_IN_USE timeout /t 1 /nobreak >nul
+
 echo.
 echo   Infinity Agent Web UI
 echo   http://127.0.0.1:%IA_PORT%
