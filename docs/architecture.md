@@ -1246,3 +1246,27 @@ for await (const ev of ai.loop({ model: kimi.model("kimi-for-coding"), messages,
 **待办（分发给他人使用前再做）**：可选"系统钥匙串"模式——Windows 凭据管理器 / macOS Keychain / Linux Secret Service，失败回退 auth.json。
 - 难点：Bun 无内置钥匙串 API；需要原生依赖（需审批）或调用系统命令（Windows `cmdkey`/PowerShell、macOS `security`、Linux `secret-tool`），各平台分别实现。
 - 放在 `src/auth/credentials.ts` 的存储接口之后，配置项例如 `auth.store: "file" | "keychain"`。
+
+---
+
+## 16. 指令语言与模型档案（2026-12-03，后话立项，暂未实现）
+
+**问题**：不同模型对不同语言指令的理解/服从度不同，是否按当前（子任务）模型决定提示词用英文还是中文。
+
+**校准结论**：对当前一线模型（Kimi K2.8 / DeepSeek / GPT / Claude），指令语言的实际影响**很小**——均为双语训练。真正影响质量的优先级：
+1. **一致性**：指令/契约/工具描述混用中英，比"选哪种语言"更伤（模型需跨语言对齐语义，易漏约束）。
+2. **指令语言与输出语言分离**：英文指令 ≠ 英文回答；"英文思考、用户语言回答"是常见最优（已有 `language.thinking` / `language.reply` 雏形）。
+3. **特定模型偏好**：个别模型对某语言指令遵循更稳——这正是模型档案该记录的一维。
+
+**设计（启用时按此实现）**：
+- 配置：`language.instructions: "auto" | "en" | "zh"`（默认 `auto`）。
+- `auto` = 英文指令层，除非模型档案（provider/model 查表，接 catalog/presets 通道）中该模型记录 `instructionLanguage: "zh"`。
+- 作用范围：
+  | 层 | 处理 |
+  |---|---|
+  | `EXECUTOR_CONTRACT`、任务契约头部、系统提示骨架 | 按（子任务）模型本地化——`getExecutorContract(lang)` |
+  | 工具 schema 描述 | **保持英文**（结构化字段，所有模型均可，避免双份维护） |
+  | 主 agent 写给子 agent 的任务书 | 跟随主 agent 自然产出；`spawn_task` 描述加一句"契约语言与执行模型偏好一致" |
+- 实现量预估：小（常量→按模型查表选语言）。
+
+**启用触发条件**（不提前做）：实测发现某模型指令遵循异常时，**先查语言匹配**再调 prompt；确认是语言因素后启用本节设计并记录该模型的档案条目。
