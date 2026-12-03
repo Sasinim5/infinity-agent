@@ -396,7 +396,7 @@ function renderMessage(m) {
       </div>`;
     }
     return `<div class="msg user"><div class="avatar">Y</div><div class="msg-body">
-      ${route}<div class="bubble"><div class="md">${md(m.content)}</div></div>
+      <div class="bubble"><div class="md">${md(m.content)}</div></div>${route}
       <div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(m.createdAt))}</time></div>
     </div></div>`;
   }
@@ -426,7 +426,7 @@ function newTurnState(sessionId, turnId, topicId, userText) {
   if (userText) {
     const u = document.createElement('div');
     u.className = 'msg user';
-    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(userText)}</div></div></div>`;
+    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(userText)}</div></div><div class="route-slot"></div></div>`;
     root.appendChild(u);
   }
   const a = document.createElement('div');
@@ -438,7 +438,7 @@ function newTurnState(sessionId, turnId, topicId, userText) {
   </div>`;
   root.appendChild(a);
   ts.assistantEl = a;
-  ts.routeSlot = a.querySelector('.route-slot');
+  ts.routeSlot = root.querySelector('.route-slot');
   ts.injectSlot = a.querySelector('.inject-slot');
   ts.reasonSlot = a.querySelector('.reason-slot');
   ts.bubbleEl = a.querySelector('.bubble-text');
