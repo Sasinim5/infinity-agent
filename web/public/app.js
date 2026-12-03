@@ -367,7 +367,11 @@ function renderStreamEmpty(text) {
 function renderHistory(topicId) {
   const cache = state.msgCache[topicId];
   const inner = $('streamInner');
-  if (!cache || !cache.messages.length) { inner.innerHTML = `<div class="empty"><div class="big">∞</div>${t('empty.noMessages')}</div>`; return; }
+  const eph = (state.ephemeral && state.ephemeral[topicId]) || [];
+  if (!cache || !cache.messages.length) {
+    inner.innerHTML = eph.length ? eph.join('') : `<div class="empty"><div class="big">∞</div>${t('empty.noMessages')}</div>`;
+    return;
+  }
   let html = '';
   if (cache.hasMore) html += `<button class="load-more" onclick="loadMessages('${topicId}', ${cache.messages[0].id})">${t('turn.loadMore')}</button>`;
   let lastDay = '';
@@ -376,6 +380,7 @@ function renderHistory(topicId) {
     if (day && day !== lastDay) { lastDay = day; html += `<div class="day">${esc(day)}</div>`; }
     html += renderMessage(m);
   }
+  html += eph.join('');
   inner.innerHTML = html;
   $('stream').scrollTop = $('stream').scrollHeight;
 }
@@ -463,6 +468,7 @@ function mountBusyPlaceholders() {
 
 function onTurnStart(msg) {
   state.busy[msg.sessionId] = msg.turnId;
+  if (state.ephemeral && msg.topicId) delete state.ephemeral[msg.topicId];
   const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, msg.sessionId === state.currentSessionId ? pendingUserText : null);
   state.turns[msg.turnId] = ts;
   if (msg.sessionId === state.currentSessionId) {
@@ -579,7 +585,18 @@ function onTurnEnd(msg) {
 function onTurnError(msg) {
   const ts = turnOf(msg);
   delete state.busy[msg.sessionId];
-  if (ts) {
+  /* errors are not persisted to history — keep an ephemeral notice per topic
+     so the bubble survives topics.changed-triggered history reloads */
+  const ephTopic = (ts && ts.topicId) || state.viewTopic[msg.sessionId];
+  if (ephTopic) {
+    if (!state.ephemeral) state.ephemeral = {};
+    state.ephemeral[ephTopic] = [...(state.ephemeral[ephTopic] || []),
+      `<div class="err-bubble"><b>✕</b> ${esc(msg.error || 'unknown error')}</div>`].slice(-5);
+  }
+  if (!ts) {
+    /* D3: unknown turnId (e.g. events raced a reconnect) — never fail silently */
+    toast(t('turn.errorBubble', { msg: esc(msg.error || 'unknown error') }), 'error');
+  } else {
     ts.done = true;
     if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
     const cur = ts.bubbleEl.querySelector('.cursor'); if (cur) cur.remove();
@@ -792,7 +809,12 @@ function renderRouterSeg() {
     b.classList.toggle('on', b.dataset.mode === state.routerMode);
     b.classList.toggle('auto', b.dataset.mode === state.routerMode && b.dataset.mode === 'auto');
   });
+  updateComposerPh();
   updateComposerState();
+}
+/* D1: composer placeholder follows router mode */
+function updateComposerPh() {
+  $('composerInput').placeholder = t(state.routerMode === 'auto' ? 'composer.phAuto' : 'composer.phManual');
 }
 async function setRouterMode(mode) {
   try {
@@ -1216,6 +1238,20 @@ function renderModelPicker(filter) {
   const main = state.modelsData?.main;
   const groups = state.modelsData?.groups || [];
   let html = '';
+  /* D2: pinned current-model block — main's provider may be absent from groups
+     (keyless providers don't enter groups), so resolve key status via groups → /api/keys → missing */
+  if (main) {
+    const prov = main.split('/')[0];
+    const g = groups.find((x) => x.provider === prov);
+    const keyStatus = g ? g.keyStatus
+      : (state.keysData?.find((k) => k.provider === prov)?.source || 'missing');
+    const modelId = main.split('/').slice(1).join('/');
+    html += `<div class="mp-provider"><div class="mp-pname">${t('models.currentModel')}</div>
+      <div class="mp-model current">
+        <span class="check">✓</span><span class="m-id">${esc(modelId)}</span>
+        <span class="m-info">${esc(prov)} · <span class="key-src ${esc(keyStatus)}">${esc(keyStatus)}</span></span>
+      </div></div>`;
+  }
   for (const g of groups) {
     const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || g.provider.includes(q));
     if (!models.length) continue;
@@ -1475,5 +1511,6 @@ bind();
 setLang(LANG);
 renderTopics();
 renderStreamEmpty(t('app.connecting'));
+renderRouterSeg();
 updateComposerState();
 connect();

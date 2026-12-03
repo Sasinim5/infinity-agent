@@ -618,6 +618,9 @@ zh: {
 
 /* ---- Pass-1 patches: honest wording for real server behavior ---- */
 Object.assign(I18N.en, {
+  'composer.phAuto':'Message Infinity Agent…  (/ for commands, auto-route is on)',
+  'composer.phManual':'Message Infinity Agent…  (/ for commands)',
+  'models.currentModel':'Current model',
   'settings.filterProviders':'Filter providers…',
   'settings.moreProviders':'…and {n} more — type to filter.',
   'mp.switchNote':'switch applies globally & persists',
@@ -625,6 +628,9 @@ Object.assign(I18N.en, {
   'settings.modelsNote':'<b>main</b> switches globally at runtime (persisted to runtime-state.json); <b>aux</b> is written to <span class="mono">config.json</span> and takes effect after restart. <kbd>⌘P</kbd> switches the same global main model.',
 });
 Object.assign(I18N.zh, {
+  'composer.phAuto':'给 Infinity Agent 发消息…（/ 呼出命令，自动路由已开启）',
+  'composer.phManual':'给 Infinity Agent 发消息…（/ 呼出命令）',
+  'models.currentModel':'当前模型',
   'settings.filterProviders':'筛选服务商…',
   'settings.moreProviders':'另有 {n} 个——输入以筛选。',
   'mp.switchNote':'切换全局生效并持久化',
