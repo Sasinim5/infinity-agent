@@ -1047,6 +1047,11 @@ details.args-fold>summary{
 }
 details.args-fold>summary::-webkit-details-marker{display:none}
 details.args-fold>summary:hover{color:var(--t-1)}
+
+/* model display names (catalog displayName + spec sub-line) */
+.mp-model .m-id{display:flex;flex-direction:column;gap:1px;min-width:0}
+.mp-model .m-spec{font-family:var(--mono);font-size:9.5px;color:var(--t-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill.model .mname{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:bottom}
 </style>
 </head>
 <body>

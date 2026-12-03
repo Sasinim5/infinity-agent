@@ -797,7 +797,9 @@ function pickRouteTarget(targetTopicId) {
 /* ---------------- model pill / chips / topbar ---------------- */
 function renderModelPill() {
   const main = state.modelsData?.main || state.configModels?.main || '';
-  $('modelPillName').textContent = main || '—';
+  const modelId = main.split('/').slice(1).join('/');
+  $('modelPillName').textContent = (state.modelDisplay && state.modelDisplay[main]) || modelId || '—';
+  $('modelPill').title = main ? `${t('topbar.switchModel')} — ${main}` : t('topbar.switchModel');
 }
 function renderRouterSeg() {
   document.querySelectorAll('#routerSeg button').forEach((b) => {
@@ -1109,8 +1111,20 @@ function pvAddCustom() {
 
 /* models (settings section + ⌘P picker share /api/models) */
 async function loadModelsData() {
-  try { state.modelsData = await api('/api/models'); renderModelPill(); } catch { /* keep old */ }
+  try {
+    state.modelsData = await api('/api/models');
+    /* spec → catalog displayName map (fallback to id when absent or identical) */
+    state.modelDisplay = {};
+    for (const g of state.modelsData.groups || []) {
+      for (const m of g.models) {
+        state.modelDisplay[`${g.provider}/${m.model}`] =
+          m.displayName && m.displayName !== m.model ? m.displayName : m.model;
+      }
+    }
+    renderModelPill();
+  } catch { /* keep old */ }
 }
+function displayOf(m) { return m.displayName && m.displayName !== m.model ? m.displayName : m.model; }
 async function loadConfigModels() {
   try { state.configModels = await api('/api/config/models'); renderMselBtn('main'); renderMselBtn('aux'); } catch { }
 }
@@ -1149,13 +1163,13 @@ function renderMselList(which, filter) {
       <span class="check">${!cur ? '✓' : ''}</span><span class="m-id">${t('settings.sameAsMain')}</span><span class="m-info">${t('settings.default')}</span></div>`;
   }
   for (const g of groups) {
-    const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || g.provider.includes(q));
+    const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || (m.displayName || '').toLowerCase().includes(q) || g.provider.includes(q));
     if (!models.length) continue;
     html += `<div class="mp-pname" style="padding:7px 9px 3px">${esc(g.provider)} <span class="key-src ${esc(g.keyStatus)}">${esc(g.keyStatus)}</span></div>`;
     for (const m of models) {
       const spec = specOf(g, m);
       html += `<div class="mp-model ${cur === spec ? 'current' : ''}" onclick="pickMsel('${which}','${esc(spec)}')">
-        <span class="check">${cur === spec ? '✓' : ''}</span><span class="m-id">${esc(m.model)}</span>
+        <span class="check">${cur === spec ? '✓' : ''}</span><span class="m-id">${esc(displayOf(m))}<span class="m-spec">${esc(spec)}</span></span>
         <span class="m-info">${m.contextWindow ? Math.round(m.contextWindow / 1024) + 'k' : ''}${m.local ? ' · local' : ''}</span></div>`;
     }
   }
@@ -1246,20 +1260,21 @@ function renderModelPicker(filter) {
     const keyStatus = g ? g.keyStatus
       : (state.keysData?.find((k) => k.provider === prov)?.source || 'missing');
     const modelId = main.split('/').slice(1).join('/');
+    const dn = (state.modelDisplay && state.modelDisplay[main]) || modelId;
     html += `<div class="mp-provider"><div class="mp-pname">${t('models.currentModel')}</div>
       <div class="mp-model current">
-        <span class="check">✓</span><span class="m-id">${esc(modelId)}</span>
-        <span class="m-info">${esc(prov)} · <span class="key-src ${esc(keyStatus)}">${esc(keyStatus)}</span></span>
+        <span class="check">✓</span><span class="m-id">${esc(dn)}<span class="m-spec">${esc(main)}</span></span>
+        <span class="m-info"><span class="key-src ${esc(keyStatus)}">${esc(keyStatus)}</span></span>
       </div></div>`;
   }
   for (const g of groups) {
-    const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || g.provider.includes(q));
+    const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || (m.displayName || '').toLowerCase().includes(q) || g.provider.includes(q));
     if (!models.length) continue;
     html += `<div class="mp-provider"><div class="mp-pname">${esc(g.provider)} <span class="key-src ${esc(g.keyStatus)}">${esc(g.keyStatus)}</span>
       ${g.keyStatus === 'missing' ? `<span style="margin-left:auto;font-size:10px;color:var(--acc);cursor:pointer" onclick="event.stopPropagation();closeModelPicker();openSettings('providers')">/login</span>` : ''}</div>
       ${models.map((m) => { const spec = specOf(g, m); const cur = spec === main; return `
         <div class="mp-model ${cur ? 'current' : ''}" onclick="pickModel('${esc(spec)}')">
-          <span class="check">${cur ? '✓' : ''}</span><span class="m-id">${esc(m.model)}</span>
+          <span class="check">${cur ? '✓' : ''}</span><span class="m-id">${esc(displayOf(m))}<span class="m-spec">${esc(spec)}</span></span>
           <span class="m-info">${m.contextWindow ? Math.round(m.contextWindow / 1024) + 'k' : ''}${m.local ? ' · local' : ''}${cur ? ' · ' + t('models.current') : ''}</span>
         </div>`; }).join('')}</div>`;
   }
