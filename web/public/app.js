@@ -289,6 +289,115 @@ async function wsCreate() {
     switchWorkspace(s.id);
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
+
+/* ---------------- directory picker (New workspace → Browse…) ---------------- */
+const dp = { path: '', parent: null, sep: '\\', dirs: [], selIndex: -1, loading: false };
+
+async function openDirPicker() {
+  $('dirOverlay').classList.add('open');
+  const start = $('wsNewPath').value.trim();
+  if (start) {
+    const ok = await loadDir(start, { silent: true });
+    if (ok) return;
+    // fall back to drive list when the typed path is not listable
+  }
+  loadDir(null);
+}
+function closeDirPicker() { $('dirOverlay').classList.remove('open'); }
+
+async function loadDir(path, opts = {}) {
+  dp.loading = true;
+  renderDirLoading();
+  try {
+    const data = path === null
+      ? await api('/api/fs/list')
+      : await apiQ('/api/fs/list', { path });
+    dp.path = data.path ?? '';
+    dp.parent = data.parent ?? null;
+    dp.sep = data.sep || '\\';
+    dp.dirs = data.dirs || [];
+    dp.selIndex = dp.dirs.length ? 0 : -1;
+    dp.loading = false;
+    renderDir();
+    return true;
+  } catch (e) {
+    dp.loading = false;
+    if (!opts.silent) toast(t('app.restFailed', { msg: esc(e.message) }), 'error');
+    renderDir(); // stay on the current layer
+    return false;
+  }
+}
+
+function renderDirLoading() {
+  $('dpList').innerHTML = `<div class="empty"><span class="dp-spin">◌</span> ${t('app.loading')}</div>`;
+}
+
+function dpCrumbsHtml() {
+  if (!dp.path) return `<span class="crumb-seg" style="color:var(--t-1);font-weight:600">${t('dp.thisPc')}</span>`;
+  const segs = dp.path.split(dp.sep).filter(Boolean);
+  let acc = '';
+  const parts = [`<span class="crumb-seg" data-p="" style="color:var(--t-3)">${t('dp.thisPc')}</span>`];
+  segs.forEach((seg, i) => {
+    acc = i === 0 ? seg + dp.sep : acc + seg + (i < segs.length - 1 ? dp.sep : '');
+    const isLast = i === segs.length - 1;
+    parts.push(`<span class="crumb-sep">${dp.sep}</span>`);
+    parts.push(`<span class="crumb-seg" data-p="${esc(acc)}" ${isLast ? 'style="color:var(--t-1);font-weight:600"' : ''}>${esc(seg)}</span>`);
+  });
+  return parts.join('');
+}
+
+function renderDir() {
+  $('dpCrumbs').innerHTML = dpCrumbsHtml();
+  // up button: parent "" → drive list; parent null → disabled (drive list layer or fs root)
+  const up = $('dpUp');
+  if (dp.path === '') up.disabled = true;
+  else up.disabled = false;
+  $('dpSelect').disabled = dp.path === '';
+  $('dpSelect').style.opacity = dp.path === '' ? '.5' : '';
+  $('dpHint').textContent = dp.path;
+  $('dpList').innerHTML = dp.dirs.length
+    ? dp.dirs.map((dir, i) => `<div class="dp-row${i === dp.selIndex ? ' sel' : ''}" data-i="${i}" onclick="dpEnter(${i})">
+        <span class="dp-ico">📁</span><span class="dp-name">${esc(dir.name)}</span>
+      </div>`).join('')
+    : `<div class="empty">${t('dp.empty')}</div>`;
+  const sel = $('dpList').querySelector('.dp-row.sel');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+function dpEnter(i) {
+  const dir = dp.dirs[i];
+  if (dir) loadDir(dir.path);
+}
+function dpUp() {
+  if (dp.path === '') return;
+  if (dp.parent === '') loadDir(null);       // drive root → drive list
+  else if (dp.parent) loadDir(dp.parent);
+}
+function dpSelectCurrent() {
+  if (!dp.path) return;
+  $('wsNewPath').value = dp.path;
+  if (!$('wsNewTitle').value.trim()) {
+    const segs = dp.path.split(dp.sep).filter(Boolean);
+    $('wsNewTitle').value = segs.length ? segs[segs.length - 1].replace(/[\\/]+$/, '') : dp.path;
+  }
+  closeDirPicker();
+  $('wsNewTitle').focus();
+}
+
+/* keyboard navigation inside the picker */
+document.addEventListener('keydown', (e) => {
+  if (!$('dirOverlay').classList.contains('open')) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!dp.dirs.length) return;
+    dp.selIndex = e.key === 'ArrowDown'
+      ? Math.min(dp.selIndex + 1, dp.dirs.length - 1)
+      : Math.max(dp.selIndex - 1, 0);
+    renderDir();
+  }
+  if (e.key === 'Enter') { e.preventDefault(); dpEnter(dp.selIndex); }
+  if (e.key === 'Backspace') { e.preventDefault(); dpUp(); }
+});
 async function wsRename() {
   const name = $('wsRenName').value.trim();
   if (!name || !state.currentSessionId) return;
@@ -1483,6 +1592,17 @@ function bind() {
   $('rulesReload').addEventListener('click', () => { loadRules(); toast(t('toast.rulesReloaded')); });
   $('sessListBtn').addEventListener('click', () => toggleWsPop());
   $('sessNewBtn').addEventListener('click', () => { $('wsPop').classList.add('open'); wsShowForm('new'); });
+  $('wsBrowseBtn').addEventListener('click', openDirPicker);
+  $('dpUp').addEventListener('click', dpUp);
+  $('dpCancel').addEventListener('click', closeDirPicker);
+  $('dpSelect').addEventListener('click', dpSelectCurrent);
+  $('dpCrumbs').addEventListener('click', (e) => {
+    const seg = e.target.closest('.crumb-seg');
+    if (!seg) return;
+    const p = seg.dataset.p;
+    if (p === '') loadDir(null);
+    else if (p) loadDir(p);
+  });
   $('taskNewAct').addEventListener('click', () => toast(t('app.comingSoon'), 'warn'));
   $('memDecideAct').addEventListener('click', () => toast(t('toast.decide')));
   document.querySelectorAll('.insp-tab').forEach((b) => b.addEventListener('click', () => switchPane(b.dataset.pane)));
@@ -1508,7 +1628,7 @@ function bind() {
     if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); $('paletteOverlay').classList.contains('open') ? closePalette() : openPalette(); }
     if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); $('modelOverlay').classList.contains('open') ? closeModelPicker() : openModelPicker(); }
     if (e.key === 'Escape') {
-      closePalette(); closeModelPicker(); closeSettings(); closeWsPop();
+      closePalette(); closeModelPicker(); closeSettings(); closeWsPop(); closeDirPicker();
       $('routeFixPop').classList.remove('open');
     }
   });

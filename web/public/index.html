@@ -1052,6 +1052,41 @@ details.args-fold>summary:hover{color:var(--t-1)}
 .mp-model .m-id{display:flex;flex-direction:column;gap:1px;min-width:0}
 .mp-model .m-spec{font-family:var(--mono);font-size:9.5px;color:var(--t-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill.model .mname{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:bottom}
+
+/* directory picker modal */
+.dirpick{
+  width:560px;max-width:92vw;height:480px;max-height:84vh;
+  background:var(--bg-1);border:1px solid var(--line-strong);border-radius:var(--r-lg);
+  box-shadow:var(--sh-pop);display:flex;flex-direction:column;overflow:hidden;
+  animation:popIn .16s cubic-bezier(.2,.9,.3,1.2);
+}
+.dp-head{
+  display:flex;align-items:center;gap:9px;padding:10px 12px;
+  border-bottom:1px solid var(--line);flex:none;
+}
+.dp-head .icon-btn:disabled{opacity:.3;pointer-events:none}
+.dp-crumbs{
+  flex:1;display:flex;align-items:center;gap:2px;flex-wrap:wrap;
+  font-size:11px;color:var(--t-2);min-width:0;
+}
+.dp-crumbs .crumb-seg{padding:2px 5px;border-radius:5px;cursor:pointer;white-space:nowrap}
+.dp-crumbs .crumb-seg:hover{background:var(--bg-3);color:var(--t-1)}
+.dp-crumbs .crumb-sep{color:var(--t-3)}
+.dp-list{flex:1;overflow-y:auto;padding:8px;min-height:0}
+.dp-row{
+  display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:7px;
+  cursor:pointer;font-size:12.5px;color:var(--t-1);
+}
+.dp-row:hover{background:var(--bg-2)}
+.dp-row.sel{background:var(--acc-soft);outline:1px solid var(--acc-line)}
+.dp-row .dp-ico{color:var(--amber);flex:none;font-size:13px}
+.dp-row .dp-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dp-foot{
+  display:flex;align-items:center;gap:8px;padding:10px 12px;
+  border-top:1px solid var(--line);flex:none;
+}
+.dp-foot .dp-hint{flex:1;font-size:10px;color:var(--t-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dp-spin{display:inline-block;animation:connspin 1s linear infinite}
 </style>
 </head>
 <body>
@@ -1121,7 +1156,10 @@ details.args-fold>summary:hover{color:var(--t-1)}
             <button onclick="wsShowForm('rename')" data-i18n="ws.rename">✎ Rename</button>
           </div>
           <div class="ws-form" id="wsNewForm" style="display:none">
-            <input id="wsNewPath" placeholder="Path — e.g. D:\projects\api" data-i18n-ph="ws.newPathPh" autocomplete="off">
+            <div style="display:flex;gap:6px">
+              <input id="wsNewPath" style="flex:1;min-width:0" placeholder="Path — e.g. D:\projects\api" data-i18n-ph="ws.newPathPh" autocomplete="off">
+              <button class="mini-btn" id="wsBrowseBtn" data-i18n="ws.browse">Browse…</button>
+            </div>
             <input id="wsNewTitle" placeholder="Title (optional)" data-i18n-ph="ws.newTitlePh" autocomplete="off">
             <div class="ws-form-acts">
               <button class="primary" onclick="wsCreate()" data-i18n="ws.createSwitch">Create &amp; switch</button>
@@ -1386,6 +1424,24 @@ details.args-fold>summary:hover{color:var(--t-1)}
         <div class="st-label" data-i18n="settings.configTitle">config.json (read-only view)</div>
         <div class="gen-list" id="genList"></div>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= DIRECTORY PICKER ================= -->
+<div class="overlay" id="dirOverlay">
+  <div class="dirpick">
+    <div class="dp-head">
+      <button class="icon-btn" id="dpUp" title="Up" data-i18n-title="dp.up">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+      </button>
+      <div class="dp-crumbs mono" id="dpCrumbs"></div>
+    </div>
+    <div class="dp-list" id="dpList"></div>
+    <div class="dp-foot">
+      <span class="dp-hint mono" id="dpHint"></span>
+      <button class="ap-btn" id="dpCancel" data-i18n="ws.cancel">Cancel</button>
+      <button class="ap-btn yes" id="dpSelect" data-i18n="dp.select">Select this folder</button>
     </div>
   </div>
 </div>

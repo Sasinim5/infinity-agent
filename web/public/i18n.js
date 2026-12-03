@@ -618,6 +618,12 @@ zh: {
 
 /* ---- Pass-1 patches: honest wording for real server behavior ---- */
 Object.assign(I18N.en, {
+  'ws.browse':'Browse…',
+  'dp.title':'Select a folder',
+  'dp.up':'Up',
+  'dp.select':'Select this folder',
+  'dp.thisPc':'This PC',
+  'dp.empty':'Empty folder — no subdirectories.',
   'composer.phAuto':'Message Infinity Agent…  (/ for commands, auto-route is on)',
   'composer.phManual':'Message Infinity Agent…  (/ for commands)',
   'models.currentModel':'Current model',
@@ -628,6 +634,12 @@ Object.assign(I18N.en, {
   'settings.modelsNote':'<b>main</b> switches globally at runtime (persisted to runtime-state.json); <b>aux</b> is written to <span class="mono">config.json</span> and takes effect after restart. <kbd>⌘P</kbd> switches the same global main model.',
 });
 Object.assign(I18N.zh, {
+  'ws.browse':'浏览…',
+  'dp.title':'选择文件夹',
+  'dp.up':'上一级',
+  'dp.select':'选择此文件夹',
+  'dp.thisPc':'此电脑',
+  'dp.empty':'空目录——没有子目录。',
   'composer.phAuto':'给 Infinity Agent 发消息…（/ 呼出命令，自动路由已开启）',
   'composer.phManual':'给 Infinity Agent 发消息…（/ 呼出命令）',
   'models.currentModel':'当前模型',
