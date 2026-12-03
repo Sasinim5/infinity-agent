@@ -3,7 +3,7 @@ import { createAppContext } from "../app/context";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
 import { handleRest } from "./rest";
-import { bindApprovals, buildHello, handleWsMessage } from "./ws";
+import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot } from "./ws";
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -51,6 +51,27 @@ async function main(): Promise<void> {
     });
   };
 
+  // Diagnostic: broadcasting turn/approval events into the void usually means
+  // every client went silently half-open (the bug the 30s ping prevents).
+  hub.onEmptyBroadcast = (event) => {
+    const eventType = typeof event.type === "string" ? event.type : "unknown";
+    if (eventType === "ping") {
+      return;
+    }
+    const activeTurns = activeTurnSnapshot();
+    const pendingApprovals = approvals.list();
+    if (activeTurns.length === 0 && pendingApprovals.length === 0) {
+      return;
+    }
+    void ctx.logger.log("warning", {
+      subsystem: "ws",
+      action: "ws_broadcast_no_clients",
+      event_type: eventType,
+      active_turns: activeTurns,
+      pending_approvals: pendingApprovals.map((p) => p.approvalId),
+    });
+  };
+
   const publicDir = resolve(ctx.startupCwd, "web/public");
   const port = Number(process.env.IA_PORT) || ctx.config.web.port || 8787;
 
@@ -75,6 +96,8 @@ async function main(): Promise<void> {
       return new Response("not found", { status: 404 });
     },
     websocket: {
+      // Backstop only; the 30s app-level ping below is the primary keepalive.
+      idleTimeout: 255,
       open(ws) {
         hub.add(ws);
         hub.send(ws, buildHello(ctx, approvals));
@@ -99,6 +122,12 @@ async function main(): Promise<void> {
     `Infinity Agent web server: http://127.0.0.1:${server.port} (ws: /ws)\n`,
   );
 
+  // App-level keepalive: Bun.serve drops idle WS connections (~120s default);
+  // a JSON ping every 30s keeps frames flowing and drives the client watchdog.
+  const pingTimer = setInterval(() => {
+    hub.broadcast({ type: "ping" });
+  }, 30_000);
+
   let shuttingDown = false;
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) {
@@ -106,6 +135,7 @@ async function main(): Promise<void> {
     }
     shuttingDown = true;
     process.stdout.write("\nshutting down...\n");
+    clearInterval(pingTimer);
     // Pending approvals resolve "no" so in-flight turns can unwind.
     approvals.resolveAll();
     ctx.shutdown(); // taskService.stop()

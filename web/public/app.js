@@ -1,0 +1,1479 @@
+/* ============================================================
+   Infinity Agent Web — app.js (Pass 1)
+   WS (/ws) + REST (/api) client per docs/web/PROTOCOL.md.
+   Zero dependencies; i18n via i18n.js (t/applyI18n/setLang).
+   ============================================================ */
+'use strict';
+
+/* ---------------- utilities ---------------- */
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/** minimal markdown-ish: escape + `code` spans; newlines preserved by CSS pre-wrap */
+const md = (s) => esc(s).replace(/`([^`\n]+)`/g, '<code>$1</code>');
+const timeOf = (ts) => {
+  const s = String(ts || '');
+  const m = s.match(/(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : s;
+};
+const dayOf = (ts) => {
+  const s = String(ts || '');
+  const d = new Date(s.replace(' ', 'T'));
+  if (isNaN(d)) return s.slice(0, 10);
+  const now = new Date();
+  return d.toDateString() === now.toDateString() ? timeOf(s).slice(0, 5) : s.slice(5, 10);
+};
+
+let toastTimer;
+function toast(html, level) {
+  const el = $('toast');
+  el.innerHTML = `<span class="ok" style="${level === 'error' ? 'color:var(--red)' : level === 'warn' ? 'color:var(--amber)' : ''}">●</span><span>${html}</span>`;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
+}
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || 'GET' };
+  if (opts.body !== undefined) {
+    init.headers = { 'content-type': 'application/json' };
+    init.body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(path, init);
+  let data = null;
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) {
+    const msg = (data && data.error) || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+const apiQ = (path, params) => {
+  const q = new URLSearchParams();
+  for (const k in params) if (params[k] !== undefined && params[k] !== null && params[k] !== '') q.set(k, params[k]);
+  const s = q.toString();
+  return api(s ? `${path}?${s}` : path);
+};
+
+/* ---------------- state ---------------- */
+const state = {
+  sessions: [],
+  currentSessionId: null,
+  topics: {},        // sessionId -> [{id,title,messageCount,updatedAt,isTaskTopic}]
+  viewTopic: {},     // sessionId -> topicId | null
+  msgCache: {},      // topicId -> {messages, hasMore}
+  busy: {},          // sessionId -> turnId
+  turns: {},         // turnId -> live turn state
+  approvals: new Map(), // approvalId -> {sessionId,turnId,tool,args,display}
+  routerMode: 'off',
+  overrideTopicId: null,
+  previewReq: 0,
+  lastPreview: null,
+  lastRouteDecision: {}, // sessionId -> {routeDecisionId, topicId}
+  tasks: {},         // sessionId -> []
+  modelsData: null,
+  keysData: null,
+  configModels: null,
+  helloDone: false,
+};
+
+const curTopics = () => state.topics[state.currentSessionId] || [];
+const curTopicId = () => state.viewTopic[state.currentSessionId] || null;
+const topicTitle = (id) => {
+  if (!id) return t('route.newTopic');
+  const tp = curTopics().find((x) => x.id === id);
+  return tp ? tp.title : id;
+};
+
+/* ============================================================
+   WS layer — auto reconnect, exponential backoff 1s..30s
+   ============================================================ */
+let ws = null;
+let wsBackoff = 1000;
+let wsAlive = false;
+let reconnectTimer = null;
+let countdownTimer = null;
+// Watchdog: any inbound frame refreshes lastFrameAt; if the socket goes
+// silent for >75s (half-open connection), close it to trigger reconnect.
+let lastFrameAt = Date.now();
+setInterval(() => {
+  if (ws && ws.readyState === 1 && Date.now() - lastFrameAt > 75000) {
+    try { ws.close(); } catch { }
+  }
+}, 15000);
+
+function wsUrl() {
+  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+}
+function wsSend(obj) {
+  if (ws && ws.readyState === 1) { ws.send(JSON.stringify(obj)); return true; }
+  return false;
+}
+function showConn(kind, text) {
+  const b = $('connBanner');
+  b.className = 'conn show ' + kind;
+  $('connText').textContent = text;
+}
+function hideConn() { $('connBanner').className = 'conn'; }
+
+function connect() {
+  showConn('warn', t('app.connecting'));
+  try { ws = new WebSocket(wsUrl()); } catch { scheduleReconnect(); return; }
+  ws.onopen = () => { wsAlive = true; wsBackoff = 1000; lastFrameAt = Date.now(); showConn('ok', t('app.connected')); setTimeout(hideConn, 1200); };
+  ws.onmessage = (ev) => { lastFrameAt = Date.now(); let msg; try { msg = JSON.parse(ev.data); } catch { return; } dispatch(msg); };
+  ws.onclose = () => { wsAlive = false; scheduleReconnect(); };
+  ws.onerror = () => { try { ws.close(); } catch { } };
+}
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const wait = wsBackoff;
+  wsBackoff = Math.min(wsBackoff * 2, 30000);
+  let left = Math.round(wait / 1000);
+  showConn('warn', t('app.reconnecting', { s: left }));
+  countdownTimer = setInterval(() => {
+    left -= 1;
+    if (left > 0) showConn('warn', t('app.reconnecting', { s: left }));
+  }, 1000);
+  reconnectTimer = setTimeout(() => {
+    clearTimeout(reconnectTimer); reconnectTimer = null;
+    clearInterval(countdownTimer); countdownTimer = null;
+    connect();
+  }, wait);
+}
+
+/* ---------------- dispatch ---------------- */
+function dispatch(msg) {
+  switch (msg.type) {
+    case 'ping': return; // keepalive; lastFrameAt already refreshed at entry
+    case 'hello': return onHello(msg);
+    case 'error': return onWsError(msg);
+    case 'turn.start': return onTurnStart(msg);
+    case 'turn.rejected':
+      delete state.busy[msg.sessionId];
+      updateComposerState();
+      toast(t('turn.rejectedBusy'), 'warn');
+      return;
+    case 'route.decided': return onRouteDecided(msg);
+    case 'memory.injected': return onMemoryInjected(msg);
+    case 'stream.delta': return onStreamDelta(msg);
+    case 'stream.reasoning': return onStreamReasoning(msg);
+    case 'tool.start': return onToolStart(msg);
+    case 'tool.end': return onToolEnd(msg);
+    case 'approval.request': return onApprovalRequest(msg);
+    case 'approval.resolved': return onApprovalResolved(msg);
+    case 'turn.end': return onTurnEnd(msg);
+    case 'turn.error': return onTurnError(msg);
+    case 'route.preview.result': return onRoutePreviewResult(msg);
+    case 'topics.changed': return onTopicsChanged(msg.sessionId);
+    case 'sessions.changed': return refreshSessions();
+    case 'memory.changed':
+      if (msg.sessionId === state.currentSessionId && currentPane() === 'memory') loadMemory();
+      return;
+    case 'config.changed': return onConfigChanged(msg.keys || []);
+    case 'task.event': return onTaskEvent(msg);
+    case 'toast': return toast(esc(msg.text), msg.level);
+  }
+}
+
+/* ---------------- hello / full refresh ---------------- */
+async function onHello(msg) {
+  state.helloDone = true;
+  state.sessions = msg.sessions || [];
+  state.routerMode = (msg.config && msg.config.routerMode) || 'off';
+  state.busy = {};
+  for (const at of msg.activeTurns || []) state.busy[at.sessionId] = at.turnId;
+  state.approvals.clear();
+  for (const ap of msg.pendingApprovals || []) state.approvals.set(ap.approvalId, ap);
+
+  // pick session: keep current if still valid, else lastActiveSessionId, else first
+  const ids = state.sessions.map((s) => s.id);
+  if (!ids.includes(state.currentSessionId)) {
+    state.currentSessionId = ids.includes(msg.lastActiveSessionId) ? msg.lastActiveSessionId
+      : (msg.lastActiveSessionId && ids.includes(msg.lastActiveSessionId)) ? msg.lastActiveSessionId
+      : ids[0] || null;
+  }
+  renderRouterSeg();
+  renderWsSwitcher();
+  renderApprovalDock();
+  await refreshSessions();           // also loads topics for current session
+  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks()]);
+  if (state.currentSessionId) await selectTopic(state.viewTopic[state.currentSessionId] || mostRecentTopicId(), { forceHistory: true });
+  else renderStreamEmpty(t('empty.noSessions'));
+  updateComposerState();
+  refreshTopbarChips(null);
+  mountBusyPlaceholders();
+}
+
+function mostRecentTopicId() {
+  const tps = curTopics();
+  return tps.length ? tps[0].id : null; // server returns most-recent first
+}
+
+function onWsError(msg) {
+  toast(esc(msg.message), 'error');
+  if (msg.inReplyTo === 'approval.resolve' && msg.refId) {
+    state.approvals.delete(msg.refId);
+    renderApprovalDock();
+  }
+  if (msg.inReplyTo === 'message.send') updateComposerState();
+}
+
+/* ---------------- sessions (workspaces) ---------------- */
+async function refreshSessions() {
+  try { state.sessions = await api('/api/sessions'); } catch (e) { toast(esc(e.message), 'error'); return; }
+  if (state.currentSessionId && !state.sessions.find((s) => s.id === state.currentSessionId)) {
+    state.currentSessionId = state.sessions[0]?.id || null;
+  }
+  renderWsSwitcher();
+  if (state.currentSessionId) await loadTopics(state.currentSessionId);
+  else { renderTopics(); renderStreamEmpty(t('empty.noSessions')); }
+}
+
+function renderWsSwitcher() {
+  const w = state.sessions.find((s) => s.id === state.currentSessionId);
+  $('wsName').textContent = w ? w.name : '—';
+  $('wsPath').textContent = w ? w.cwd : '';
+  $('brandSess').textContent = w ? `${t('topbar.sessionLabel')}: ${w.name}` : '';
+  const idx = state.sessions.findIndex((s) => s.id === state.currentSessionId);
+  $('wsFootSess').textContent = w ? t('sidebar.sessionOf', { n: idx + 1, N: state.sessions.length }) : '—';
+  $('dbInfo').textContent = w ? w.cwd : 'data\\agent.db';
+  $('wsList').innerHTML = state.sessions.map((s) => `
+    <div class="ws-row ${s.id === state.currentSessionId ? 'on' : ''}" onclick="switchWorkspace('${s.id}')">
+      <div class="ws-row-main">
+        <span class="ws-row-name">${esc(s.name)}</span>
+        <span class="ws-row-path">${esc(s.cwd)}</span>
+      </div>
+      ${state.busy[s.id] ? `<span class="busy-dot" title="${t('ws.busy')}"></span>` : ''}
+      <span class="ws-row-count mono">${t('ws.topicsCount', { n: s.topicCount })}</span>
+      <span class="ws-check">${s.id === state.currentSessionId ? '✓' : ''}</span>
+    </div>`).join('') || `<div class="empty" style="padding:14px">${t('empty.noSessions')}</div>`;
+}
+
+function switchWorkspace(id) {
+  if (id === state.currentSessionId) { closeWsPop(); return; }
+  state.currentSessionId = id;
+  state.overrideTopicId = null;
+  renderOverrideChip();
+  closeWsPop();
+  renderWsSwitcher();
+  loadTopics(id).then(() => selectTopic(state.viewTopic[id] || mostRecentTopicId(), { forceHistory: true }));
+  loadTasks();
+  if (currentPane() === 'memory') loadMemory();
+  if (currentPane() === 'kb') loadKb();
+  if (currentPane() === 'rules') loadRules();
+  renderApprovalDock();
+  updateComposerState();
+  toast(t('toast.wsSwitched', { name: esc(state.sessions.find((s) => s.id === id)?.name || id), path: esc(state.sessions.find((s) => s.id === id)?.cwd || '') }));
+}
+
+/* workspace popover */
+function toggleWsPop(e) { if (e) e.stopPropagation(); renderWsSwitcher(); wsHideForms(); $('wsPop').classList.toggle('open'); }
+function closeWsPop() { $('wsPop').classList.remove('open'); }
+function wsShowForm(which) {
+  $('wsNewForm').style.display = which === 'new' ? 'flex' : 'none';
+  $('wsRenForm').style.display = which === 'rename' ? 'flex' : 'none';
+  if (which === 'rename') {
+    const w = state.sessions.find((s) => s.id === state.currentSessionId);
+    $('wsRenName').value = w ? w.name : '';
+    setTimeout(() => $('wsRenName').focus(), 30);
+  } else setTimeout(() => $('wsNewPath').focus(), 30);
+}
+function wsHideForms() { $('wsNewForm').style.display = 'none'; $('wsRenForm').style.display = 'none'; }
+async function wsCreate() {
+  const cwd = $('wsNewPath').value.trim();
+  const title = $('wsNewTitle').value.trim();
+  if (!cwd) { toast(t('toast.wsPathRequired'), 'warn'); return; }
+  try {
+    const s = await api('/api/sessions', { method: 'POST', body: { cwd, ...(title ? { title } : {}) } });
+    closeWsPop();
+    await refreshSessions();
+    switchWorkspace(s.id);
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function wsRename() {
+  const name = $('wsRenName').value.trim();
+  if (!name || !state.currentSessionId) return;
+  try {
+    await api(`/api/sessions/${state.currentSessionId}`, { method: 'PATCH', body: { name } });
+    closeWsPop();
+    await refreshSessions();
+    toast(t('toast.wsRenamed', { name: esc(name) }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+
+/* ---------------- topics ---------------- */
+async function loadTopics(sessionId) {
+  try { state.topics[sessionId] = await api(`/api/sessions/${sessionId}/topics`); }
+  catch (e) { state.topics[sessionId] = []; }
+  if (sessionId === state.currentSessionId) renderTopics();
+}
+function renderTopics() {
+  const filter = ($('topicFilter').value || '').toLowerCase();
+  const tps = curTopics().filter((tp) => !filter || tp.title.toLowerCase().includes(filter));
+  $('topicCount').textContent = t('sidebar.active', { n: curTopics().length });
+  $('topicList').innerHTML = tps.map((tp) => {
+    const active = tp.id === curTopicId();
+    const running = state.busy[state.currentSessionId] && state.turns[state.busy[state.currentSessionId]]?.topicId === tp.id;
+    return `<div class="topic${active ? ' active' : ''}" data-topic="${tp.id}" onclick="selectTopic('${tp.id}')">
+      <div class="t-top"><span class="t-title">${esc(tp.title)}</span>${tp.isTaskTopic ? '<span class="t-badge task">task</span>' : ''}</div>
+      <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${running ? `<span class="t-run">● ${t('turn.inProgress')}</span>` : ''}</div>
+    </div>`;
+  }).join('') || `<div class="empty" style="padding:16px">${t('sidebar.noTopics')}</div>`;
+  updateChatHead();
+}
+async function createTopic() {
+  if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
+  try {
+    const tp = await api(`/api/sessions/${state.currentSessionId}/topics`, { method: 'POST', body: {} });
+    await loadTopics(state.currentSessionId);
+    selectTopic(tp.id, { forceHistory: true });
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function selectTopic(topicId, opts = {}) {
+  if (!state.currentSessionId) return;
+  state.viewTopic[state.currentSessionId] = topicId || null;
+  renderTopics();
+  updateChatHead();
+  if (!topicId) { renderStreamEmpty(curTopics().length ? t('empty.pickTopic') : t('sidebar.noTopics')); mountLiveTurn(); return; }
+  if (opts.forceHistory || !state.msgCache[topicId]) await loadMessages(topicId);
+  else renderHistory(topicId);
+  loadTodos();
+  mountLiveTurn();
+}
+async function loadMessages(topicId, before) {
+  try {
+    const data = await apiQ(`/api/topics/${topicId}/messages`, { limit: 50, before });
+    // Server returns id-ascending pages; sort defensively so same-second
+    // messages never render out of order (id is the stable key).
+    data.messages.sort((a, b) => a.id - b.id);
+    if (before && state.msgCache[topicId]) {
+      state.msgCache[topicId].messages = [...data.messages, ...state.msgCache[topicId].messages];
+      state.msgCache[topicId].hasMore = data.hasMore;
+    } else {
+      state.msgCache[topicId] = { messages: data.messages, hasMore: data.hasMore };
+    }
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); return; }
+  if (topicId === curTopicId()) renderHistory(topicId);
+}
+function updateChatHead() {
+  const tp = curTopics().find((x) => x.id === curTopicId());
+  $('chatCrumb').textContent = tp ? tp.title : '—';
+  $('chatCrumbId').textContent = tp ? `${tp.id} · ${tp.messageCount} msgs` : '';
+}
+
+/* ---------------- history rendering ---------------- */
+function renderStreamEmpty(text) {
+  $('streamInner').innerHTML = `<div class="empty"><div class="big">∞</div>${esc(text)}</div>`;
+}
+function renderHistory(topicId) {
+  const cache = state.msgCache[topicId];
+  const inner = $('streamInner');
+  if (!cache || !cache.messages.length) { inner.innerHTML = `<div class="empty"><div class="big">∞</div>${t('empty.noMessages')}</div>`; return; }
+  let html = '';
+  if (cache.hasMore) html += `<button class="load-more" onclick="loadMessages('${topicId}', ${cache.messages[0].id})">${t('turn.loadMore')}</button>`;
+  let lastDay = '';
+  for (const m of cache.messages) {
+    const day = String(m.createdAt || '').slice(0, 10);
+    if (day && day !== lastDay) { lastDay = day; html += `<div class="day">${esc(day)}</div>`; }
+    html += renderMessage(m);
+  }
+  inner.innerHTML = html;
+  $('stream').scrollTop = $('stream').scrollHeight;
+}
+function renderMessage(m) {
+  if (m.role === 'user') {
+    let route = '';
+    if (m.route) {
+      const corrected = m.route.correctedToTopicId;
+      route = `<div class="route-tag${corrected ? '' : ' missed'}" ${corrected ? 'style="color:var(--green);background:var(--green-soft);border-color:rgba(76,195,138,.3)"' : ''}>
+        <span>${corrected ? t('route.corrected') : t('route.to')}</span> <b>&nbsp;${esc(topicTitle(corrected || m.route.topicId))}</b>
+        <span class="conf">${esc(m.route.via || '')}</span>
+        ${!corrected && m.route.routeDecisionId ? `<button onclick="openRouteFix(${m.route.routeDecisionId}, this)">${t('route.wrong')}</button>` : ''}
+      </div>`;
+    }
+    return `<div class="msg user"><div class="avatar">Y</div><div class="msg-body">
+      ${route}<div class="bubble"><div class="md">${md(m.content)}</div></div>
+      <div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(m.createdAt))}</time></div>
+    </div></div>`;
+  }
+  if (m.role === 'assistant') {
+    const tools = (m.toolEvents && m.toolEvents.length)
+      ? `<div class="tool-sum">${m.toolEvents.map((te) => `<span class="ts ${te.ok ? 'ok' : 'err'}">${te.ok ? '✓' : '✗'} ${esc(te.tool)}</span>`).join('')}</div>` : '';
+    const reasoning = m.reasoning
+      ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
+    return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
+      <div class="msg-head"><span class="who">assistant</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
+      ${reasoning}<div class="md">${md(m.content)}</div>${tools}
+      <div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>
+    </div></div>`;
+  }
+  return `<div class="msg"><div class="avatar" style="background:var(--bg-3);color:var(--t-3)">·</div><div class="msg-body"><div class="md" style="color:var(--t-3);font-size:12px">${md(m.content)}</div></div></div>`;
+}
+
+/* ---------------- live turn ---------------- */
+function newTurnState(sessionId, turnId, topicId, userText) {
+  const root = document.createElement('div');
+  root.className = 'turn-live';
+  const ts = {
+    sessionId, turnId, topicId, userText, root,
+    content: '', reasoning: '', toolEls: new Map(),
+    routeDecisionId: null, done: false,
+  };
+  if (userText) {
+    const u = document.createElement('div');
+    u.className = 'msg user';
+    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(userText)}</div></div></div>`;
+    root.appendChild(u);
+  }
+  const a = document.createElement('div');
+  a.className = 'msg assistant';
+  a.innerHTML = `<div class="avatar">∞</div><div class="msg-body">
+    <div class="msg-head"><span class="who">assistant</span><span class="thinking"><i></i><i></i><i></i></span></div>
+    <div class="route-slot"></div><div class="inject-slot"></div><div class="reason-slot"></div>
+    <div class="md bubble-text"></div><div class="tools-slot"></div><div class="status-slot"></div>
+  </div>`;
+  root.appendChild(a);
+  ts.assistantEl = a;
+  ts.routeSlot = a.querySelector('.route-slot');
+  ts.injectSlot = a.querySelector('.inject-slot');
+  ts.reasonSlot = a.querySelector('.reason-slot');
+  ts.bubbleEl = a.querySelector('.bubble-text');
+  ts.toolsSlot = a.querySelector('.tools-slot');
+  ts.statusSlot = a.querySelector('.status-slot');
+  ts.headThinking = a.querySelector('.thinking');
+  return ts;
+}
+function mountLiveTurn() {
+  // attach live turn root for the current view if any
+  const turnId = state.busy[state.currentSessionId];
+  if (!turnId) return;
+  const ts = state.turns[turnId];
+  if (!ts || ts.done) return;
+  if (ts.topicId && curTopicId() && ts.topicId !== curTopicId()) return;
+  if (!ts.root.isConnected) {
+    $('streamInner').appendChild(ts.root);
+    $('stream').scrollTop = $('stream').scrollHeight;
+  }
+}
+function mountBusyPlaceholders() {
+  // hello restored busy sessions: show a placeholder while viewing
+  mountLiveTurn();
+  updateComposerState();
+  renderTopics();
+}
+
+function onTurnStart(msg) {
+  state.busy[msg.sessionId] = msg.turnId;
+  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, msg.sessionId === state.currentSessionId ? pendingUserText : null);
+  state.turns[msg.turnId] = ts;
+  if (msg.sessionId === state.currentSessionId) {
+    if (!ts.topicId || ts.topicId === curTopicId()) mountLiveTurn();
+    updateComposerState();
+  }
+  renderTopics();
+}
+function turnOf(msg) { return state.turns[msg.turnId]; }
+
+function onRouteDecided(msg) {
+  const ts = turnOf(msg);
+  state.lastRouteDecision[msg.sessionId] = { routeDecisionId: msg.routeDecisionId, topicId: msg.topicId };
+  if (ts) {
+    ts.topicId = msg.topicId;
+    ts.routeDecisionId = msg.routeDecisionId;
+    ts.routeSlot.innerHTML = `<div class="route-tag">
+      <span>${t('route.to')}</span> <b>&nbsp;${esc(msg.title || topicTitle(msg.topicId))}</b>
+      <span class="conf">${esc(t('route.via', { via: msg.via }))}${typeof msg.score === 'number' ? ' · sim ' + msg.score.toFixed(2) : ''}</span>
+      <button onclick="openRouteFix(${msg.routeDecisionId}, this)">${t('route.wrong')}</button>
+    </div>`;
+    // routed to a different topic than viewed → follow it
+    if (msg.sessionId === state.currentSessionId && msg.topicId && msg.topicId !== curTopicId()) {
+      state.viewTopic[state.currentSessionId] = msg.topicId;
+      loadTopics(msg.sessionId).then(() => { renderTopics(); mountLiveTurn(); });
+    }
+  }
+  loadTopics(msg.sessionId);
+}
+function onMemoryInjected(msg) {
+  const ts = turnOf(msg); if (!ts) return;
+  const items = (msg.items || []).map((it) => `<div class="inj-item"><span class="kind ${esc(it.kind)}">${esc(it.kind)}</span>${esc(it.label)}<span class="src">${it.tokens} tok</span></div>`).join('');
+  ts.injectSlot.innerHTML = `<details class="inject"><summary><span class="chev">▶</span>
+    <span>${t('inject.title')}</span><span class="n">${(msg.items || []).length} · ${msg.totalTokens} tok</span></summary>
+    <div class="inject-body">${items}</div></details>`;
+}
+function onStreamDelta(msg) {
+  const ts = turnOf(msg); if (!ts) return;
+  ts.content += msg.text;
+  ts.bubbleEl.innerHTML = md(ts.content) + '<span class="cursor"></span>';
+  if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
+  scrollStream();
+}
+function onStreamReasoning(msg) {
+  const ts = turnOf(msg); if (!ts) return;
+  ts.reasoning += msg.text;
+  if (!ts.reasonEl) {
+    ts.reasonSlot.innerHTML = `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body"></div></details>`;
+    ts.reasonEl = ts.reasonSlot.querySelector('.r-body');
+  }
+  ts.reasonEl.textContent = ts.reasoning;
+}
+function scrollStream() {
+  const s = $('stream');
+  if (s.scrollHeight - s.scrollTop - s.clientHeight < 240) s.scrollTop = s.scrollHeight;
+}
+const TOOL_ICON = { read_file: 'R', list_dir: 'L', glob: 'G', grep: 'G', edit_file: 'E', write_file: 'W', shell: '$', memory_search: 'M', memory_save: 'M', memory_forget: 'M', todo_read: 'T', todo_write: 'T', web_search: 'W', web_fetch: 'W', kb_search: 'K', kb_read: 'K', kb_outline: 'K', kb_ingest: 'K' };
+const TOOL_CLASS = { edit_file: 'edit', write_file: 'edit', shell: 'shell', web_search: 'web', web_fetch: 'web', memory_search: 'mem', memory_save: 'mem', memory_forget: 'mem', kb_ingest: 'edit' };
+function argsSummary(tool, args) {
+  const keys = ['path', 'file_path', 'command', 'pattern', 'query', 'url', 'content'];
+  for (const k of keys) if (typeof args[k] === 'string') return args[k].slice(0, 90);
+  const k = Object.keys(args || {})[0];
+  return k ? String(args[k]).slice(0, 90) : '';
+}
+function badgeText(b) { return b === 'auto' ? t('tool.autoApproved') : b === 'always' ? t('tool.always') : t('tool.approvedOnce'); }
+function onToolStart(msg) {
+  const ts = turnOf(msg); if (!ts) return;
+  const card = document.createElement('div');
+  card.className = 'tool';
+  card.innerHTML = `<button class="tool-head" onclick="this.parentElement.classList.toggle('open')">
+    <span class="chev">▶</span>
+    <span class="tool-ico ${TOOL_CLASS[msg.tool] || 'read'}">${TOOL_ICON[msg.tool] || '⚙'}</span>
+    <span class="tool-name">${esc(msg.tool)}</span>
+    <span class="tool-arg">${esc(argsSummary(msg.tool, msg.args || {}))}</span>
+    <span class="tool-badge ${msg.badge === 'auto' ? 'auto' : msg.badge === 'always' ? 'always' : 'approved'}">${badgeText(msg.badge)}</span>
+    <span class="tool-dur"></span></button>
+    <div class="tool-body"><pre class="args-view">${esc(JSON.stringify(msg.args || {}, null, 2))}</pre><div class="out-slot"></div></div>`;
+  ts.toolsSlot.appendChild(card);
+  ts.toolEls.set(msg.callId, card);
+  scrollStream();
+}
+function onToolEnd(msg) {
+  const ts = turnOf(msg); if (!ts) return;
+  const card = ts.toolEls.get(msg.callId); if (!card) return;
+  card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
+  const out = card.querySelector('.out-slot');
+  out.innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>${msg.truncated ? `<div class="trunc">${t('tool.trunc2')}</div>` : ''}`;
+  if (!msg.ok) card.querySelector('.tool-name').style.color = 'var(--red)';
+}
+function onTurnEnd(msg) {
+  const ts = turnOf(msg);
+  delete state.busy[msg.sessionId];
+  if (ts) {
+    ts.done = true;
+    const cur = ts.bubbleEl.querySelector('.cursor'); if (cur) cur.remove();
+    if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
+    const st = msg.status || {};
+    // known server behavior: status.compacted is always null → read statusLine text
+    const compacted = st.statusLine && /compacted/i.test(st.statusLine);
+    ts.statusSlot.innerHTML = `<div class="status-line" title="${esc(st.statusLine || '')}">
+      <span class="sl">${esc(st.model || '')}</span><span class="sep">·</span>
+      <span class="sl mem">${t('topbar.mem')} ${st.mem ?? 0}</span><span class="sep">·</span>
+      <span class="sl conflict">${t('topbar.conflict')} ${st.conflictCheck ?? 0}</span>
+      ${compacted ? `<span class="sep">·</span><span class="sl compacted">${t('status.compacted')}</span>` : ''}
+    </div>`;
+    if (msg.sessionId === state.currentSessionId) refreshTopbarChips(st);
+    delete state.turns[msg.turnId];
+  }
+  if (msg.sessionId === state.currentSessionId) updateComposerState();
+  loadTopics(msg.sessionId);
+  if (currentPane() === 'memory' && msg.sessionId === state.currentSessionId) loadMemory();
+  if (currentPane() === 'todos' && msg.sessionId === state.currentSessionId) loadTodos();
+}
+function onTurnError(msg) {
+  const ts = turnOf(msg);
+  delete state.busy[msg.sessionId];
+  if (ts) {
+    ts.done = true;
+    if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
+    const cur = ts.bubbleEl.querySelector('.cursor'); if (cur) cur.remove();
+    ts.statusSlot.innerHTML = `<div class="err-bubble"><b>✕</b> ${esc(msg.error)}</div>`;
+    delete state.turns[msg.turnId];
+  }
+  if (msg.sessionId === state.currentSessionId) updateComposerState();
+  loadTopics(msg.sessionId);
+}
+function refreshTopbarChips(st) {
+  $('chipMem').querySelector('b').textContent = st ? (st.mem ?? 0) : '–';
+  $('chipConflict').querySelector('b').textContent = st ? (st.conflictCheck ?? 0) : '–';
+  const compacted = st && st.statusLine && /compacted/i.test(st.statusLine);
+  $('chipCompacted').style.display = compacted ? '' : 'none';
+}
+
+/* ---------------- topics.changed ---------------- */
+let topicsChangedTimer = null;
+function onTopicsChanged(sessionId) {
+  loadTopics(sessionId);
+  // history reload only when idle (live turns own the stream) and view needs it
+  if (sessionId === state.currentSessionId && !state.busy[sessionId]) {
+    clearTimeout(topicsChangedTimer);
+    topicsChangedTimer = setTimeout(() => {
+      const tp = curTopicId();
+      if (tp) loadMessages(tp);
+    }, 400);
+  }
+  renderWsSwitcher();
+}
+
+/* ---------------- approvals ---------------- */
+function onApprovalRequest(msg) {
+  state.approvals.set(msg.approvalId, msg);
+  renderApprovalDock();
+  const ts = turnOf(msg);
+  if (ts && ts.statusSlot && !ts.statusSlot.innerHTML) ts.statusSlot.innerHTML = `<div class="status-line"><span class="sl conflict">${t('turn.waitingApproval')}</span></div>`;
+}
+function onApprovalResolved(msg) {
+  state.approvals.delete(msg.approvalId);
+  renderApprovalDock();
+}
+function argsFullPreview(tool, args) {
+  args = args || {};
+  if (tool === 'shell' && typeof args.command === 'string') return args.command;
+  if ((tool === 'edit_file') && (args.old_string || args.new_string || args.oldText || args.newText)) {
+    const o = args.old_string ?? args.oldText ?? '';
+    const n = args.new_string ?? args.newText ?? '';
+    return `--- ${args.path || args.file_path || ''} (old)\n${o}\n+++ (new)\n${n}`;
+  }
+  if (tool === 'write_file' && typeof args.content === 'string') {
+    return `${args.path || args.file_path || ''}\n${args.content}`;
+  }
+  return JSON.stringify(args, null, 2);
+}
+function renderApprovalDock() {
+  const list = [...state.approvals.values()].filter((a) => a.sessionId === state.currentSessionId);
+  const dock = $('approvalDock');
+  $('approvalCount').textContent = list.length ? `(${list.length})` : '';
+  if (!list.length) { dock.classList.remove('show'); $('approvalList').innerHTML = ''; return; }
+  dock.classList.add('show');
+  $('approvalList').innerHTML = list.map((a) => {
+    const preview = argsFullPreview(a.tool, a.args);
+    const long = preview.split('\n').length > 10 || preview.length > 600;
+    const pre = `<pre class="args">${esc(preview)}</pre>`;
+    return `<div class="approval" data-ap="${a.approvalId}">
+      <div class="ap-head">
+        <svg class="warn-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+        <span>${t('approval.allow')} <code>${esc(a.tool)}</code></span>
+      </div>
+      <div style="padding:0 12px 8px"><span class="ap-display">${esc(a.display || '')}</span></div>
+      ${long ? `<details class="args-fold"><summary>${t('approval.fullArgs')} (${preview.length} chars)</summary>${pre}</details>` : pre}
+      <div class="ap-actions">
+        <button class="ap-btn yes" onclick="resolveApproval('${a.approvalId}','yes',this)">${t('approval.yes')}</button>
+        <button class="ap-btn no" onclick="resolveApproval('${a.approvalId}','no',this)">${t('approval.no')}</button>
+        <button class="ap-btn always" onclick="resolveApproval('${a.approvalId}','always',this)">${t('approval.always')}</button>
+        <span class="ap-keys"><kbd>y</kbd>/<kbd>n</kbd>/<kbd>a</kbd></span>
+      </div>
+    </div>`;
+  }).join('');
+}
+function resolveApproval(approvalId, decision, btn) {
+  // no optimistic retract — bar is removed only by approval.resolved broadcast
+  const bar = btn.closest('.approval');
+  bar.querySelectorAll('button').forEach((b) => (b.disabled = true));
+  if (!wsSend({ type: 'approval.resolve', approvalId, decision })) {
+    bar.querySelectorAll('button').forEach((b) => (b.disabled = false));
+    toast(t('app.sendFailed', { msg: 'ws disconnected' }), 'error');
+  }
+}
+
+/* ---------------- composer / send ---------------- */
+let pendingUserText = null;
+function updateComposerState() {
+  const busy = !!state.busy[state.currentSessionId];
+  const noSession = !state.currentSessionId;
+  $('composerBox').classList.toggle('disabled', busy || noSession);
+  $('sendBtn').style.display = busy ? 'none' : '';
+  $('composerStatus').innerHTML = busy
+    ? `<span style="color:var(--route)">● ${t('composer.busy')}</span> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`
+    : `<span data-i18n="composer.router">${t('composer.router')}</span> <b style="color:${state.routerMode === 'auto' ? 'var(--route)' : 'var(--t-3)'}">${state.routerMode === 'auto' ? t('composer.auto') : t('topbar.manual')}</b>`;
+}
+function abortTurn() {
+  const turnId = state.busy[state.currentSessionId];
+  if (turnId) wsSend({ type: 'message.abort', sessionId: state.currentSessionId, turnId });
+}
+function sendMessage() {
+  const input = $('composerInput');
+  const text = input.value.trim();
+  if (!text) return;
+  if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
+  if (state.busy[state.currentSessionId]) { toast(t('turn.rejectedBusy'), 'warn'); return; }
+  pendingUserText = text;
+  const ok = wsSend({
+    type: 'message.send',
+    sessionId: state.currentSessionId,
+    topicId: state.overrideTopicId || curTopicId() || null,
+    text,
+  });
+  if (!ok) { toast(t('app.sendFailed', { msg: 'ws disconnected' }), 'error'); pendingUserText = null; return; }
+  input.value = '';
+  hidePreview();
+  if (state.overrideTopicId) { state.overrideTopicId = null; renderOverrideChip(); }
+  updateComposerState();
+}
+
+/* route preview (auto mode, debounced 300ms) */
+let previewTimer = null;
+function onComposerInput() {
+  clearTimeout(previewTimer);
+  const text = $('composerInput').value.trim();
+  if (state.routerMode !== 'auto' || !text || state.overrideTopicId) { hidePreview(); return; }
+  previewTimer = setTimeout(() => {
+    const reqId = 'r' + (++state.previewReq);
+    state.lastPreviewReq = reqId;
+    wsSend({ type: 'route.preview', reqId, sessionId: state.currentSessionId, text });
+  }, 300);
+}
+function onRoutePreviewResult(msg) {
+  if (msg.reqId !== state.lastPreviewReq) return;
+  state.lastPreview = msg;
+  const bar = $('routePreview');
+  if (msg.topicId === undefined) { hidePreview(); return; }
+  bar.className = 'route-preview show';
+  bar.innerHTML = `<span class="dot cyan"></span> <span>${t('composer.preview')}</span> <b>${esc(topicTitle(msg.topicId))}</b>
+    <span style="color:var(--t-3)">(${msg.via || ''}${typeof msg.sim === 'number' ? ' · sim ' + msg.sim.toFixed(2) : ''}) — ${t('composer.previewHint')}</span>
+    <button class="mini-btn" style="height:20px;font-size:10px" onclick="openOverridePicker(this)">${t('route.override', { title: '' }).split('→')[0] || 'override'}</button>`;
+}
+function hidePreview() { $('routePreview').className = 'route-preview'; $('routePreview').innerHTML = ''; }
+
+/* topic override (forced topicId on next send) */
+function renderOverrideChip() {
+  const chip = $('overrideChip');
+  if (!state.overrideTopicId) { chip.className = 'override-chip'; chip.innerHTML = ''; hidePreview(); return; }
+  chip.className = 'override-chip show';
+  chip.innerHTML = `<span>⚑ ${t('route.override', { title: esc(topicTitle(state.overrideTopicId)) })}</span>
+    <button onclick="clearOverride()">${t('route.overrideClear')}</button>`;
+  hidePreview();
+}
+function clearOverride() { state.overrideTopicId = null; renderOverrideChip(); toast(t('toast.overrideCleared')); }
+
+/* route fix popover (shared by wrong? buttons, header button, override picker) */
+let routeFixMode = 'correct'; // 'correct' | 'override'
+let routeFixDecisionId = null;
+function openRouteFix(decisionId, anchorEl) {
+  routeFixMode = 'correct';
+  routeFixDecisionId = decisionId;
+  openRoutePop(anchorEl);
+}
+function openOverridePicker(anchorEl) {
+  routeFixMode = 'override';
+  openRoutePop(anchorEl);
+}
+function openRoutePop(anchorEl) {
+  const pop = $('routeFixPop');
+  $('routeFixList').innerHTML = curTopics().map((tp) =>
+    `<div class="pop-item" onclick="pickRouteTarget('${tp.id}')">◈ ${esc(tp.title)} <span class="mono">${tp.id.slice(0, 6)}</span></div>`).join('')
+    + `<div class="pop-item new" onclick="pickRouteTarget('new')">${t('rf.new')}</div>`;
+  const r = anchorEl.getBoundingClientRect();
+  pop.style.left = Math.min(r.left, window.innerWidth - 300) + 'px';
+  pop.style.top = (r.bottom + 8) + 'px';
+  pop.classList.add('open');
+}
+function pickRouteTarget(targetTopicId) {
+  $('routeFixPop').classList.remove('open');
+  if (routeFixMode === 'override') {
+    if (targetTopicId === 'new') { toast(t('app.comingSoon'), 'warn'); return; }
+    state.overrideTopicId = targetTopicId;
+    renderOverrideChip();
+    toast(t('toast.overrideSet', { title: esc(topicTitle(targetTopicId)) }));
+    return;
+  }
+  if (!routeFixDecisionId) { toast(t('route.noDecision'), 'warn'); return; }
+  wsSend({ type: 'route.correct', sessionId: state.currentSessionId, routeDecisionId: routeFixDecisionId, targetTopicId });
+  toast(targetTopicId === 'new' ? t('toast.routeMarkedNew') : t('toast.routeCorrected2'));
+}
+
+/* ---------------- model pill / chips / topbar ---------------- */
+function renderModelPill() {
+  const main = state.modelsData?.main || state.configModels?.main || '';
+  $('modelPillName').textContent = main || '—';
+}
+function renderRouterSeg() {
+  document.querySelectorAll('#routerSeg button').forEach((b) => {
+    const on = b.dataset.mode === state.routerMode;
+    b.classList.toggle('on', on);
+    b.classList.toggle('auto', on && b.dataset.mode === 'auto');
+  });
+  document.querySelectorAll('#settingsRouterSeg button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.mode === state.routerMode);
+    b.classList.toggle('auto', b.dataset.mode === state.routerMode && b.dataset.mode === 'auto');
+  });
+  updateComposerState();
+}
+async function setRouterMode(mode) {
+  try {
+    await api('/api/config/router', { method: 'PUT', body: { mode } });
+    state.routerMode = mode;
+    renderRouterSeg();
+    toast(mode === 'auto' ? t('toast.routerAuto') : t('toast.routerManual'));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function showStats() {
+  if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
+  try {
+    const s = await apiQ('/api/route/stats', { sessionId: state.currentSessionId });
+    if (!s.total) { toast(t('toast.statsEmpty')); return; }
+    toast(t('toast.stats', { acc: s.accuracy != null ? (s.accuracy * 100).toFixed(1) + '%' : '—', total: s.total, corrected: s.corrected }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function compactTopic() {
+  const tp = curTopicId();
+  if (!tp) { toast(t('sidebar.noTopicsShort'), 'warn'); return; }
+  try {
+    await api(`/api/topics/${tp}/compact`, { method: 'POST' });
+    toast(t('toast.compactAccepted'));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+
+/* ---------------- inspector panels ---------------- */
+const PANES = ['memory', 'kb', 'todos', 'tasks', 'rules'];
+function currentPane() { return document.querySelector('.insp-tab.on')?.dataset.pane || 'memory'; }
+function switchPane(name) {
+  document.getElementById('inspector').classList.add('force');
+  document.querySelectorAll('.insp-tab').forEach((x) => x.classList.toggle('on', x.dataset.pane === name));
+  document.querySelectorAll('.insp-pane').forEach((x) => x.classList.toggle('on', x.dataset.pane === name));
+  if (name === 'memory') loadMemory();
+  if (name === 'kb') loadKb();
+  if (name === 'todos') loadTodos();
+  if (name === 'tasks') loadTasks();
+  if (name === 'rules') loadRules();
+}
+
+/* memory */
+let memSearchTimer = null;
+async function loadMemory(query) {
+  if (!state.currentSessionId) return;
+  try {
+    const data = await apiQ('/api/memory', { sessionId: state.currentSessionId, topicId: curTopicId(), query });
+    renderMemory(data.facts || []);
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+function renderMemory(facts) {
+  const proposed = facts.filter((f) => f.status === 'proposed');
+  const confirmed = facts.filter((f) => f.status === 'confirmed');
+  $('memStatFacts').textContent = facts.length;
+  $('memStatProposed').textContent = proposed.length;
+  $('memStatConfirmed').textContent = confirmed.length;
+  $('cntMemory').textContent = facts.length || '';
+  const factHtml = (f) => `<div class="fact" id="fact-${f.id}">
+    <div class="f-top"><div class="f-text">${esc(f.content)} <span class="mono">· f_${f.id}</span></div></div>
+    <div class="f-meta">
+      <span class="st ${f.status === 'proposed' ? 'proposed' : 'confirmed'}">${esc(f.status)}</span>
+      <span>${esc(f.type)}</span><span>·</span><span class="scope ${esc(f.scope)}">${esc(f.scope)}</span><span>·</span><span>${esc(dayOf(f.createdAt))}</span>
+      <span class="f-acts">
+        ${f.status === 'proposed' ? `<button class="confirm" onclick="memConfirm(${f.id})">${t('mem.confirm')}</button>` : ''}
+        <button class="forget" onclick="memForget(${f.id})">${t('mem.forget')}</button>
+      </span>
+    </div></div>`;
+  $('memProposed').innerHTML = proposed.map(factHtml).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
+  $('memConfirmed').innerHTML = confirmed.map(factHtml).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
+}
+async function memConfirm(id) {
+  try {
+    await api(`/api/memory/${id}/confirm?sessionId=${state.currentSessionId}`, { method: 'POST' });
+    toast(t('toast.factConfirmed'));
+    loadMemory($('memSearch').value.trim() || undefined);
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function memForget(id) {
+  try {
+    await api(`/api/memory/${id}?sessionId=${state.currentSessionId}`, { method: 'DELETE' });
+    toast(t('toast.forgotten'));
+    loadMemory($('memSearch').value.trim() || undefined);
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+
+/* kb */
+async function loadKb() {
+  if (!state.currentSessionId) return;
+  try {
+    const data = await apiQ('/api/kb/tree', { sessionId: state.currentSessionId });
+    renderKb(data.domains || []);
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+function renderKb(domains) {
+  $('kbStatDomains').textContent = domains.length;
+  $('kbStatNodes').textContent = domains.reduce((a, d) => a + (d.level1 || 0) + (d.level2 || 0) + (d.level3 || 0), 0);
+  $('kbStatChunks').textContent = domains.reduce((a, d) => a + (d.chunks || 0), 0);
+  $('cntKb').textContent = domains.length || '';
+  $('kbTree').innerHTML = domains.map((d) => `<div class="domain" style="padding:9px 11px">
+    <div style="display:flex;align-items:center;gap:8px"><span class="d-ico">◈</span><span class="d-name">${esc(d.name)}</span>
+    <span class="d-count">${t('kb.levels', { l1: d.level1, l2: d.level2, l3: d.level3, chunks: d.chunks })}</span></div>
+  </div>`).join('') || `<div class="empty" style="padding:14px">${t('empty.kb')}</div>`;
+}
+
+/* todos */
+async function loadTodos() {
+  const tp = curTopicId();
+  $('todoTopic').textContent = tp ? topicTitle(tp) : '—';
+  if (!tp) { renderTodos([]); return; }
+  try {
+    const data = await api(`/api/topics/${tp}/todos`);
+    renderTodos(data.todos || []);
+  } catch { renderTodos([]); }
+}
+function renderTodos(todos) {
+  $('cntTodos').textContent = todos.length || '';
+  const done = todos.filter((x) => x.status === 'done').length;
+  $('todoProgress').style.width = todos.length ? Math.round((done / todos.length) * 100) + '%' : '0%';
+  $('todoProgressText').textContent = todos.length ? t('todo.progressN', { done, total: todos.length }) : '';
+  $('todoList').innerHTML = todos.map((td, i) => `<div class="todo ${td.status === 'done' ? 'done' : ''}">
+    <span class="cb ${td.status === 'in_progress' ? 'inprog' : ''}" onclick="todoToggle(${i})">${td.status === 'done' ? '✓' : td.status === 'in_progress' ? '◐' : ''}</span>
+    <span class="t-text">${esc(td.content)}</span>
+    <button class="del" onclick="todoDelete(${i})">✕</button>
+  </div>`).join('') || `<div class="empty" style="padding:12px">${t('empty.todos')}</div>`;
+  state.currentTodos = todos;
+}
+async function putTodos(todos) {
+  const tp = curTopicId();
+  if (!tp) return;
+  try {
+    await api(`/api/topics/${tp}/todos`, { method: 'PUT', body: { todos } });
+    toast(t('toast.todoSaved'));
+    loadTodos();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+function todoToggle(i) {
+  const todos = (state.currentTodos || []).map((x, j) => j === i ? { ...x, status: x.status === 'done' ? 'pending' : 'done' } : x);
+  putTodos(todos);
+}
+function todoDelete(i) {
+  putTodos((state.currentTodos || []).filter((_, j) => j !== i));
+}
+function todoAdd() {
+  const v = $('todoAddInput').value.trim();
+  if (!v || !curTopicId()) return;
+  $('todoAddInput').value = '';
+  putTodos([...(state.currentTodos || []), { content: v, status: 'pending' }]);
+}
+
+/* tasks */
+async function loadTasks() {
+  if (!state.currentSessionId) return;
+  try {
+    const data = await apiQ('/api/tasks', { sessionId: state.currentSessionId });
+    state.tasks[state.currentSessionId] = data.tasks || [];
+    renderTasks();
+  } catch { /* panel stays */ }
+}
+function renderTasks() {
+  const tasks = state.tasks[state.currentSessionId] || [];
+  const active = tasks.filter((x) => x.status === 'queued' || x.status === 'running').length;
+  $('cntTasks').textContent = tasks.length || '';
+  $('tasksBadge').style.display = active ? '' : 'none';
+  $('tasksBadge').textContent = active;
+  $('taskList').innerHTML = tasks.map((tk) => `<div class="task" ${tk.status === 'done' || tk.status === 'failed' || tk.status === 'canceled' ? 'style="opacity:.75"' : ''}>
+    <div class="tk-top"><span class="tk-id">#${tk.id}</span><span class="tk-title">${esc(tk.prompt)}</span>
+      <span class="st ${esc(tk.status)}">${tk.status === 'running' ? '● ' : ''}${esc(tk.status)}</span></div>
+    <div class="tk-meta"><span>${esc(dayOf(tk.createdAt))}</span>
+      ${tk.result ? `<span>·</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px">${esc(tk.result.slice(0, 80))}</span>` : ''}
+      <span style="margin-left:auto;display:flex;gap:6px">
+        ${tk.topicId ? `<button class="mini-btn" style="height:20px;font-size:10px" onclick="openTaskTopic('${tk.topicId}')">${t('tasks.openTopic')}</button>` : ''}
+        ${tk.status === 'queued' || tk.status === 'running' ? `<button class="mini-btn warn" style="height:20px;font-size:10px" onclick="cancelTask(${tk.id})">${t('tasks.cancel')}</button>` : ''}
+      </span></div>
+  </div>`).join('') || `<div class="empty" style="padding:14px">${t('empty.tasks')}</div>`;
+}
+function openTaskTopic(topicId) {
+  if (curTopics().find((x) => x.id === topicId)) selectTopic(topicId, { forceHistory: true });
+  else toast(t('sidebar.noTopicsShort'), 'warn');
+}
+function cancelTask(taskId) {
+  wsSend({ type: 'task.cancel', sessionId: state.currentSessionId, taskId });
+}
+function onTaskEvent(msg) {
+  if (msg.sessionId === state.currentSessionId) {
+    loadTasks();
+    if (msg.state === 'done' || msg.state === 'failed') {
+      loadTopics(msg.sessionId);
+      if (!state.busy[msg.sessionId] && curTopicId()) loadMessages(curTopicId());
+    }
+  }
+  if (msg.summary) toast(esc(msg.summary), msg.state === 'failed' ? 'error' : undefined);
+}
+
+/* rules */
+async function loadRules() {
+  if (!state.currentSessionId) return;
+  try {
+    const data = await apiQ('/api/rules', { sessionId: state.currentSessionId });
+    $('rulesList').innerHTML = (data.files || []).map((f) => `<div class="rule-file">
+      <div class="rf-path">⛨ ${esc(f.path)}</div>
+      <div class="rf-meta"><span>${t('rules.tokens', { n: f.tokenEstimate })}</span></div>
+    </div>`).join('') || `<div class="empty" style="padding:12px">${t('empty.rules')}</div>`;
+    $('rulesNote').textContent = `rules.maxTokens ${data.maxTokens}${data.truncatedCount ? ` · truncated ${data.truncatedCount} (≈${data.truncatedTokenEstimate} tok)` : ''}`;
+    const w = state.sessions.find((s) => s.id === state.currentSessionId);
+    $('rulesSessPath').textContent = `⌘ ${w ? w.name : '—'}`;
+    $('rulesSessMeta').innerHTML = `<span>${esc(w?.cwd || '')}</span>`;
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+
+/* ---------------- settings ---------------- */
+function openSettings(section) {
+  $('settingsOverlay').classList.add('open');
+  if (section) document.querySelector(`.st-nav-item[data-ssec="${section}"]`)?.click();
+  loadKeys(); loadConfigModels(); loadCatalog(); loadConfig(); loadModelsData();
+  applyI18n($('settingsOverlay'));
+}
+function closeSettings() {
+  $('settingsOverlay').classList.remove('open');
+  document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open'));
+}
+
+/* providers & keys */
+let pvFormFor = null;
+async function loadKeys() {
+  try { state.keysData = await api('/api/keys'); renderProviders(); }
+  catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+function renderProviders() {
+  const q = ($('pvFilter')?.value || '').toLowerCase();
+  const rank = { env: 0, saved: 1, local: 2, missing: 3 };
+  const list = (state.keysData || [])
+    .filter((p) => !q || p.provider.toLowerCase().includes(q))
+    .sort((a, b) => (rank[a.source] ?? 4) - (rank[b.source] ?? 4) || a.provider.localeCompare(b.provider));
+  const shown = q ? list : list.slice(0, 40);
+  $('pvList').innerHTML = shown.map((p) => {
+    const badge = `<span class="key-src ${p.source}">${p.source}${p.source === 'saved' && p.masked ? ' · ' + esc(p.masked) : ''}</span>`;
+    const sub = p.source === 'local'
+      ? `<span class="pvd-lbl">base URL</span><input class="pvd-url-input" id="pvurl-${p.provider}" value="${esc(p.baseURL || '')}" autocomplete="off"><button class="mini-btn" onclick="pvSaveUrl('${p.provider}')">${t('ws.save')}</button>`
+      : `<span class="pvd-url">${esc(p.baseURL || '')}</span>`;
+    let acts = '';
+    if (p.source === 'missing') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.setKey')}</button>`;
+    if (p.source === 'saved') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.replace')}</button><button class="mini-btn warn" onclick="pvRemoveKey('${p.provider}')">${t('settings.remove')}</button>`;
+    if (p.source === 'env') acts = `<span class="pvd-env-note">${t('settings.envNote', { env: esc(p.envName || '') })}</span>`;
+    if (p.source === 'local') acts = `<span class="pvd-env-note">${t('settings.localNote')}</span>`;
+    const form = (p.source === 'missing' || p.source === 'saved') ? `
+      <div class="pvd-form" id="pvf-${p.provider}" style="display:${pvFormFor === p.provider ? 'flex' : 'none'}">
+        <input id="pvk-${p.provider}" placeholder="${t('settings.pasteKeyPh')}" autocomplete="off">
+        <button class="mini-btn primary" onclick="pvSaveKey('${p.provider}')">${t('ws.save')}</button>
+        <button class="mini-btn" onclick="pvHideForm()">${t('ws.cancel')}</button>
+        <div class="pvd-form-note">${t('settings.formNote', { id: esc(p.provider) })}</div>
+      </div>` : '';
+    return `<div class="pvd">
+      <div class="pvd-row"><div class="pvd-main"><span class="pvd-name">${esc(p.provider)}</span>${badge}</div><div class="pvd-acts">${acts}</div></div>
+      <div class="pvd-sub">${sub}</div>${form}</div>`;
+  }).join('') + (!q && list.length > 40 ? `<div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono);padding:4px">${t('settings.moreProviders', { n: list.length - 40 })}</div>` : '')
+    || `<div class="empty" style="padding:14px">${t('settings.noMatch')}</div>`;
+}
+function pvKeyForm(id) { pvFormFor = id; renderProviders(); setTimeout(() => $(`pvk-${id}`)?.focus(), 30); }
+function pvHideForm() { pvFormFor = null; renderProviders(); }
+async function pvSaveKey(id) {
+  const key = $(`pvk-${id}`).value.trim();
+  if (!key) { toast(t('toast.pasteKeyFirst', { id: esc(id) }), 'warn'); return; }
+  try {
+    const r = await api(`/api/providers/${id}/key`, { method: 'PUT', body: { key } });
+    pvFormFor = null;
+    await loadKeys();
+    toast(t('toast.keySaved', { id: esc(id), mask: esc(r.masked || '') }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function pvRemoveKey(id) {
+  try {
+    await api(`/api/providers/${id}/key`, { method: 'DELETE' });
+    await loadKeys();
+    toast(t('toast.keyRemoved', { id: esc(id) }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function pvSaveUrl(id) {
+  const baseURL = $(`pvurl-${id}`).value.trim();
+  if (!baseURL) return;
+  try {
+    await api(`/api/providers/${id}`, { method: 'PUT', body: { baseURL } });
+    toast(t('toast.baseUrlUpdated', { id: esc(id), base: esc(baseURL) }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+function pvShowCustom() {
+  const f = $('pvCustom');
+  f.style.display = f.style.display === 'none' ? 'flex' : 'none';
+}
+function pvAddCustom() {
+  // no POST /api/providers in Pass 1 — honest stub
+  toast(t('app.comingSoon'), 'warn');
+}
+
+/* models (settings section + ⌘P picker share /api/models) */
+async function loadModelsData() {
+  try { state.modelsData = await api('/api/models'); renderModelPill(); } catch { /* keep old */ }
+}
+async function loadConfigModels() {
+  try { state.configModels = await api('/api/config/models'); renderMselBtn('main'); renderMselBtn('aux'); } catch { }
+}
+function specOf(g, m) { return `${g.provider}/${m.model}`; }
+function renderMselBtn(which) {
+  const cm = state.configModels || {};
+  const el = which === 'main' ? $('selMainBtn') : $('selAuxBtn');
+  if (which === 'main') {
+    el.innerHTML = `<span class="mono">${esc(cm.main || '—')}</span><span class="caret">▾</span>`;
+  } else {
+    const same = !cm.aux || cm.aux === cm.main;
+    el.innerHTML = same
+      ? `<span class="mono" style="color:var(--t-2)">${t('settings.sameAsMain')}</span><span class="mono" style="color:var(--t-3)">(${esc(cm.main || '')})</span><span class="caret">▾</span>`
+      : `<span class="mono">${esc(cm.aux)}</span><span class="caret">▾</span>`;
+  }
+}
+function toggleMsel(which) {
+  const pop = $(which + 'SelPop');
+  const willOpen = !pop.classList.contains('open');
+  document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open'));
+  if (willOpen) {
+    pop.classList.add('open');
+    const inp = pop.querySelector('input'); inp.value = '';
+    renderMselList(which, '');
+    setTimeout(() => inp.focus(), 30);
+  }
+}
+function renderMselList(which, filter) {
+  const q = (filter || '').toLowerCase();
+  const cm = state.configModels || {};
+  const groups = state.modelsData?.groups || [];
+  const cur = which === 'main' ? cm.main : (cm.aux && cm.aux !== cm.main ? cm.aux : null);
+  let html = '';
+  if (which === 'aux') {
+    html += `<div class="mp-model ${!cur ? 'current' : ''}" onclick="pickMsel('aux',null)">
+      <span class="check">${!cur ? '✓' : ''}</span><span class="m-id">${t('settings.sameAsMain')}</span><span class="m-info">${t('settings.default')}</span></div>`;
+  }
+  for (const g of groups) {
+    const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || g.provider.includes(q));
+    if (!models.length) continue;
+    html += `<div class="mp-pname" style="padding:7px 9px 3px">${esc(g.provider)} <span class="key-src ${esc(g.keyStatus)}">${esc(g.keyStatus)}</span></div>`;
+    for (const m of models) {
+      const spec = specOf(g, m);
+      html += `<div class="mp-model ${cur === spec ? 'current' : ''}" onclick="pickMsel('${which}','${esc(spec)}')">
+        <span class="check">${cur === spec ? '✓' : ''}</span><span class="m-id">${esc(m.model)}</span>
+        <span class="m-info">${m.contextWindow ? Math.round(m.contextWindow / 1024) + 'k' : ''}${m.local ? ' · local' : ''}</span></div>`;
+    }
+  }
+  $(which + 'SelList').innerHTML = html || `<div style="padding:14px;text-align:center;color:var(--t-3);font-size:11px">${t('settings.noMatch')}</div>`;
+}
+async function pickMsel(which, spec) {
+  document.querySelectorAll('.msel-pop').forEach((x) => x.classList.remove('open'));
+  try {
+    const body = which === 'main' ? { main: spec } : { aux: spec };
+    const r = await api('/api/config/models', { method: 'PUT', body });
+    state.configModels = { main: r.main, aux: r.aux };
+    renderMselBtn('main'); renderMselBtn('aux');
+    renderModelPill();
+    if (r.note) toast(esc(r.note), 'warn');
+    else toast(which === 'main' ? t('toast.mselMain', { p: esc(spec.split('/')[0]), m: esc(spec.split('/').slice(1).join('/')) }) : (spec ? t('toast.mselAux', { p: esc(spec.split('/')[0]), m: esc(spec.split('/').slice(1).join('/')) }) : t('toast.mselAuxSame')));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+
+/* catalog */
+async function loadCatalog() {
+  try {
+    const c = await api('/api/catalog/status');
+    $('catEnabled').textContent = c.enabled ? 'enabled' : 'disabled';
+    $('catEnabled').className = 'key-src ' + (c.enabled ? 'saved' : 'missing');
+    $('catMeta').textContent = t('settings.catalogLine', {
+      providers: c.providers,
+      time: c.fetchedAt ? new Date(c.fetchedAt).toLocaleString() : t('settings.neverFetched'),
+    });
+  } catch { }
+}
+async function refreshCatalog() {
+  const btn = $('catBtn');
+  btn.disabled = true; btn.textContent = t('settings.refreshing');
+  try {
+    const r = await api('/api/catalog/refresh', { method: 'POST' });
+    toast(esc(r.message || t('toast.catRefreshed')));
+    await loadCatalog();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+  btn.disabled = false; btn.textContent = t('settings.refresh');
+}
+
+/* general: config readonly */
+async function loadConfig() {
+  try {
+    const c = await api('/api/config');
+    const pick = (obj, path) => path.split('.').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), obj);
+    const rows = [
+      ['embedding.backend', pick(c, 'embedding.backend')],
+      ['router.mode', pick(c, 'router.mode')],
+      ['search.backend', pick(c, 'search.backend')],
+      ['memory.compaction.enabled', pick(c, 'memory.compaction.enabled')],
+      ['tasks.maxConcurrent', pick(c, 'tasks.maxConcurrent')],
+      ['tools.maxOutputChars', pick(c, 'tools.maxOutputChars')],
+      ['web.port', pick(c, 'web.port')],
+    ];
+    $('genList').innerHTML = rows.map(([k, v]) => `<div><span>${k}</span><b>${esc(v === undefined || v === null ? '—' : String(v))}</b></div>`).join('');
+  } catch { }
+}
+
+/* config.changed broadcast */
+function onConfigChanged(keys) {
+  for (const k of keys) {
+    if (k === 'routerMode') { /* hello carries it; re-read via config */ api('/api/config').then((c) => { state.routerMode = c?.router?.mode || state.routerMode; renderRouterSeg(); }).catch(() => { }); }
+    if (k === 'keys' || k === 'providers') { loadKeys(); loadModelsData(); }
+    if (k === 'models' || k === 'mainModel') { loadConfigModels(); loadModelsData(); }
+    if (k === 'catalog') loadCatalog();
+  }
+}
+
+/* ---------------- ⌘P model picker ---------------- */
+function openModelPicker() {
+  $('modelOverlay').classList.add('open');
+  $('modelInput').value = '';
+  renderModelPicker('');
+  setTimeout(() => $('modelInput').focus(), 30);
+}
+function closeModelPicker() { $('modelOverlay').classList.remove('open'); }
+function renderModelPicker(filter) {
+  const q = filter.toLowerCase();
+  const main = state.modelsData?.main;
+  const groups = state.modelsData?.groups || [];
+  let html = '';
+  for (const g of groups) {
+    const models = g.models.filter((m) => !q || m.model.toLowerCase().includes(q) || g.provider.includes(q));
+    if (!models.length) continue;
+    html += `<div class="mp-provider"><div class="mp-pname">${esc(g.provider)} <span class="key-src ${esc(g.keyStatus)}">${esc(g.keyStatus)}</span>
+      ${g.keyStatus === 'missing' ? `<span style="margin-left:auto;font-size:10px;color:var(--acc);cursor:pointer" onclick="event.stopPropagation();closeModelPicker();openSettings('providers')">/login</span>` : ''}</div>
+      ${models.map((m) => { const spec = specOf(g, m); const cur = spec === main; return `
+        <div class="mp-model ${cur ? 'current' : ''}" onclick="pickModel('${esc(spec)}')">
+          <span class="check">${cur ? '✓' : ''}</span><span class="m-id">${esc(m.model)}</span>
+          <span class="m-info">${m.contextWindow ? Math.round(m.contextWindow / 1024) + 'k' : ''}${m.local ? ' · local' : ''}${cur ? ' · ' + t('models.current') : ''}</span>
+        </div>`; }).join('')}</div>`;
+  }
+  $('modelList').innerHTML = html || `<div style="padding:22px;text-align:center;color:var(--t-3);font-size:12px">${t('mp.noMatch')}</div>`;
+}
+async function pickModel(spec) {
+  closeModelPicker();
+  try {
+    const r = await api('/api/model/switch', { method: 'POST', body: { spec } });
+    await loadModelsData();
+    await loadConfigModels();
+    toast(esc(r.message || t('toast.modelSwitched', { spec: esc(spec) })));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+
+/* ---------------- ⌘K command palette ---------------- */
+const COMMANDS = [
+  { g: 'g.topics', items: [
+    ['/topics', 'c.topics', 'topics.focus'],
+    ['/topic <id|title>', 'c.topic', 'topics.focus'],
+    ['/new [title]', 'c.new', 'topics.new'],
+    ['/rename <title>', 'c.rename', 'topics.rename'],
+    ['/wrong <id|new>', 'c.wrong', 'route.wrong', 'auto'],
+    ['/stats', 'c.stats', 'route.stats', 'auto'],
+    ['/debug route', 'c.debugRoute', 'stub'],
+  ] },
+  { g: 'g.session', items: [
+    ['/session', 'c.session', 'ws.open'],
+    ['/session list', 'c.sessionList', 'ws.open'],
+    ['/session new <path> [title]', 'c.sessionNew', 'ws.new'],
+    ['/session switch <n|id>', 'c.sessionSwitch', 'ws.open'],
+    ['/session rename <title>', 'c.sessionRename', 'ws.rename'],
+    ['/exit', 'c.exit', 'stub'],
+  ] },
+  { g: 'g.memory', items: [
+    ['/memory [query]', 'c.memory', 'pane.memory'],
+    ['/memory confirm <id>', 'c.memConfirm', 'pane.memory'],
+    ['/memory forget <id>', 'c.memForget', 'pane.memory'],
+    ['/memory reindex', 'c.memReindex', 'stub'],
+    ['/decide [id]', 'c.decide', 'pane.memory'],
+    ['/debug memory', 'c.debugMemory', 'stub'],
+  ] },
+  { g: 'g.kb', items: [
+    ['/kb', 'c.kb', 'pane.kb'],
+    ['/kb domain add <name> <url>…', 'c.kbDomainAdd', 'stub'],
+    ['/kb ingest <path> [domain]', 'c.kbIngest', 'stub'],
+    ['/kb add <url> [domain]', 'c.kbAdd', 'stub'],
+    ['/kb outline <domain> <url>', 'c.kbOutline', 'stub'],
+    ['/kb pin <id>', 'c.kbPin', 'stub'],
+    ['/kb forget <id>', 'c.kbForget', 'stub'],
+    ['/kb status <id> ok|needs_review', 'c.kbStatus', 'stub'],
+  ] },
+  { g: 'g.tasks', items: [
+    ['/task <prompt>', 'c.task', 'stub'],
+    ['/tasks', 'c.tasks', 'pane.tasks'],
+    ['/task show <id>', 'c.taskShow', 'pane.tasks'],
+    ['/task cancel <id>', 'c.taskCancel', 'pane.tasks'],
+  ] },
+  { g: 'g.model', items: [
+    ['/settings', 'c.settings', 'settings.open'],
+    ['/model', 'c.model', 'model.open'],
+    ['/model <filter>', 'c.modelFilter', 'model.open'],
+    ['/model <provider>/<model>', 'c.modelDirect', 'model.open'],
+    ['/model refresh', 'c.modelRefresh', 'model.refresh'],
+    ['/login [provider]', 'c.login', 'settings.providers'],
+    ['/logout <provider>', 'c.logout', 'settings.providers'],
+    ['/keys', 'c.keys', 'settings.providers'],
+  ] },
+  { g: 'g.context', items: [
+    ['/todo', 'c.todo', 'pane.todos'],
+    ['/compact', 'c.compact', 'topic.compact'],
+    ['/undo', 'c.undo', 'stub'],
+    ['/rules', 'c.rules', 'pane.rules'],
+    ['/rules reload', 'c.rulesReload', 'rules.reload'],
+    ['/debug context', 'c.debugContext', 'stub'],
+    ['/debug check', 'c.debugCheck', 'stub'],
+    ['/help', 'c.help', 'help'],
+  ] },
+];
+function runCommandAction(action) {
+  closePalette();
+  switch (action) {
+    case 'topics.focus': $('topicFilter').focus(); return;
+    case 'topics.new': createTopic(); return;
+    case 'topics.rename': startRenameTopic(); return;
+    case 'route.wrong': {
+      const last = state.lastRouteDecision[state.currentSessionId];
+      if (!last) { toast(t('chat.noRouteYet'), 'warn'); return; }
+      openRouteFix(last.routeDecisionId, $('wrongRouteBtn'));
+      return;
+    }
+    case 'route.stats': showStats(); return;
+    case 'ws.open': toggleWsPop(); return;
+    case 'ws.new': $('wsPop').classList.add('open'); wsShowForm('new'); return;
+    case 'ws.rename': $('wsPop').classList.add('open'); wsShowForm('rename'); return;
+    case 'pane.memory': switchPane('memory'); return;
+    case 'pane.kb': switchPane('kb'); return;
+    case 'pane.todos': switchPane('todos'); return;
+    case 'pane.tasks': switchPane('tasks'); return;
+    case 'pane.rules': switchPane('rules'); return;
+    case 'settings.open': openSettings(); return;
+    case 'settings.providers': openSettings('providers'); return;
+    case 'model.open': openModelPicker(); return;
+    case 'model.refresh': refreshCatalog(); return;
+    case 'topic.compact': compactTopic(); return;
+    case 'rules.reload': loadRules(); toast(t('toast.rulesReloaded')); return;
+    case 'help': toast(t('pal.note')); return;
+    case 'stub': default: toast(t('app.comingSoon'), 'warn'); return;
+  }
+}
+function openPalette() { $('paletteOverlay').classList.add('open'); $('palInput').value = ''; renderPalette(); setTimeout(() => $('palInput').focus(), 30); }
+function closePalette() { $('paletteOverlay').classList.remove('open'); }
+function renderPalette(filter = '') {
+  const q = filter.toLowerCase();
+  let html = '';
+  for (const grp of COMMANDS) {
+    const items = grp.items.filter(([c, d]) => !q || c.toLowerCase().includes(q) || t(d).toLowerCase().includes(q) || (I18N.en[d] || '').toLowerCase().includes(q));
+    if (!items.length) continue;
+    html += `<div class="pal-group">${t(grp.g)}</div>`;
+    for (const [cmd, descKey, action, tag] of items) {
+      const parts = cmd.split(' ');
+      const base = parts[0], rest = parts.slice(1).join(' ');
+      html += `<div class="pal-item" onclick='runCommandAction(${JSON.stringify(action)})'>
+        <span class="cmd">${esc(base)}${rest ? ` <span class="arg">${esc(rest)}</span>` : ''}</span>
+        <span class="desc">${t(descKey)}</span>
+        ${tag ? `<span class="tag">${t('pal.autoOnly')}</span>` : ''}
+        ${action === 'stub' ? `<span class="tag">[P2]</span>` : ''}
+      </div>`;
+    }
+  }
+  $('palList').innerHTML = html || `<div style="padding:22px;text-align:center;color:var(--t-3);font-size:12px">${t('pal.noMatch')}</div>`;
+}
+
+/* ---------------- topic rename (inline) ---------------- */
+function startRenameTopic() {
+  const tp = curTopics().find((x) => x.id === curTopicId());
+  if (!tp) { toast(t('sidebar.noTopicsShort'), 'warn'); return; }
+  const crumb = $('chatCrumb');
+  const input = document.createElement('input');
+  input.className = 'rename-input';
+  input.value = tp.title;
+  crumb.replaceWith(input);
+  input.focus();
+  input.select();
+  const finish = async (save) => {
+    const title = input.value.trim();
+    input.replaceWith(crumb);
+    if (save && title && title !== tp.title) {
+      try {
+        await api(`/api/topics/${tp.id}`, { method: 'PATCH', body: { title } });
+        toast(t('toast.topicRenamed2'));
+      } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+    }
+    updateChatHead();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') finish(true);
+    if (e.key === 'Escape') finish(false);
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+/* ---------------- events binding ---------------- */
+function bind() {
+  $('wsBtn').addEventListener('click', toggleWsPop);
+  $('newTopicBtn').addEventListener('click', createTopic);
+  $('topicFilter').addEventListener('input', renderTopics);
+  $('sendBtn').addEventListener('click', sendMessage);
+  $('composerInput').addEventListener('input', onComposerInput);
+  $('composerInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  });
+  $('compactBtn').addEventListener('click', compactTopic);
+  $('modelPill').addEventListener('click', openModelPicker);
+  $('paletteBtn').addEventListener('click', openPalette);
+  $('composerPaletteBtn').addEventListener('click', openPalette);
+  $('settingsBtn').addEventListener('click', () => openSettings());
+  $('settingsClose').addEventListener('click', closeSettings);
+  $('undoBtn').addEventListener('click', () => toast(t('app.comingSoon'), 'warn'));
+  $('tasksBtn').addEventListener('click', () => switchPane('tasks'));
+  $('rulesBtn').addEventListener('click', () => switchPane('rules'));
+  $('renameTopicBtn').addEventListener('click', startRenameTopic);
+  $('wrongRouteBtn').addEventListener('click', (e) => {
+    const last = state.lastRouteDecision[state.currentSessionId];
+    if (!last) { toast(t('chat.noRouteYet'), 'warn'); return; }
+    openRouteFix(last.routeDecisionId, e.currentTarget);
+  });
+  $('manageProvidersLink').addEventListener('click', () => { closeModelPicker(); openSettings('providers'); });
+  $('catBtn').addEventListener('click', refreshCatalog);
+  $('memSearch').addEventListener('input', (e) => {
+    clearTimeout(memSearchTimer);
+    memSearchTimer = setTimeout(() => loadMemory(e.target.value.trim() || undefined), 300);
+  });
+  $('pvFilter').addEventListener('input', renderProviders);
+  $('todoAddBtn').addEventListener('click', todoAdd);
+  $('todoAddInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') todoAdd(); });
+  $('rulesReload').addEventListener('click', () => { loadRules(); toast(t('toast.rulesReloaded')); });
+  $('sessListBtn').addEventListener('click', () => toggleWsPop());
+  $('sessNewBtn').addEventListener('click', () => { $('wsPop').classList.add('open'); wsShowForm('new'); });
+  $('taskNewAct').addEventListener('click', () => toast(t('app.comingSoon'), 'warn'));
+  $('memDecideAct').addEventListener('click', () => toast(t('toast.decide')));
+  document.querySelectorAll('.insp-tab').forEach((b) => b.addEventListener('click', () => switchPane(b.dataset.pane)));
+  document.querySelectorAll('.st-nav-item').forEach((b) => b.addEventListener('click', () => {
+    document.querySelectorAll('.st-nav-item').forEach((x) => x.classList.toggle('on', x === b));
+    document.querySelectorAll('.st-sec').forEach((s) => s.classList.toggle('on', s.dataset.ssec === b.dataset.ssec));
+  }));
+  document.querySelectorAll('#routerSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
+  document.querySelectorAll('#settingsRouterSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
+  document.querySelectorAll('#langSeg button').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));
+  document.querySelectorAll('.overlay').forEach((o) => o.addEventListener('click', (e) => {
+    if (e.target === o) { o.classList.remove('open'); document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open')); }
+  }));
+  $('palInput').addEventListener('input', (e) => renderPalette(e.target.value));
+  $('modelInput').addEventListener('input', (e) => renderModelPicker(e.target.value));
+  document.addEventListener('click', (e) => {
+    if ($('wsPop').classList.contains('open') && !$('wsPop').contains(e.target) && !$('wsBtn').contains(e.target)) closeWsPop();
+    if ($('routeFixPop').classList.contains('open') && !$('routeFixPop').contains(e.target)) $('routeFixPop').classList.remove('open');
+    if (!e.target.closest('.msel')) document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open'));
+  });
+  document.addEventListener('keydown', (e) => {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); $('paletteOverlay').classList.contains('open') ? closePalette() : openPalette(); }
+    if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); $('modelOverlay').classList.contains('open') ? closeModelPicker() : openModelPicker(); }
+    if (e.key === 'Escape') {
+      closePalette(); closeModelPicker(); closeSettings(); closeWsPop();
+      $('routeFixPop').classList.remove('open');
+    }
+  });
+}
+
+/* ---------------- i18n change hook ---------------- */
+window.onLangChange = () => {
+  renderWsSwitcher();
+  renderTopics();
+  renderRouterSeg();
+  updateComposerState();
+  renderApprovalDock();
+  renderOverrideChip();
+  if (state.keysData) renderProviders();
+  if (state.modelsData) { renderModelPicker($('modelInput').value || ''); renderMselBtn('main'); renderMselBtn('aux'); }
+  if (curTopicId() && state.msgCache[curTopicId()]) renderHistory(curTopicId());
+  if (state.currentTodos) renderTodos(state.currentTodos);
+  loadTasks(); loadKb(); loadRules();
+  applyI18n($('settingsOverlay'));
+};
+
+/* ---------------- boot ---------------- */
+bind();
+setLang(LANG);
+renderTopics();
+renderStreamEmpty(t('app.connecting'));
+updateComposerState();
+connect();
