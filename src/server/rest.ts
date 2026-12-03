@@ -1,0 +1,668 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import type { AppContext } from "../app/context";
+import { maskApiKey } from "../auth/credentials";
+import { redactSecrets, redactUnknown } from "../util/redact";
+import type { Hub } from "./hub";
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function jsonError(message: string, status: number, code?: string): Response {
+  return json({ error: message, ...(code ? { code } : {}) }, status);
+}
+
+async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = await req.json();
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function sessionSummaries(ctx: AppContext): Array<{
+  id: string;
+  name: string;
+  cwd: string;
+  topicCount: number;
+  lastActiveAt: string;
+}> {
+  return ctx.store.listSessions().map((session) => ({
+    id: session.id,
+    name: session.title,
+    cwd: session.cwd,
+    topicCount: ctx.store.listTopics(session.id).length,
+    lastActiveAt: session.last_active_at,
+  }));
+}
+
+/** Merge a patch into config.json on disk (preserves unknown keys). */
+async function patchConfigFile(
+  ctx: AppContext,
+  mutate: (raw: Record<string, unknown>) => void,
+): Promise<void> {
+  const configPath = resolve(ctx.startupCwd, "config.json");
+  let raw: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(await readFile(configPath, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      raw = parsed as Record<string, unknown>;
+    }
+  } catch {
+    raw = {};
+  }
+  mutate(raw);
+  await writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+}
+
+function ensureObject(raw: Record<string, unknown>, key: string): Record<string, unknown> {
+  const value = raw[key];
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  const created: Record<string, unknown> = {};
+  raw[key] = created;
+  return created;
+}
+
+function topicSummary(ctx: AppContext, topicId: string): Record<string, unknown> | null {
+  const topic = ctx.store.getTopic(topicId);
+  if (!topic) {
+    return null;
+  }
+  return {
+    id: topic.id,
+    title: topic.title,
+    sessionId: topic.session_id,
+    updatedAt: topic.last_active_at,
+  };
+}
+
+/**
+ * Pass 1 REST endpoints (PROTOCOL §2). Thin shells over ctx/store/services.
+ * Returns null when the path is not an API route.
+ */
+export async function handleRest(
+  ctx: AppContext,
+  hub: Hub,
+  req: Request,
+  url: URL,
+): Promise<Response | null> {
+  const path = url.pathname;
+  const method = req.method;
+  if (!path.startsWith("/api/")) {
+    return null;
+  }
+
+  try {
+    // ---- Sessions ----
+    if (path === "/api/sessions" && method === "GET") {
+      return json(sessionSummaries(ctx));
+    }
+    if (path === "/api/sessions" && method === "POST") {
+      const body = await readJsonBody(req);
+      const cwd = typeof body?.cwd === "string" ? body.cwd.trim() : "";
+      if (!cwd) {
+        return jsonError("cwd is required", 400);
+      }
+      const title = typeof body?.title === "string" ? body.title : undefined;
+      const session = ctx.store.createSession(resolve(ctx.startupCwd, cwd), title);
+      hub.broadcast({ type: "sessions.changed" });
+      return json(
+        {
+          id: session.id,
+          name: session.title,
+          cwd: session.cwd,
+          topicCount: 0,
+          lastActiveAt: session.last_active_at,
+        },
+        201,
+      );
+    }
+    const sessionPatch = path.match(/^\/api\/sessions\/([^/]+)$/);
+    if (sessionPatch && method === "PATCH") {
+      const sessionId = sessionPatch[1];
+      const body = await readJsonBody(req);
+      const name = typeof body?.name === "string" ? body.name.trim() : "";
+      const session = ctx.store.getSession(sessionId);
+      if (!session) {
+        return jsonError("session not found", 404);
+      }
+      if (!name) {
+        return jsonError("name is required", 400);
+      }
+      ctx.store.renameSession(sessionId, name);
+      const runtime = ctx.runtimes.get(sessionId);
+      const refreshed = ctx.store.getSession(sessionId);
+      if (runtime && refreshed) {
+        runtime.session = refreshed;
+      }
+      hub.broadcast({ type: "sessions.changed" });
+      return json({ id: sessionId, name, cwd: session.cwd });
+    }
+
+    // ---- Topics ----
+    const topicsOfSession = path.match(/^\/api\/sessions\/([^/]+)\/topics$/);
+    if (topicsOfSession && method === "GET") {
+      const sessionId = topicsOfSession[1];
+      if (!ctx.store.getSession(sessionId)) {
+        return jsonError("session not found", 404);
+      }
+      const taskTopicIds = new Set(
+        (
+          ctx.store.db
+            .query("SELECT topic_id FROM tasks WHERE session_id = ?1")
+            .all(sessionId) as Array<{ topic_id: string }>
+        ).map((row) => row.topic_id),
+      );
+      return json(
+        ctx.store.listTopics(sessionId).map((topic) => ({
+          id: topic.id,
+          title: topic.title,
+          messageCount: topic.message_count,
+          updatedAt: topic.last_active_at,
+          isTaskTopic: taskTopicIds.has(topic.id),
+        })),
+      );
+    }
+    if (topicsOfSession && method === "POST") {
+      const sessionId = topicsOfSession[1];
+      if (!ctx.store.getSession(sessionId)) {
+        return jsonError("session not found", 404);
+      }
+      const body = await readJsonBody(req);
+      const title =
+        typeof body?.title === "string" && body.title.trim() ? body.title.trim() : "New topic";
+      const topic = ctx.topicService.createTopic(sessionId, title, title);
+      hub.broadcast({ type: "topics.changed", sessionId });
+      return json(topicSummary(ctx, topic.id), 201);
+    }
+    const topicPatch = path.match(/^\/api\/topics\/([^/]+)$/);
+    if (topicPatch && method === "PATCH") {
+      const topicId = topicPatch[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      const body = await readJsonBody(req);
+      const title = typeof body?.title === "string" ? body.title.trim() : "";
+      if (!title) {
+        return jsonError("title is required", 400);
+      }
+      ctx.store.renameTopicByUser(topicId, title);
+      const runtime = ctx.runtimes.get(topic.session_id);
+      if (runtime?.state.currentTopic?.id === topicId) {
+        const refreshed = ctx.store.getTopic(topicId);
+        if (refreshed) {
+          runtime.state.currentTopic = refreshed;
+        }
+      }
+      hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+      return json(topicSummary(ctx, topicId));
+    }
+    const topicMessages = path.match(/^\/api\/topics\/([^/]+)\/messages$/);
+    if (topicMessages && method === "GET") {
+      const topicId = topicMessages[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 50));
+      const before = Number(url.searchParams.get("before"));
+      const rows = (
+        Number.isInteger(before) && before > 0
+          ? (ctx.store.db
+              .query(
+                "SELECT * FROM messages WHERE topic_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+              )
+              .all(topicId, before, limit + 1) as Array<Record<string, unknown>>)
+          : (ctx.store.db
+              .query("SELECT * FROM messages WHERE topic_id = ?1 ORDER BY id DESC LIMIT ?2")
+              .all(topicId, limit + 1) as Array<Record<string, unknown>>)
+      ) as Array<{
+        id: number;
+        role: string;
+        content: string;
+        reasoning: string | null;
+        created_at: string;
+        token_estimate: number;
+        compacted: number;
+      }>;
+      const hasMore = rows.length > limit;
+      const page = rows.slice(0, limit).reverse();
+      const messageIds = page.map((row) => row.id);
+      const toolEventsByMessage = new Map<number, Array<Record<string, unknown>>>();
+      if (messageIds.length > 0) {
+        const placeholders = messageIds.map(() => "?").join(",");
+        const events = ctx.store.db
+          .query(
+            `SELECT user_message_id, step, tool_name, is_error FROM tool_events
+             WHERE topic_id = ?1 AND user_message_id IN (${placeholders}) ORDER BY id ASC`,
+          )
+          .all(topicId, ...messageIds) as Array<{
+          user_message_id: number | null;
+          step: number;
+          tool_name: string;
+          is_error: number;
+        }>;
+        for (const event of events) {
+          if (event.user_message_id === null) {
+            continue;
+          }
+          const list = toolEventsByMessage.get(event.user_message_id) ?? [];
+          list.push({ step: event.step, tool: event.tool_name, ok: event.is_error === 0 });
+          toolEventsByMessage.set(event.user_message_id, list);
+        }
+      }
+      const routeByMessage = new Map<number, Record<string, unknown>>();
+      for (const row of page) {
+        const decision = ctx.store.db
+          .query(
+            "SELECT id, method, chosen_topic_id, action, corrected_to_topic_id FROM route_decisions WHERE message_id = ?1 ORDER BY id DESC LIMIT 1",
+          )
+          .get(row.id) as
+          | {
+              id: number;
+              method: string;
+              chosen_topic_id: string | null;
+              action: string;
+              corrected_to_topic_id: string | null;
+            }
+          | null;
+        if (decision) {
+          routeByMessage.set(row.id, {
+            routeDecisionId: decision.id,
+            via: decision.method,
+            action: decision.action,
+            topicId: decision.chosen_topic_id,
+            correctedToTopicId: decision.corrected_to_topic_id,
+          });
+        }
+      }
+      return json({
+        messages: page.map((row) => ({
+          id: row.id,
+          role: row.role,
+          content: row.content,
+          reasoning: row.reasoning,
+          createdAt: row.created_at,
+          tokenEstimate: row.token_estimate,
+          compacted: row.compacted === 1,
+          toolEvents: toolEventsByMessage.get(row.id) ?? [],
+          route: routeByMessage.get(row.id) ?? null,
+        })),
+        hasMore,
+      });
+    }
+    const topicCompact = path.match(/^\/api\/topics\/([^/]+)\/compact$/);
+    if (topicCompact && method === "POST") {
+      const topicId = topicCompact[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      void ctx.topicService
+        .compactNow(topicId)
+        .then((result) => {
+          const runtime = ctx.runtimes.get(topic.session_id);
+          if (runtime?.state.currentTopic?.id === topicId) {
+            const refreshed = ctx.store.getTopic(topicId);
+            if (refreshed) {
+              runtime.state.currentTopic = refreshed;
+            }
+            if (result.ok && result.factsExtracted > 0) {
+              runtime.state.coreMemoryTopicId = null;
+            }
+          }
+          hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+          if (result.ok) {
+            hub.broadcast({ type: "memory.changed", sessionId: topic.session_id });
+          }
+        })
+        .catch(() => {});
+      return json({ accepted: true }, 202);
+    }
+    const topicTodos = path.match(/^\/api\/topics\/([^/]+)\/todos$/);
+    if (topicTodos && method === "GET") {
+      const topicId = topicTodos[1];
+      if (!ctx.store.getTopic(topicId)) {
+        return jsonError("topic not found", 404);
+      }
+      return json({ todos: ctx.topicService.getTopicTodos(topicId) });
+    }
+    if (topicTodos && method === "PUT") {
+      const topicId = topicTodos[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      const body = await readJsonBody(req);
+      const todos = Array.isArray(body?.todos) ? body.todos : null;
+      if (!todos) {
+        return jsonError("todos must be an array", 400);
+      }
+      const cleaned = todos
+        .filter(
+          (item): item is { content: string; status: "pending" | "in_progress" | "done" } =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>).content === "string" &&
+            ["pending", "in_progress", "done"].includes(
+              String((item as Record<string, unknown>).status),
+            ),
+        )
+        .map((item) => ({ content: item.content, status: item.status }));
+      ctx.topicService.setTopicTodos(topicId, cleaned);
+      hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+      return json({ todos: ctx.topicService.getTopicTodos(topicId) });
+    }
+
+    // ---- Models / providers / keys ----
+    if (path === "/api/models" && method === "GET") {
+      const { options } = ctx.listModelOptions();
+      const groups = new Map<string, { provider: string; keyStatus: string; models: unknown[] }>();
+      for (const option of options) {
+        const group = groups.get(option.provider) ?? {
+          provider: option.provider,
+          keyStatus: ctx.providerKeyStatus(option.provider).status,
+          models: [],
+        };
+        (group.models as unknown[]).push({
+          model: option.model,
+          displayName: option.displayName ?? null,
+          current: option.current,
+          local: option.local,
+          contextWindow: option.contextWindow ?? null,
+        });
+        groups.set(option.provider, group);
+      }
+      return json({
+        main: ctx.currentMainModel,
+        aux: `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}`,
+        groups: [...groups.values()],
+      });
+    }
+    if (path === "/api/model/switch" && method === "POST") {
+      const body = await readJsonBody(req);
+      const spec = typeof body?.spec === "string" ? body.spec.trim() : "";
+      if (!spec) {
+        return jsonError("spec is required", 400);
+      }
+      const result = ctx.switchMainModel(spec);
+      if (result.startsWith("Model switch failed") || result.startsWith("Usage")) {
+        return jsonError(result, 400);
+      }
+      hub.broadcast({ type: "config.changed", keys: ["mainModel"] });
+      return json({ main: ctx.currentMainModel, message: result });
+    }
+    if (path === "/api/keys" && method === "GET") {
+      const providers = ctx.getProviderState();
+      return json(
+        ctx.providerIdsSorted().map((id) => {
+          const status = ctx.providerKeyStatus(id);
+          return {
+            provider: id,
+            source: status.status === "none" ? "missing" : status.status,
+            ...(status.savedMasked ? { masked: status.savedMasked } : {}),
+            baseURL: providers[id]?.baseURL ?? null,
+            ...(status.envName ? { envName: status.envName } : {}),
+          };
+        }),
+      );
+    }
+    const providerKey = path.match(/^\/api\/providers\/([^/]+)\/key$/);
+    if (providerKey && method === "PUT") {
+      const providerId = providerKey[1];
+      const provider = ctx.getProviderState()[providerId];
+      if (!provider) {
+        return jsonError("unknown provider", 404);
+      }
+      if (provider.local) {
+        return jsonError(`${providerId} does not require an API key`, 400);
+      }
+      const body = await readJsonBody(req);
+      const key = typeof body?.key === "string" ? body.key.trim() : "";
+      if (!key) {
+        return jsonError("key is required", 400);
+      }
+      await ctx.credentials.save(providerId, key);
+      if (ctx.mainSelection.provider === providerId) {
+        const rebuildError = ctx.rebuildMainModel();
+        if (rebuildError) {
+          return jsonError(`key saved but model rebuild failed: ${rebuildError}`, 500);
+        }
+      }
+      hub.broadcast({ type: "config.changed", keys: ["keys"] });
+      return json({ masked: maskApiKey(key) });
+    }
+    if (providerKey && method === "DELETE") {
+      const providerId = providerKey[1];
+      const removed = await ctx.credentials.remove(providerId);
+      if (ctx.mainSelection.provider === providerId) {
+        const rebuildError = ctx.rebuildMainModel();
+        if (rebuildError) {
+          return jsonError(`key removed but model rebuild failed: ${rebuildError}`, 500);
+        }
+      }
+      hub.broadcast({ type: "config.changed", keys: ["keys"] });
+      return json({ removed });
+    }
+    const providerPatch = path.match(/^\/api\/providers\/([^/]+)$/);
+    if (providerPatch && method === "PUT") {
+      const providerId = providerPatch[1];
+      const provider = ctx.getProviderState()[providerId];
+      if (!provider) {
+        return jsonError("unknown provider", 404);
+      }
+      const body = await readJsonBody(req);
+      const baseURL = typeof body?.baseURL === "string" ? body.baseURL.trim() : "";
+      if (!baseURL) {
+        return jsonError("baseURL is required", 400);
+      }
+      if (ctx.config.providers[providerId]) {
+        ctx.config.providers[providerId].baseURL = baseURL;
+      } else {
+        ctx.config.providers[providerId] = {
+          type: provider.type,
+          baseURL,
+          apiKeyEnv: provider.apiKeyEnv,
+          headers: provider.headers ?? {},
+          models: {},
+        };
+      }
+      await patchConfigFile(ctx, (raw) => {
+        const providers = ensureObject(raw, "providers");
+        const entry = ensureObject(providers, providerId);
+        entry.type = ctx.config.providers[providerId].type;
+        entry.baseURL = baseURL;
+        entry.apiKeyEnv = ctx.config.providers[providerId].apiKeyEnv;
+      });
+      if (ctx.mainSelection.provider === providerId) {
+        ctx.rebuildMainModel();
+      }
+      hub.broadcast({ type: "config.changed", keys: ["providers"] });
+      return json({ provider: providerId, baseURL });
+    }
+    if (path === "/api/config/models" && method === "GET") {
+      return json({
+        main: ctx.currentMainModel,
+        aux:
+          ctx.config.models.aux.provider && ctx.config.models.aux.model
+            ? `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}`
+            : null,
+      });
+    }
+    if (path === "/api/config/models" && method === "PUT") {
+      const body = await readJsonBody(req);
+      const main = typeof body?.main === "string" ? body.main.trim() : "";
+      const aux = typeof body?.aux === "string" ? body.aux.trim() : null;
+      if (main) {
+        const result = ctx.switchMainModel(main);
+        if (result.startsWith("Model switch failed") || result.startsWith("Usage")) {
+          return jsonError(result, 400);
+        }
+      }
+      const auxSpec = aux ?? ctx.currentMainModel;
+      const [auxProvider, auxModel] = auxSpec.split("/");
+      if (auxProvider && auxModel) {
+        ctx.config.models.aux.provider = auxProvider;
+        ctx.config.models.aux.model = auxModel;
+        await patchConfigFile(ctx, (raw) => {
+          const models = ensureObject(raw, "models");
+          const auxEntry = ensureObject(models, "aux");
+          auxEntry.provider = auxProvider;
+          auxEntry.model = auxModel;
+        });
+      }
+      hub.broadcast({ type: "config.changed", keys: ["models"] });
+      return json({
+        main: ctx.currentMainModel,
+        aux: `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}`,
+        note: aux ? "aux model change takes effect after restart" : undefined,
+      });
+    }
+    if (path === "/api/catalog/refresh" && method === "POST") {
+      const message = await ctx.refreshCatalog(true);
+      hub.broadcast({ type: "config.changed", keys: ["catalog"] });
+      return json({ message });
+    }
+    if (path === "/api/catalog/status" && method === "GET") {
+      const snapshot = ctx.getCatalogSnapshot();
+      return json({
+        enabled: ctx.config.catalog.enabled,
+        loaded: snapshot !== null,
+        providers: snapshot ? Object.keys(snapshot.providers).length : 0,
+        fetchedAt: snapshot?.fetchedAt ?? null,
+      });
+    }
+
+    // ---- Panels ----
+    if (path === "/api/memory" && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      const session = ctx.store.getSession(sessionId);
+      if (!session) {
+        return jsonError("session not found", 404);
+      }
+      const runtime = ctx.runtimes.get(sessionId);
+      const topicId =
+        url.searchParams.get("topicId") ??
+        runtime?.state.currentTopic?.id ??
+        ctx.store.getMostRecentTopic(sessionId)?.id ??
+        "";
+      const query = url.searchParams.get("query") ?? undefined;
+      const facts = ctx.memoryService
+        .listFacts(topicId, session.cwd, query, 50)
+        .map((fact) => ({ ...fact, content: redactSecrets(fact.content) }));
+      return json({ facts });
+    }
+    const memoryConfirm = path.match(/^\/api\/memory\/(\d+)\/confirm$/);
+    if (memoryConfirm && method === "POST") {
+      const id = Number(memoryConfirm[1]);
+      ctx.memoryService.confirmFact(id);
+      hub.broadcast({
+        type: "memory.changed",
+        sessionId: url.searchParams.get("sessionId") ?? ctx.initialSession.id,
+      });
+      return json({ confirmed: id });
+    }
+    const memoryDelete = path.match(/^\/api\/memory\/(\d+)$/);
+    if (memoryDelete && method === "DELETE") {
+      const id = Number(memoryDelete[1]);
+      ctx.memoryService.forgetFact(id);
+      hub.broadcast({
+        type: "memory.changed",
+        sessionId: url.searchParams.get("sessionId") ?? ctx.initialSession.id,
+      });
+      return json({ forgotten: id });
+    }
+    if (path === "/api/kb/tree" && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      const kbService = ctx.resolveKbService(sessionId);
+      return json({ domains: kbService.listDomains() });
+    }
+    const kbNode = path.match(/^\/api\/kb\/node\/(\d+)$/);
+    if (kbNode && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      const kbService = ctx.resolveKbService(sessionId);
+      return json({ id: Number(kbNode[1]), content: redactSecrets(kbService.readNode(Number(kbNode[1]))) });
+    }
+    if (path === "/api/tasks" && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      if (!ctx.store.getSession(sessionId)) {
+        return jsonError("session not found", 404);
+      }
+      return json({
+        tasks: ctx.taskService.listTasks(sessionId).map((task) => ({
+          id: task.id,
+          status: task.status,
+          topicId: task.topic_id,
+          parentTopicId: task.parent_topic_id,
+          prompt: redactSecrets(task.prompt.slice(0, 300)),
+          result: task.result ? redactSecrets(task.result.slice(0, 500)) : null,
+          createdAt: task.created_at,
+          updatedAt: task.updated_at,
+        })),
+      });
+    }
+    if (path === "/api/rules" && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      const session = ctx.store.getSession(sessionId);
+      if (!session) {
+        return jsonError("session not found", 404);
+      }
+      const runtime = await ctx.getOrCreateRuntime(session);
+      const rules = runtime.loadedRules;
+      return json({
+        enabled: rules.enabled,
+        files: rules.files.map((file) => ({
+          path: file.path,
+          tokenEstimate: file.tokenEstimate,
+        })),
+        truncatedCount: rules.truncatedCount,
+        truncatedTokenEstimate: rules.truncatedTokenEstimate,
+        maxTokens: rules.maxTokens,
+      });
+    }
+    if (path === "/api/config" && method === "GET") {
+      return json(redactUnknown(ctx.config));
+    }
+    if (path === "/api/config/router" && method === "PUT") {
+      const body = await readJsonBody(req);
+      const mode = body?.mode;
+      if (mode !== "off" && mode !== "auto") {
+        return jsonError('mode must be "off" or "auto"', 400);
+      }
+      ctx.config.router.mode = mode;
+      await patchConfigFile(ctx, (raw) => {
+        const router = ensureObject(raw, "router");
+        router.mode = mode;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
+      return json({ routerMode: mode });
+    }
+    if (path === "/api/route/stats" && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      if (!ctx.store.getSession(sessionId)) {
+        return jsonError("session not found", 404);
+      }
+      const stats = ctx.store.getRoutingStats(sessionId);
+      const accuracy = stats.total > 0 ? 1 - stats.corrected / stats.total : null;
+      const accuracyNonRule =
+        stats.totalNonRule > 0 ? 1 - stats.correctedNonRule / stats.totalNonRule : null;
+      return json({ ...stats, accuracy, accuracyNonRule });
+    }
+
+    return jsonError("not found", 404);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return jsonError(redactSecrets(message), 500);
+  }
+}

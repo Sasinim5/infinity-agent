@@ -35,7 +35,7 @@ export interface RouteDecidedInfo {
 }
 
 export interface MemoryInjectedInfo {
-  items: Array<{ id: number; kind: string; score: number; tokens: number }>;
+  items: Array<{ id: number; kind: string; score: number; tokens: number; label: string }>;
   conflictCheckCount: number;
   tokenEstimate: number;
 }
@@ -53,6 +53,8 @@ export interface TurnEvents {
   onContent(text: string): void;
   onReasoning(text: string): void;
   onToolTrace(text: string): void;
+  /** Fired before a tool executes (Web tool.start). */
+  onToolStart?(info: ToolCallStartInfo): void;
   /** Optional observer; persistence (log + store) always happens inside the runtime. */
   onToolEvent?(event: ToolCallEventInfo): void | Promise<void>;
   onRouteDecided(info: RouteDecidedInfo): void;
@@ -60,7 +62,17 @@ export interface TurnEvents {
   onStatus(line: string): void;
   /** Pre-formatted notice line (replaces scattered stdout writes). */
   onNotice(text: string): void;
-  confirm(tool: string, summary: string): Promise<ConfirmDecision>;
+  confirm(
+    tool: string,
+    summary: string,
+    args: Record<string, unknown>,
+  ): Promise<ConfirmDecision>;
+}
+
+export interface ToolCallStartInfo {
+  callId: string;
+  name: string;
+  argumentsText: string;
 }
 
 export function createKbServiceForCwd(input: {
@@ -189,12 +201,12 @@ export class SessionRuntime {
           content: bytes,
         });
       },
-      confirm: async (tool, summary): Promise<ConfirmDecision> => {
+      confirm: async (tool, summary, args): Promise<ConfirmDecision> => {
         const events = runtime.turnEvents;
         if (!events) {
           return "no";
         }
-        return events.confirm(tool, summary);
+        return events.confirm(tool, summary, args);
       },
     });
     runtime.toolRegistry = toolRegistry;
@@ -229,7 +241,11 @@ export class SessionRuntime {
     return true;
   }
 
-  async handleUserMessage(input: string, events: TurnEvents): Promise<void> {
+  async handleUserMessage(
+    input: string,
+    events: TurnEvents,
+    options?: { forceTopic?: TopicRow | null },
+  ): Promise<void> {
     const { config, store, logger, memoryService, topicService, router, taskService } = this.ctx;
     const state = this.state;
     const session = this.session;
@@ -251,7 +267,15 @@ export class SessionRuntime {
       let routeReason = "";
       let score: number | null = null;
 
-      if (state.pendingForcedNewTitle !== null) {
+      const forceTopic = options?.forceTopic ?? null;
+      if (forceTopic) {
+        // Explicit topic target (Web message.send with topicId): bypass routing.
+        action = state.currentTopic?.id === forceTopic.id ? "stay" : "switch";
+        topicId = forceTopic.id;
+        method = "manual";
+        routeReason = "explicit_topic";
+        state.currentTopic = forceTopic;
+      } else if (state.pendingForcedNewTitle !== null) {
         action = "create";
         method = "manual";
         routeReason = "forced_new";
@@ -363,22 +387,24 @@ export class SessionRuntime {
           ? webClient.preRetrieveWebContext(input, new Date())
           : Promise.resolve({ block: "", resultCount: 0, timedOut: false }),
       ]);
+      const injectedItems = memoryInjection.items.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        score: item.score,
+        tokens: estimateTokens(item.text),
+        label: item.text.replace(/\s+/g, " ").trim().slice(0, 120),
+      }));
       state.lastMemoryDebug = {
         query:
           input.length < 12 && previousUser
             ? `${previousUser.content}\n${input}`
             : input,
-        items: memoryInjection.items.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          score: item.score,
-          tokens: estimateTokens(item.text),
-        })),
+        items: injectedItems,
         conflictCheckCount: memoryInjection.conflictCheckCount,
         tokenEstimate: memoryInjection.tokenEstimate,
       };
       events.onMemoryInjected({
-        items: state.lastMemoryDebug.items,
+        items: injectedItems,
         conflictCheckCount: memoryInjection.conflictCheckCount,
         tokenEstimate: memoryInjection.tokenEstimate,
       });
@@ -495,6 +521,9 @@ export class SessionRuntime {
           },
           onToolTrace: (text) => {
             events.onToolTrace(text);
+          },
+          onToolStart: (info) => {
+            events.onToolStart?.(info);
           },
           onToolEvent: async (event) => {
             await logger.log("tool_call", {

@@ -24,6 +24,7 @@ export interface AgentLoopOptions {
   onContent: (text: string) => void;
   onReasoning: (text: string) => void;
   onToolTrace: (text: string) => void;
+  onToolStart?: (input: { callId: string; name: string; argumentsText: string }) => void;
   onToolEvent: (input: {
     step: number;
     name: string;
@@ -132,6 +133,11 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     for (const call of toolCalls) {
       throwIfAborted(options.signal);
       toolCallCount += 1;
+      options.onToolStart?.({
+        callId: call.id,
+        name: call.function.name,
+        argumentsText: call.function.arguments,
+      });
       const result = await options.tools.run(
         {
           id: call.id,

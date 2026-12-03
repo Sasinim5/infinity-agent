@@ -289,6 +289,22 @@ export class ToolRegistry {
     this.cwd = cwd;
   }
 
+  /**
+   * How a tool call's permission will resolve, without prompting:
+   * "auto" = auto-approved (or no permission needed), "always" = previously
+   * session-approved, "once" = will require a one-off confirmation.
+   */
+  approvalBadge(toolName: string, args: JsonRecord): "auto" | "always" | "once" {
+    const tool = this.tools.get(toolName);
+    if (!tool || !tool.requiresPermission || this.autoApproved.has(toolName)) {
+      return "auto";
+    }
+    if (this.sessionApproved.has(approvalKey(toolName, args))) {
+      return "always";
+    }
+    return "once";
+  }
+
   getSchemas(): ChatToolDefinition[] {
     return [...this.tools.values()].map((tool) => tool.schema);
   }

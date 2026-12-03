@@ -81,6 +81,8 @@ interface RouterInput {
   currentTopicId: string | null;
   message: string;
   previousAssistantAskedQuestion: boolean;
+  /** Skip the LLM fallback paths (lightweight decisions, e.g. route.preview). */
+  skipLlmFallback?: boolean;
 }
 
 function containsReferenceWords(message: string): boolean {
@@ -222,6 +224,7 @@ export class Router {
       input.currentTopicId &&
       current &&
       this.config.llmFallback &&
+      !input.skipLlmFallback &&
       this.model?.available
     ) {
       const stickyWouldHold =
@@ -269,7 +272,7 @@ export class Router {
       Boolean(second) && best.score - second.score <= this.config.ambiguityMargin;
     const refWords = containsReferenceWords(input.message);
 
-    if ((ambiguous || refWords) && this.config.llmFallback && this.model?.available) {
+    if ((ambiguous || refWords) && this.config.llmFallback && !input.skipLlmFallback && this.model?.available) {
       const llmResult = await this.decideByLlm(input, candidates);
       if (llmResult) {
         return llmResult;

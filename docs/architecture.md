@@ -1270,3 +1270,57 @@ for await (const ev of ai.loop({ model: kimi.model("kimi-for-coding"), messages,
 - 实现量预估：小（常量→按模型查表选语言）。
 
 **启用触发条件**（不提前做）：实测发现某模型指令遵循异常时，**先查语言匹配**再调 prompt；确认是语言因素后启用本节设计并记录该模型的档案条目。
+
+---
+
+## 17. 全语言自动 LSP（2026-12-03，后话立项，暂未实现）
+
+**目标**：代码任务自动获得语言服务器能力（诊断/导航），全语言、免手动配置。
+
+**现实校准**：不存在"通用语言服务器"——LSP 每语言一个实现（typescript-language-server / pyright / rust-analyzer / gopls / clangd / godot-lsp…）。"全语言自动"的实际形态 = **注册表 + 自动检测 + 懒加载**：文件扩展名 → 注册表查服务器 → 已安装则懒启动使用，未安装则静默降级（grep 兜底）。**自动的是检测/启动/使用，不含自动安装**（下载安装碰依赖审批与 V7，第一版不做）。
+
+**架构（六层）**：
+| 层 | 职责 | 复用 |
+|---|------|------|
+| 注册表 | 语言 → {命令, 参数, 扩展名, 安装提示}；内置主流语言，config 可扩展（GDScript 经此接 godot-lsp） | config |
+| 探测 | cwd 扩展名扫描 + 编辑时按需判定；`where` 查服务器存在性 | execFileSync |
+| 生命周期 | 懒启动（首次使用才起进程）、cwd 作 rootUri、退出关闭、崩溃降级 | spawn |
+| LSP 客户端 | JSON-RPC over stdio（Content-Length 帧）：initialize / didOpen / didChange / publishDiagnostics / definition / references / hover | context7 MCP 客户端套路 |
+| 模型界面 | ① edit/write 后自动附诊断（全语言版报错驱动）② 导航工具 `lsp_definition` / `lsp_references` / `lsp_hover` | edit/write 钩子、工具注册表 |
+| 降级 | 服务器缺失/崩溃 → 标记语言不可用 → grep 兜底，agent 无感 | — |
+
+**分期**：
+- M1：客户端 + 注册表骨架 + TS/Python + 编辑后自动诊断（最高价值闭环）
+- M2：导航三工具 + Go/Rust/C#
+- M3：config 自定义服务器（接 GDScript）+ 更多语言
+
+**待拍板**（实现前决定）：
+1. 服务器缺失时：静默跳过（建议）/ 提示安装命令 / 自动安装（不建议）
+2. 模型界面：自动诊断为主 + 导航工具为辅（建议）/ 全显式工具
+3. 首期语言：TS + Python（建议）/ 直接含 GDScript
+
+**实施时按 plan-feature-v3 出正式计划（FEATURE_DESIGN 级）。**
+
+---
+
+## 18. Workspace 实时进度台账（2026-12-03，后话立项，暂未实现）
+
+**问题**：多 session 协作时，新 session 要知道"工作进展到哪了"必须重新检索 + 重新判断（搜 chunks/facts 再脑内综合），既慢又可能判断不一致。需要一个**实时维护的 workspace 进度快照**，任何 session 进来直接读到当前状态。
+
+**定位**（与既有件的区别）：
+| 件 | 范围 | 粒度 |
+|---|---|---|
+| topic `working_state` | 单 topic | 压缩产物，随对话滚动 |
+| facts（confirmed） | user/project/topic | 单条决定/偏好/纠正 |
+| **进度台账（本项）** | **project（cwd），跨 session 共享** | **当前状态快照：进行中/已完成/待办/关键决定/最近变更** |
+
+**设计要点**：
+1. **存储**：SQLite 表（如 `workspace_state`：cwd、section、content、updated_at、source），scope = project，与 V2 范围模型对齐。
+2. **程序驱动更新（核心原则，不靠模型自觉）**：以下事件实时写台账——任务状态变化（done/failed/accepted）、文件 edit/write（复用快照事件）、fact 确认（`/decide`/确认语）、压缩产出；LLM 只在检查点做**浓缩**（把事件流压成可读段落），原始事件与浓缩文本分层存放，防止摘要漂移失真。
+3. **注入**：每轮上下文注入该 cwd 的台账（预算上限，类似 core memory / project rules 块）——任何 session 零检索成本知道进度。
+4. **防陈旧**：每条目带 updated_at + 来源引用；台账本身也遵守"原文永不删"——浓缩可重写，事件流只追加。
+5. **手动入口**：`/progress` 查看/编辑/置顶（对齐 `/memory` `/rules` 的命令风格）。
+
+**待拍板**：更新触发里 LLM 浓缩的时机（每事件即时 / 每轮末 / 压缩时顺带）；台账与 topic working_state 的边界（topic 级内容是否上卷到 project）。
+
+**实施时按 plan-feature-v3 出正式计划（FEATURE_DESIGN 级）。**

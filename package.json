@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "bun run src/index.ts",
+    "web": "bun run src/server/index.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

@@ -68,6 +68,14 @@ export class TaskService {
   private readonly maxOutputChars: number;
   private readonly searchConfig: SearchConfig;
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
+  /** Optional host hook (Web): notified on task state transitions. */
+  onTaskEvent?: (event: {
+    sessionId: string;
+    taskId: number;
+    state: "running" | "done" | "failed" | "canceled";
+    inboxTopicId?: string;
+    summary?: string;
+  }) => void;
   private readonly running = new Map<number, AbortController>();
   private schedulerHandle: ReturnType<typeof setInterval> | null = null;
   private readonly processing = new Set<number>();
@@ -154,6 +162,7 @@ export class TaskService {
     this.store.db
       .query("UPDATE tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2 AND session_id = ?3")
       .run(nowIso(), id, sessionId);
+    this.onTaskEvent?.({ sessionId, taskId: id, state: "canceled" });
     return `task #${id} cancelled`;
   }
 
@@ -266,6 +275,7 @@ export class TaskService {
     this.store.db
       .query("UPDATE tasks SET status = 'running', updated_at = ?1 WHERE id = ?2")
       .run(nowIso(), task.id);
+    this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "running" });
     const priorAssistant = this.store.db
       .query("SELECT COUNT(*) as n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
       .get(topic.id) as { n: number };
@@ -388,6 +398,7 @@ export class TaskService {
           .query("UPDATE tasks SET status = 'cancelled', result = ?1, updated_at = ?2 WHERE id = ?3")
           .run("cancelled", nowIso(), task.id);
         this.running.delete(task.id);
+        this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "canceled" });
         return;
       }
       resultText = `task failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -395,6 +406,12 @@ export class TaskService {
         .query("UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3")
         .run(resultText, nowIso(), task.id);
       this.running.delete(task.id);
+      this.onTaskEvent?.({
+        sessionId: task.session_id,
+        taskId: task.id,
+        state: "failed",
+        summary: truncate(resultText, 200),
+      });
       return;
     }
     const assistantId = this.store.addMessage({
@@ -424,6 +441,13 @@ export class TaskService {
       content: `Task #${task.id} finished and AWAITS YOUR VERIFICATION: ${truncate(resultText.replace(/\s+/g, " ").trim(), 260)} — check it against the task's ACCEPTANCE CRITERIA, then call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="...").`,
     });
     this.onTaskDoneNotice(task.session_id, `[task #${task.id} done, pending review] ${topic.title}`);
+    this.onTaskEvent?.({
+      sessionId: task.session_id,
+      taskId: task.id,
+      state: "done",
+      inboxTopicId: task.parent_topic_id,
+      summary: truncate(resultText.replace(/\s+/g, " ").trim(), 200),
+    });
     this.running.delete(task.id);
   }
 }
