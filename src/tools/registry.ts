@@ -17,6 +17,7 @@ import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
 import type { TopicTodoItem } from "../topics/topics";
 import { redactSecrets } from "../util/redact";
+import { assertWithinCwd } from "../util/paths";
 import { WebClient } from "./web";
 
 type JsonRecord = Record<string, unknown>;
@@ -59,6 +60,8 @@ export interface ToolRegistryOptions {
   onTodoWrite?: (todos: TopicTodoItem[]) => void;
   allowedTools?: string[];
   denyPermissionPrompts?: boolean;
+  webAllowPrivateUrls?: boolean;
+  onWebWarning?: (message: string) => void;
   onSnapshotFile?: (input: {
     sessionId: string;
     topicId: string;
@@ -116,7 +119,7 @@ function parseLineNumberAt(content: string, index: number): number {
   return prefix.split("\n").length;
 }
 
-function summarizeArgs(args: JsonRecord): string {
+function summarizeArgs(args: JsonRecord, toolName?: string): string {
   const keys = Object.keys(args);
   if (keys.length === 0) {
     return "(no args)";
@@ -124,7 +127,15 @@ function summarizeArgs(args: JsonRecord): string {
   const items = keys.slice(0, 3).map((key) => {
     const value = args[key];
     if (typeof value === "string") {
-      return `${key}=${value.length > 40 ? `${value.slice(0, 40)}...` : value}`;
+      const limit = toolName === "shell" && key === "command" ? 500 : 40;
+      if (value.length > limit) {
+        const marker =
+          limit === 500
+            ? `…[truncated, full length ${value.length}]`
+            : "...";
+        return `${key}=${value.slice(0, limit)}${marker}`;
+      }
+      return `${key}=${value}`;
     }
     return `${key}=${String(value)}`;
   });
@@ -132,6 +143,64 @@ function summarizeArgs(args: JsonRecord): string {
     items.push(`+${keys.length - 3} more`);
   }
   return items.join(", ");
+}
+
+function approvalKey(toolName: string, args: JsonRecord): string {
+  if (toolName === "shell") {
+    const command = typeof args.command === "string" ? args.command.trim() : "";
+    const firstToken = command.split(/\s+/)[0] ?? "";
+    return `shell:${firstToken || "(empty)"}`;
+  }
+  return toolName;
+}
+
+const SHELL_ENV_WHITELIST = new Set([
+  "path",
+  "systemroot",
+  "home",
+  "userprofile",
+  "temp",
+  "tmp",
+  "comspec",
+  "pathext",
+  "lang",
+  "term",
+  "shell",
+  "user",
+  "username",
+  "appdata",
+  "localappdata",
+  "programfiles",
+  "programfiles(x86)",
+  "programw6432",
+  "commonprogramfiles",
+  "commonprogramfiles(x86)",
+  "commonprogramw6432",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "number_of_processors",
+  "os",
+]);
+
+const SHELL_ENV_SECRET_PATTERN = /(_API_KEY|_APIKEY|_TOKEN|_SECRET|_PASSWORD|CREDENTIAL)/i;
+
+function buildShellEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value !== "string") {
+      continue;
+    }
+    const lowered = key.toLowerCase();
+    if (!SHELL_ENV_WHITELIST.has(lowered) && !lowered.startsWith("lc_")) {
+      continue;
+    }
+    if (SHELL_ENV_SECRET_PATTERN.test(key)) {
+      continue;
+    }
+    env[key] = value;
+  }
+  return env;
 }
 
 function renderNumberedLines(lines: string[], startLine: number): string {
@@ -191,6 +260,8 @@ export class ToolRegistry {
       config: options.search,
       maxOutputChars: options.maxOutputChars,
       onWebPageFetched: options.onWebPageFetched,
+      allowPrivateUrls: options.webAllowPrivateUrls,
+      onWarning: options.onWebWarning,
     });
     for (const name of options.autoApprove) {
       this.autoApproved.add(name);
@@ -289,7 +360,7 @@ export class ToolRegistry {
       const output = `invalid arguments: ${validationError}`;
       onTrace?.({
         name: request.name,
-        summary: summarizeArgs(parsedArgs),
+        summary: summarizeArgs(parsedArgs, request.name),
         ok: false,
         chars: output.length,
       });
@@ -301,11 +372,12 @@ export class ToolRegistry {
       };
     }
 
-    const summary = summarizeArgs(parsedArgs);
+    const summary = summarizeArgs(parsedArgs, request.name);
+    const sessionKey = approvalKey(request.name, parsedArgs);
     if (
       tool.requiresPermission &&
       !this.autoApproved.has(request.name) &&
-      !this.sessionApproved.has(request.name)
+      !this.sessionApproved.has(sessionKey)
     ) {
       if (this.denyPermissionPrompts) {
         const output = `tool denied in non-interactive context: ${request.name}`;
@@ -339,7 +411,7 @@ export class ToolRegistry {
         };
       }
       if (decision === "always") {
-        this.sessionApproved.add(request.name);
+        this.sessionApproved.add(sessionKey);
       }
     }
 
@@ -1247,14 +1319,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
   private resolvePath(pathInput: string | undefined): string {
     const cwd = this.cwd;
     const resolved = resolve(cwd, pathInput ?? ".");
-    if (this.allowOutsideCwd) {
-      return resolved;
-    }
-    const rel = relative(cwd, resolved);
-    const outside = rel.startsWith("..") || isAbsolute(rel);
-    if (outside) {
-      throw new Error("path is outside cwd");
-    }
+    assertWithinCwd(cwd, resolved, this.allowOutsideCwd);
     return resolved;
   }
 
@@ -1300,7 +1365,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       : ["-lc", command];
     const child = spawn(executable, args, {
       cwd,
-      env: process.env,
+      env: buildShellEnv(),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";

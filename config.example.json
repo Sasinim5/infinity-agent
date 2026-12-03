@@ -90,6 +90,9 @@
       "memory_forget"
     ]
   },
+  "web": {
+    "allowPrivateUrls": false
+  },
   "catalog": {
     "enabled": true,
     "ttlHours": 24

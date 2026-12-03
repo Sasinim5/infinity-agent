@@ -5,8 +5,7 @@ const REDACTION_PATTERNS: RegExp[] = [
   /\b(api[_-]?key)\s*=\s*([^\s"'`;]{6,})/gi,
   /\b(password|passwd|pwd)\s*=\s*([^\s"'`;]{4,})/gi,
   /\bBearer\s+[A-Za-z0-9._\-~+/]+=*\b/g,
-  /\b[a-fA-F0-9]{32,}\b/g,
-  /\b[A-Za-z0-9+/]{32,}={0,2}\b/g,
+  /(?:api[_-]?key|token|secret|password|authorization|bearer)\s*[:=]?\s*["']?[A-Za-z0-9+/_=-]{16,}/gi,
 ];
 
 function isObject(value: unknown): value is Record<string, unknown> {

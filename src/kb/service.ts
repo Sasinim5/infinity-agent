@@ -4,6 +4,8 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import type { KbConfig } from "../config";
 import type { AgentStore } from "../store/db";
 import { estimateTokens } from "../util/tokens";
+import { redactSecrets } from "../util/redact";
+import { assertWithinCwd } from "../util/paths";
 import { toFtsOrQuery, toHybridSearchText, tokenizeHybrid } from "../util/text";
 import { contentHash, structuralChunk } from "./chunker";
 
@@ -118,6 +120,7 @@ export class KbService {
   private readonly fetchApi: FetchApi;
   private cwd: string;
   private readonly config: KbConfig;
+  private readonly allowOutsideCwd: boolean;
   private lastHitDomainByTopic = new Map<string, number>();
 
   constructor(input: {
@@ -125,11 +128,13 @@ export class KbService {
     fetchApi: FetchApi;
     cwd: string;
     config: KbConfig;
+    allowOutsideCwd?: boolean;
   }) {
     this.store = input.store;
     this.fetchApi = input.fetchApi;
     this.cwd = input.cwd;
     this.config = input.config;
+    this.allowOutsideCwd = input.allowOutsideCwd === true;
   }
 
   setCwd(cwd: string): void {
@@ -200,6 +205,7 @@ export class KbService {
 
   async ingestPath(pathInput: string, domainName?: string): Promise<string> {
     const rootPath = resolve(this.cwd, pathInput);
+    assertWithinCwd(this.cwd, rootPath, this.allowOutsideCwd);
     const domain = this.ensureDomain(domainName ?? "local");
     const ignoreSet = await this.readKbIgnore(rootPath);
     const stats = { scanned: 0, upserted: 0, skipped: 0 };
@@ -498,6 +504,8 @@ export class KbService {
     skipChunking?: boolean;
   }): boolean {
     const now = nowIso();
+    const redactedText = redactSecrets(input.text);
+    const redactedSummary = redactSecrets(input.summary);
     const domain = this.store.db
       .query("SELECT * FROM kb_domains WHERE id = ?1 LIMIT 1")
       .get(input.domainId) as DomainRow | null;
@@ -505,7 +513,7 @@ export class KbService {
       return false;
     }
     const expiresAt = addDays(now, domain.refresh_days);
-    const hash = contentHash(input.text);
+    const hash = contentHash(redactedText);
     const existing = this.store.db
       .query(
         "SELECT * FROM kb_nodes WHERE domain_id = ?1 AND source_url = ?2 AND level = ?3 ORDER BY id DESC LIMIT 1",
@@ -524,7 +532,7 @@ export class KbService {
           input.parentId,
           input.level,
           input.title.slice(0, 300),
-          input.summary,
+          redactedSummary,
           input.sourceUrl,
           input.sourceTier,
           now,
@@ -533,14 +541,14 @@ export class KbService {
         );
       const nodeId = (this.store.db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
       if (!input.skipChunking) {
-        this.replaceChunks(nodeId, input.sourceUrl, input.text);
+        this.replaceChunks(nodeId, input.sourceUrl, redactedText);
       }
       return true;
     }
     if (existing.content_hash === hash) {
       this.store.db
         .query("UPDATE kb_nodes SET fetched_at = ?1, expires_at = ?2, summary = ?3 WHERE id = ?4")
-        .run(now, expiresAt, input.summary, existing.id);
+        .run(now, expiresAt, redactedSummary, existing.id);
       return false;
     }
     if (input.sourceTier <= existing.source_tier) {
@@ -549,9 +557,9 @@ export class KbService {
           .query(
             "UPDATE kb_nodes SET title = ?1, summary = ?2, source_tier = ?3, fetched_at = ?4, expires_at = ?5, content_hash = ?6, status = 'ok' WHERE id = ?7",
           )
-          .run(input.title.slice(0, 300), input.summary, input.sourceTier, now, expiresAt, hash, existing.id);
+          .run(input.title.slice(0, 300), redactedSummary, input.sourceTier, now, expiresAt, hash, existing.id);
         if (!input.skipChunking) {
-          this.replaceChunks(existing.id, input.sourceUrl, input.text);
+          this.replaceChunks(existing.id, input.sourceUrl, redactedText);
         }
         this.store.db
           .query(
@@ -575,7 +583,7 @@ export class KbService {
           existing.parent_id,
           input.level,
           `${input.title} (disputed)`.slice(0, 300),
-          input.summary,
+          redactedSummary,
           input.sourceUrl,
           input.sourceTier,
           now,
@@ -584,7 +592,7 @@ export class KbService {
         );
       const nodeId = (this.store.db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
       if (!input.skipChunking) {
-        this.replaceChunks(nodeId, input.sourceUrl, input.text);
+        this.replaceChunks(nodeId, input.sourceUrl, redactedText);
       }
     })();
     return true;

@@ -121,6 +121,7 @@ export interface FileSnapshotRow {
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,

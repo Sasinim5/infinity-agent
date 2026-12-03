@@ -396,18 +396,24 @@ async function main(): Promise<void> {
         const client = new WebClient({
           config: config.search,
           maxOutputChars: config.tools.maxOutputChars,
+          allowPrivateUrls: config.web.allowPrivateUrls,
         });
         return client.webFetch(url);
       },
     },
     cwd: currentSession.cwd,
     config: config.kb,
+    allowOutsideCwd: config.tools.allowOutsideCwd,
   });
   let loadedRules = await loadRulesForSession(currentSession.cwd, config.rules);
   const webClient = new WebClient({
     config: config.search,
     maxOutputChars: config.tools.maxOutputChars,
     onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
+    allowPrivateUrls: config.web.allowPrivateUrls,
+    onWarning: (message) => {
+      void logger.log("warning", { source: "web", message });
+    },
   });
   const topicService = new TopicService({
     store,
@@ -465,6 +471,10 @@ async function main(): Promise<void> {
     memoryService,
     kbService,
     onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
+    webAllowPrivateUrls: config.web.allowPrivateUrls,
+    onWebWarning: (message) => {
+      void logger.log("warning", { source: "web", message });
+    },
     onSpawnTask: async (prompt) => {
       if (!state.currentTopic) {
         return "cannot spawn task without active topic";

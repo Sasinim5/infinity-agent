@@ -1,3 +1,5 @@
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import type { SearchConfig } from "../config";
 import { estimateTokens } from "../util/tokens";
 import { Context7Client } from "./context7";
@@ -72,7 +74,7 @@ async function fetchWithTimeout(
       ...init,
       ...(proxyURL ? { proxy: proxyURL } : {}),
       signal: controller.signal,
-      redirect: "follow",
+      redirect: init.redirect ?? "follow",
     });
   } finally {
     clearTimeout(timeout);
@@ -119,23 +121,140 @@ async function fetchTextCapped(response: Response, maxBytes: number): Promise<st
   return new TextDecoder().decode(merged);
 }
 
+function isBlockedIpv4(address: string): boolean {
+  const parts = address.split(".").map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) {
+    return true;
+  }
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  if (a === 172 && b >= 16 && b <= 31) {
+    return true;
+  }
+  if (a === 192 && b === 168) {
+    return true;
+  }
+  return false;
+}
+
+function isBlockedIp(address: string): boolean {
+  const version = isIP(address);
+  if (version === 4) {
+    return isBlockedIpv4(address);
+  }
+  if (version === 6) {
+    const normalized = address.toLowerCase();
+    if (normalized === "::1" || normalized === "::") {
+      return true;
+    }
+    const mapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) {
+      return isBlockedIpv4(mapped[1]);
+    }
+    const firstGroup = Number.parseInt(normalized.split(":")[0] || "0", 16);
+    // fc00::/7 (unique local) and fe80::/10 (link-local)
+    if ((firstGroup & 0xfe00) === 0xfc00 || (firstGroup & 0xffc0) === 0xfe80) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 export class WebClient {
   private readonly config: SearchConfig;
   private readonly maxOutputChars: number;
   private readonly onWebPageFetched: (url: string, text: string) => void;
+  private readonly allowPrivateUrls: boolean;
+  private readonly onWarning: (message: string) => void;
 
   constructor(options: {
     config: SearchConfig;
     maxOutputChars: number;
     onWebPageFetched?: (url: string, text: string) => void;
+    allowPrivateUrls?: boolean;
+    onWarning?: (message: string) => void;
   }) {
     this.config = options.config;
     this.maxOutputChars = options.maxOutputChars;
     this.onWebPageFetched = options.onWebPageFetched ?? (() => {});
+    this.allowPrivateUrls = options.allowPrivateUrls === true;
+    this.onWarning = options.onWarning ?? (() => {});
+  }
+
+  private async assertUrlAllowed(url: string): Promise<void> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error(`blocked url (invalid): ${url}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`blocked url (unsupported protocol ${parsed.protocol}): ${url}`);
+    }
+    if (this.allowPrivateUrls) {
+      return;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host.endsWith(".localhost")) {
+      throw new Error(`blocked url (localhost): ${url}`);
+    }
+    if (isIP(host)) {
+      if (isBlockedIp(host)) {
+        throw new Error(`blocked url (private/reserved address): ${url}`);
+      }
+      return;
+    }
+    let addresses: Array<{ address: string }>;
+    try {
+      addresses = await lookup(host, { all: true });
+    } catch {
+      throw new Error(`blocked url (dns resolution failed): ${url}`);
+    }
+    for (const entry of addresses) {
+      if (isBlockedIp(entry.address)) {
+        throw new Error(`blocked url (resolves to private/reserved address): ${url}`);
+      }
+    }
   }
 
   async webFetch(url: string): Promise<string> {
-    const response = await fetchWithTimeout(url, { method: "GET" }, 15_000, this.config.proxyURL);
+    let currentUrl = url;
+    let response: Response | null = null;
+    for (let hop = 0; hop <= 5; hop += 1) {
+      await this.assertUrlAllowed(currentUrl);
+      response = await fetchWithTimeout(
+        currentUrl,
+        { method: "GET", redirect: "manual" },
+        15_000,
+        this.config.proxyURL,
+      );
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        try {
+          await response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        if (!location) {
+          throw new Error(`fetch failed: ${response.status} redirect without location`);
+        }
+        if (hop === 5) {
+          throw new Error("fetch failed: too many redirects");
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      break;
+    }
+    if (!response) {
+      throw new Error("fetch failed: no response");
+    }
     if (!response.ok) {
       throw new Error(`fetch failed: ${response.status} ${response.statusText}`);
     }
@@ -143,7 +262,7 @@ export class WebClient {
     const contentType = response.headers.get("content-type") ?? "";
     const body = contentType.includes("text/html") ? htmlToReadableText(raw) : raw;
     const truncated = truncateChars(body, this.maxOutputChars);
-    this.onWebPageFetched(url, truncated);
+    this.onWebPageFetched(currentUrl, truncated);
     return truncated;
   }
 
@@ -290,6 +409,14 @@ export class WebClient {
       }
       const pages = await Promise.all(
         searchResults.slice(0, 2).map(async (item) => {
+          try {
+            await this.assertUrlAllowed(item.url);
+          } catch (error) {
+            this.onWarning(
+              `web pre-retrieval blocked url=${item.url} reason=${error instanceof Error ? error.message : String(error)}`,
+            );
+            return { url: item.url, text: "" };
+          }
           try {
             const text = await this.webFetch(item.url);
             return { url: item.url, text: truncateChars(text, 3000) };

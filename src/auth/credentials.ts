@@ -1,4 +1,5 @@
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -32,6 +33,20 @@ function normalizeCredentials(raw: unknown): StoredCredentials {
 
 async function chmodBestEffort(path: string, mode: number): Promise<void> {
   if (process.platform === "win32") {
+    // Best-effort ACL hardening: strip inheritance and grant full control
+    // to the current user only. Failures must not block credential writes.
+    const user = process.env.USERNAME;
+    if (!user) {
+      return;
+    }
+    await new Promise<void>((resolvePromise) => {
+      execFile(
+        "icacls",
+        [path, "/inheritance:r", "/grant:r", `${user}:F`],
+        { windowsHide: true },
+        () => resolvePromise(),
+      );
+    });
     return;
   }
   try {

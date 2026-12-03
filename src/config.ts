@@ -86,6 +86,10 @@ export interface ToolsConfig {
   autoApprove: string[];
 }
 
+export interface WebConfig {
+  allowPrivateUrls: boolean;
+}
+
 export interface RulesConfig {
   enabled: boolean;
   maxTokens: number;
@@ -124,6 +128,7 @@ export interface AgentConfig {
   tasks: TasksConfig;
   search: SearchConfig;
   tools: ToolsConfig;
+  web: WebConfig;
   rules: RulesConfig;
   catalog: CatalogConfig;
   persona: PersonaConfig;
@@ -212,6 +217,9 @@ const defaults: AgentConfig = {
       "memory_save",
       "memory_forget",
     ],
+  },
+  web: {
+    allowPrivateUrls: false,
   },
   rules: {
     enabled: true,
@@ -410,6 +418,7 @@ function mergeConfig(partial: unknown): AgentConfig {
   const kbInput = isObject(partial.kb) ? partial.kb : {};
   const tasksInput = isObject(partial.tasks) ? partial.tasks : {};
   const toolsInput = isObject(partial.tools) ? partial.tools : {};
+  const webInput = isObject(partial.web) ? partial.web : {};
   const rulesInput = isObject(partial.rules) ? partial.rules : {};
   const personaInput = isObject(partial.persona) ? partial.persona : {};
   const languageInput = isObject(partial.language) ? partial.language : {};
@@ -588,6 +597,12 @@ function mergeConfig(partial: unknown): AgentConfig {
       autoApprove: Array.isArray(toolsInput.autoApprove)
         ? toolsInput.autoApprove.filter((v): v is string => typeof v === "string")
         : defaults.tools.autoApprove,
+    },
+    web: {
+      allowPrivateUrls:
+        typeof webInput.allowPrivateUrls === "boolean"
+          ? webInput.allowPrivateUrls
+          : defaults.web.allowPrivateUrls,
     },
     rules: {
       enabled:
