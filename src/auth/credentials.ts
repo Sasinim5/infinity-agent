@@ -33,18 +33,32 @@ function normalizeCredentials(raw: unknown): StoredCredentials {
 
 async function chmodBestEffort(path: string, mode: number): Promise<void> {
   if (process.platform === "win32") {
-    // Best-effort ACL hardening: strip inheritance and grant full control
-    // to the current user only. Failures must not block credential writes.
+    // Best-effort ACL hardening: grant the current user full control FIRST
+    // (directories get inheritable ACEs so children are never locked out),
+    // then strip inheritance only if the grant succeeded. This ordering
+    // guarantees we can never produce an empty DACL (EPERM for everyone).
     const user = process.env.USERNAME;
     if (!user) {
       return;
     }
+    const grant = mode === 0o700 ? `${user}:(OI)(CI)F` : `${user}:F`;
     await new Promise<void>((resolvePromise) => {
       execFile(
         "icacls",
-        [path, "/inheritance:r", "/grant:r", `${user}:F`],
+        [path, "/grant:r", grant],
         { windowsHide: true },
-        () => resolvePromise(),
+        (grantError) => {
+          if (grantError) {
+            resolvePromise();
+            return;
+          }
+          execFile(
+            "icacls",
+            [path, "/inheritance:r"],
+            { windowsHide: true },
+            () => resolvePromise(),
+          );
+        },
       );
     });
     return;
