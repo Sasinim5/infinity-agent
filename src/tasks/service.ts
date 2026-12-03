@@ -15,11 +15,14 @@ interface TaskRow {
   parent_topic_id: string;
   topic_id: string;
   prompt: string;
-  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  status: "queued" | "running" | "pending_review" | "accepted" | "done" | "failed" | "cancelled";
   result: string | null;
+  revision_count: number;
   created_at: string;
   updated_at: string;
 }
+
+const MAX_REVISIONS = 3;
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -40,6 +43,19 @@ const READ_ONLY_TOOL_SET = [
   "kb_search",
   "kb_read",
 ];
+
+// Distilled from plan-feature-v3's Execution Boundary Contract + Executor
+// Mindset: the sub-agent implements the contract, nothing more.
+const EXECUTOR_CONTRACT = `You are a background executor, not a designer or architect.
+Rules:
+- Produce the minimum work that satisfies the SYSTEM CONTRACT and ACCEPTANCE CRITERIA; overengineering is failure.
+- Feature-local changes only. No refactoring, renaming, reorganizing, new abstractions, frameworks, or "future-proofing" beyond the contract.
+- Preserve all existing behavior and invariants outside the contract.
+- You cannot ask the user questions. Make reasonable assumptions and state them explicitly in your result.
+- End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract.
+
+Task contract:
+`;
 
 export class TaskService {
   private readonly store: AgentStore;
@@ -148,6 +164,64 @@ export class TaskService {
     return `task #${id} cancelled`;
   }
 
+  verifyTask(id: number, verdict: "accept" | "revise", feedback?: string): string {
+    const task = this.getTask(id);
+    if (!task) {
+      return `task #${id} not found`;
+    }
+    if (task.status !== "pending_review") {
+      return `task #${id} is ${task.status}, not awaiting verification`;
+    }
+    if (verdict === "accept") {
+      this.store.db
+        .query("UPDATE tasks SET status = 'accepted', updated_at = ?1 WHERE id = ?2")
+        .run(nowIso(), id);
+      return `task #${id} accepted`;
+    }
+    const text = feedback?.trim();
+    if (!text) {
+      return "feedback is required when verdict is revise";
+    }
+    const revision = (task.revision_count ?? 0) + 1;
+    if (revision > MAX_REVISIONS) {
+      return `task #${id} already used ${MAX_REVISIONS} revisions; accept it or handle it manually`;
+    }
+    const feedbackMessage = `REVIEW FEEDBACK (revision ${revision}/${MAX_REVISIONS}):\n${text}\n\nAddress this feedback and produce an updated result. You must still satisfy the original SYSTEM CONTRACT and ACCEPTANCE CRITERIA; report what changed and how each criterion is now met.`;
+    this.store.addMessage({
+      sessionId: task.session_id,
+      topicId: task.topic_id,
+      role: "user",
+      content: feedbackMessage,
+      tokenEstimate: estimateTokens(feedbackMessage),
+    });
+    this.store.db
+      .query("UPDATE tasks SET status = 'queued', revision_count = ?1, updated_at = ?2 WHERE id = ?3")
+      .run(revision, nowIso(), id);
+    void this.runScheduler();
+    return `task #${id} sent back for revision ${revision}/${MAX_REVISIONS}`;
+  }
+
+  listPendingReview(): TaskRow[] {
+    const { sessionId } = this.runtime();
+    return this.store.db
+      .query("SELECT * FROM tasks WHERE session_id = ?1 AND status = 'pending_review' ORDER BY id ASC")
+      .all(sessionId) as TaskRow[];
+  }
+
+  buildPendingVerificationBlock(): string {
+    const pending = this.listPendingReview();
+    if (pending.length === 0) {
+      return "";
+    }
+    const lines = pending.map(
+      (task) => `- task #${task.id}: ${truncate(task.prompt.replace(/\s+/g, " ").trim(), 80)}`,
+    );
+    return [
+      "Pending task verifications (you MUST call task_verify for each before relying on its result or reporting completion to the user):",
+      ...lines,
+    ].join("\n");
+  }
+
   consumeTopicInbox(topicId: string): string {
     const rows = this.store.consumeInboxMessages(topicId);
     if (rows.length === 0) {
@@ -196,13 +270,29 @@ export class TaskService {
     this.store.db
       .query("UPDATE tasks SET status = 'running', updated_at = ?1 WHERE id = ?2")
       .run(nowIso(), task.id);
-    const userMessageId = this.store.addMessage({
-      sessionId: task.session_id,
-      topicId: topic.id,
-      role: "user",
-      content: task.prompt,
-      tokenEstimate: estimateTokens(task.prompt),
-    });
+    const priorAssistant = this.store.db
+      .query("SELECT COUNT(*) as n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
+      .get(topic.id) as { n: number };
+    const isRevision = (priorAssistant?.n ?? 0) > 0;
+    let userMessageId: number;
+    let contextUserMessage: string;
+    if (isRevision) {
+      const lastUser = this.store.db
+        .query("SELECT id, content FROM messages WHERE topic_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1")
+        .get(topic.id) as { id: number; content: string };
+      userMessageId = lastUser.id;
+      contextUserMessage = lastUser.content;
+    } else {
+      const taskPrompt = EXECUTOR_CONTRACT + task.prompt;
+      userMessageId = this.store.addMessage({
+        sessionId: task.session_id,
+        topicId: topic.id,
+        role: "user",
+        content: taskPrompt,
+        tokenEstimate: estimateTokens(taskPrompt),
+      });
+      contextUserMessage = taskPrompt;
+    }
     const allowedTools = this.config.allowWrite ? undefined : READ_ONLY_TOOL_SET;
     const autoApprove = this.config.allowWrite
       ? [
@@ -242,14 +332,14 @@ export class TaskService {
       topicId: topic.id,
       userMessageId,
       sessionCwd: taskCwd,
-      userMessage: task.prompt,
+      userMessage: contextUserMessage,
       userRememberIntent: false,
     });
     const context = buildMainContext({
       store: this.store,
       sessionId: task.session_id,
       topic,
-      userMessage: task.prompt,
+      userMessage: contextUserMessage,
       config: {
         historyTokenBudget: 8000,
         globalTail: false,
@@ -328,15 +418,15 @@ export class TaskService {
       cwd: taskCwd,
     });
     this.store.db
-      .query("UPDATE tasks SET status = 'done', result = ?1, updated_at = ?2 WHERE id = ?3")
+      .query("UPDATE tasks SET status = 'pending_review', result = ?1, updated_at = ?2 WHERE id = ?3")
       .run(resultText, nowIso(), task.id);
     this.store.addInboxMessage({
       targetTopicId: task.parent_topic_id,
       sender: "task-runner",
       priority: "info",
-      content: `Task #${task.id} finished: ${truncate(resultText.replace(/\s+/g, " ").trim(), 300)}`,
+      content: `Task #${task.id} finished and AWAITS YOUR VERIFICATION: ${truncate(resultText.replace(/\s+/g, " ").trim(), 260)} — check it against the task's ACCEPTANCE CRITERIA, then call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="...").`,
     });
-    this.onTaskDoneNotice(`[task #${task.id} done] ${topic.title}`);
+    this.onTaskDoneNotice(`[task #${task.id} done, pending review] ${topic.title}`);
     this.running.delete(task.id);
   }
 }

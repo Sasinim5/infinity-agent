@@ -426,6 +426,9 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "messages", "compacted")) {
     db.exec("ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0");
   }
+  if (!hasColumn(db, "tasks", "revision_count")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0");
+  }
   const chunksFtsSql = getTableSql(db, "chunks_fts");
   if (chunksFtsSql && needsFtsRebuild(chunksFtsSql)) {
     db.exec("DROP TABLE chunks_fts");

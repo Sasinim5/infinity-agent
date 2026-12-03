@@ -1,5 +1,6 @@
 import type { SearchConfig } from "../config";
 import { estimateTokens } from "../util/tokens";
+import { Context7Client } from "./context7";
 
 export interface SearchResult {
   title: string;
@@ -147,6 +148,29 @@ export class WebClient {
   }
 
   async webSearch(query: string, limit = 5): Promise<SearchResult[]> {
+    try {
+      return await this.webSearchPrimary(query, limit);
+    } catch (error) {
+      if (this.config.fallbackBackend !== "context7") {
+        throw error;
+      }
+      const client = new Context7Client({
+        apiKey: process.env.CONTEXT7_API_KEY ?? null,
+        proxyURL: this.config.proxyURL,
+        timeoutMs: Math.max(this.config.timeoutMs, 15000),
+      });
+      const { libraryId, text } = await client.searchDocs(query);
+      return [
+        {
+          title: `[context7] ${libraryId}`,
+          url: `https://context7.com${libraryId}`,
+          snippet: text,
+        },
+      ];
+    }
+  }
+
+  private async webSearchPrimary(query: string, limit = 5): Promise<SearchResult[]> {
     if (this.config.backend === "off") {
       return [];
     }

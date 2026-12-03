@@ -54,6 +54,7 @@ export interface ToolRegistryOptions {
   kbService?: KbService;
   onWebPageFetched?: (url: string, text: string) => void;
   onSpawnTask?: (prompt: string) => Promise<string>;
+  onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
   onTodoRead?: () => TopicTodoItem[];
   onTodoWrite?: (todos: TopicTodoItem[]) => void;
   allowedTools?: string[];
@@ -159,6 +160,7 @@ export class ToolRegistry {
   private readonly memoryService?: MemoryService;
   private readonly kbService?: KbService;
   private readonly onSpawnTask?: (prompt: string) => Promise<string>;
+  private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
   private readonly onTodoRead?: () => TopicTodoItem[];
   private readonly onTodoWrite?: (todos: TopicTodoItem[]) => void;
   private readonly allowedTools: Set<string> | null;
@@ -177,6 +179,7 @@ export class ToolRegistry {
     this.memoryService = options.memoryService;
     this.kbService = options.kbService;
     this.onSpawnTask = options.onSpawnTask;
+    this.onTaskVerify = options.onTaskVerify;
     this.onTodoRead = options.onTodoRead;
     this.onTodoWrite = options.onTodoWrite;
     this.allowedTools = Array.isArray(options.allowedTools)
@@ -201,6 +204,7 @@ export class ToolRegistry {
     this.autoApproved.add("memory_forget");
     this.autoApproved.add("todo_read");
     this.autoApproved.add("todo_write");
+    this.autoApproved.add("task_verify");
     this.registerBuiltins();
   }
 
@@ -770,7 +774,18 @@ export class ToolRegistry {
           type: "function",
           function: {
             name: "spawn_task",
-            description: "Spawn a background task with its own topic",
+            description: `Spawn a background sub-agent to execute a well-specified task in its own isolated topic.
+
+Dispatch ONLY when the task is fully specifiable upfront AND at least one holds: (a) long-running or multi-step, (b) produces bulky intermediate output that should stay out of this conversation, (c) needs fresh full attention because this conversation's context is polluted. Do NOT dispatch: quick lookups solvable in 1-2 tool calls, tasks that depend on this conversation's context, ambiguous work needing user interaction, or file edits unless write access is explicitly granted.
+
+The prompt MUST be a self-contained contract (the sub-agent sees nothing else):
+- SYSTEM CONTRACT: what "done" means, in observable behavior, not implementation.
+- EXECUTION PLAN: 3-6 goal-level steps. No file paths, no code, no function names.
+- ACCEPTANCE CRITERIA: binary observable checks the caller can verify afterwards.
+- NON-GOALS: explicit out-of-scope items.
+For bug fixes, prepend ROOT CAUSE: the single most likely failure mechanism with evidence, at least one alternative cause and why it is ruled out; the plan must be ONE minimal fix, not a redesign.
+
+When the task completes, verify the result against its ACCEPTANCE CRITERIA before reporting to the user.`,
             parameters: {
               type: "object",
               properties: {
@@ -787,6 +802,41 @@ export class ToolRegistry {
             throw new Error("prompt is required");
           }
           return this.onSpawnTask!(prompt);
+        },
+      });
+    }
+
+    if (this.onTaskVerify) {
+      this.register({
+        schema: {
+          type: "function",
+          function: {
+            name: "task_verify",
+            description:
+              "Verify a finished background task against its ACCEPTANCE CRITERIA. verdict 'accept' closes the task; verdict 'revise' with concrete feedback sends it back to the sub-agent for another pass (max 3 revisions). You MUST call this for every task that reports awaiting verification before relying on its result.",
+            parameters: {
+              type: "object",
+              properties: {
+                id: { type: "integer" },
+                verdict: { type: "string", enum: ["accept", "revise"] },
+                feedback: {
+                  type: "string",
+                  description:
+                    "Required when verdict is revise: the concrete problems found and what must change",
+                },
+              },
+              required: ["id", "verdict"],
+            },
+          },
+        },
+        requiresPermission: false,
+        run: async (args) => {
+          const id = this.readInteger(args, "id");
+          const verdict = this.readString(args, "verdict");
+          if (!id || (verdict !== "accept" && verdict !== "revise")) {
+            throw new Error("id and verdict (accept|revise) are required");
+          }
+          return this.onTaskVerify!(id, verdict, this.readString(args, "feedback") ?? undefined);
         },
       });
     }

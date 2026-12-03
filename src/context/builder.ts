@@ -100,6 +100,7 @@ export function buildMainContext(input: {
   language?: LanguageConfig;
   modelId?: string;
   rulesBlock?: string;
+  pendingVerificationsBlock?: string;
   topicTodos?: TopicTodoItem[];
   todoTokenBudget?: number;
 }): BuiltContext {
@@ -176,6 +177,7 @@ export function buildMainContext(input: {
 
   let finalUserMessage = userMessage;
   const memoryPrefixBlocks = [
+    input.pendingVerificationsBlock?.trim() ?? "",
     input.webResultsBlock?.trim() ?? "",
     input.confirmedDecisionsBlock?.trim() ?? "",
     input.injectedMemoryBlock?.trim() ?? "",

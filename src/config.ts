@@ -69,6 +69,7 @@ export interface TasksConfig {
 
 export interface SearchConfig {
   backend: "duckduckgo" | "searxng" | "brave" | "tavily" | "off";
+  fallbackBackend: "context7" | "off";
   searxngURL: string;
   autoApprove: boolean;
   preRetrieval: boolean;
@@ -76,6 +77,7 @@ export interface SearchConfig {
   timeoutMs: number;
   onToolError: boolean;
   proxyURL: string | null;
+  proxyAutoDetect: boolean;
 }
 
 export interface ToolsConfig {
@@ -188,6 +190,7 @@ const defaults: AgentConfig = {
   },
   search: {
     backend: "duckduckgo",
+    fallbackBackend: "context7",
     searxngURL: "http://localhost:8080",
     autoApprove: true,
     preRetrieval: true,
@@ -195,6 +198,7 @@ const defaults: AgentConfig = {
     timeoutMs: 8000,
     onToolError: true,
     proxyURL: null,
+    proxyAutoDetect: true,
   },
   tools: {
     maxOutputChars: 12000,
@@ -534,6 +538,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         searchInput.backend === "off"
           ? searchInput.backend
           : defaults.search.backend,
+      fallbackBackend:
+        searchInput.fallbackBackend === "context7" || searchInput.fallbackBackend === "off"
+          ? searchInput.fallbackBackend
+          : defaults.search.fallbackBackend,
       searxngURL:
         typeof searchInput.searxngURL === "string"
           ? searchInput.searxngURL
@@ -563,6 +571,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof searchInput.proxyURL === "string" && searchInput.proxyURL.trim()
           ? searchInput.proxyURL.trim()
           : defaults.search.proxyURL,
+      proxyAutoDetect:
+        typeof searchInput.proxyAutoDetect === "boolean"
+          ? searchInput.proxyAutoDetect
+          : defaults.search.proxyAutoDetect,
     },
     tools: {
       maxOutputChars:

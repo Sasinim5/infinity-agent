@@ -67,13 +67,15 @@
   },
   "search": {
     "backend": "duckduckgo",
+    "fallbackBackend": "context7",
     "searxngURL": "http://localhost:8080",
     "autoApprove": true,
     "preRetrieval": true,
     "injectTokenBudget": 2500,
     "timeoutMs": 8000,
     "onToolError": true,
-    "proxyURL": null
+    "proxyURL": null,
+    "proxyAutoDetect": true
   },
   "tools": {
     "maxOutputChars": 12000,

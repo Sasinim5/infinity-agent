@@ -23,7 +23,7 @@
     "globalTailExchanges": 2
   },
   "search": {
-    "proxyURL": "http://127.0.0.1:7897"
+    "fallbackBackend": "context7"
   },
   "showReasoning": false,
   "dataDir": "./data"

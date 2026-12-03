@@ -31,6 +31,8 @@ import { Router } from "./router/router";
 import { openStore, type SessionRow, type TopicRow } from "./store/db";
 import { estimateTokens } from "./util/tokens";
 import { endsWithQuestion, normalizeText } from "./util/text";
+import { detectWindowsSystemProxy } from "./util/sysproxy";
+import { loadRuntimeState, saveRuntimeState } from "./util/runtimeState";
 import { formatStatusLine, printTopicSwitch } from "./cli/status";
 import { TopicService, parseTopicTodos, type TopicTodoItem } from "./topics/topics";
 import { ToolRegistry, type ConfirmDecision } from "./tools";
@@ -312,6 +314,16 @@ function listModelOptions(
 async function main(): Promise<void> {
   const startupCwd = resolve(process.cwd());
   const { config, dataDirAbs } = await loadConfig(startupCwd);
+  let searchProxySource: "config" | "system" | null = config.search.proxyURL
+    ? "config"
+    : null;
+  if (!config.search.proxyURL && config.search.proxyAutoDetect) {
+    const detected = detectWindowsSystemProxy();
+    if (detected) {
+      config.search.proxyURL = detected;
+      searchProxySource = "system";
+    }
+  }
   const logger = new JsonlLogger(dataDirAbs);
   const credentials = await CredentialStore.load();
   let catalogSnapshot: CatalogSnapshot | null =
@@ -341,8 +353,24 @@ async function main(): Promise<void> {
   }
 
   const store = await openStore(dataDirAbs);
+  const runtimeState = await loadRuntimeState(dataDirAbs);
   const mainSelection: ModelSelection = { ...config.models.main };
-  const initialMainModelInfo = createModel("main", config, mainSelection, modelRuntime);
+  if (runtimeState.mainModel) {
+    const [savedProvider, savedModel] = runtimeState.mainModel.split("/");
+    if (savedProvider && savedModel) {
+      mainSelection.provider = savedProvider;
+      mainSelection.model = savedModel;
+    }
+  }
+  let initialMainModelInfo: ReturnType<typeof createModel>;
+  try {
+    initialMainModelInfo = createModel("main", config, mainSelection, modelRuntime);
+  } catch {
+    // Saved selection unavailable (provider/key removed) -> fall back to config default.
+    mainSelection.provider = config.models.main.provider;
+    mainSelection.model = config.models.main.model;
+    initialMainModelInfo = createModel("main", config, mainSelection, modelRuntime);
+  }
   const auxModelInfo = createModel("aux", config, undefined, modelRuntime);
   let model = initialMainModelInfo.model;
   const auxModel = auxModelInfo.model;
@@ -444,6 +472,7 @@ async function main(): Promise<void> {
       const taskId = taskService.createTask(state.currentTopic.id, prompt);
       return `queued task #${taskId}`;
     },
+    onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, verdict, feedback),
     onTodoRead: () => {
       if (!state.currentTopic) {
         return [];
@@ -520,6 +549,7 @@ async function main(): Promise<void> {
       `model(aux)=${state.auxModel}`,
       `similarity=${similarity.name}`,
       `routing=${config.router.mode}`,
+      `search-proxy=${config.search.proxyURL ?? "off"}${searchProxySource === "system" ? " (system)" : ""}`,
       `session=${currentSession.id} (${currentSession.title})`,
       `cwd=${currentSession.cwd}`,
       `data=${dataDirAbs}`,
@@ -795,7 +825,8 @@ async function main(): Promise<void> {
           mainSelection.model = modelId;
           state.currentMainModel = `${provider}/${modelId}`;
           state.coreMemoryTopicId = null;
-          return `Switched main model to ${state.currentMainModel} (process-only).`;
+          void saveRuntimeState(dataDirAbs, { mainModel: state.currentMainModel });
+          return `Switched main model to ${state.currentMainModel} (saved).`;
         } catch (error) {
           return `Model switch failed: ${error instanceof Error ? error.message : String(error)}`;
         }
@@ -1172,6 +1203,7 @@ async function main(): Promise<void> {
           .filter((block) => block.trim().length > 0)
           .join("\n\n"),
         confirmedDecisionsBlock: memoryInjection.confirmedBlock,
+        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(),
         topicTodos,
         todoTokenBudget: 600,
         persona: config.persona,

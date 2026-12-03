@@ -86,9 +86,12 @@ Single CLI chat with hidden topic sessions (manual by default, optional auto rou
 ## Web search and grounding
 - Tools: `web_search` and `web_fetch`.
 - Search backends: `duckduckgo` (default), `searxng`, `brave`, `tavily`, `off`.
+- Fallback: on any primary-backend failure, search falls back to Context7 docs via MCP (`search.fallbackBackend`, default `context7`, set `"off"` to disable; optional `CONTEXT7_API_KEY` env raises rate limits).
+- Proxy (`search.proxyURL`, default `null`): routes **search/fetch traffic only** through an HTTP proxy (model API stays direct). On Windows, when `proxyURL` is null and `search.proxyAutoDetect` is `true` (default), the system proxy is auto-detected from the registry at startup (banner shows `search-proxy=... (system)`).
 - Program-triggered pre-retrieval can inject web evidence for time-sensitive/correction prompts.
 - Shell tool failures can auto-append related web results for common dependency/CLI/API errors.
 - Privacy: web search/fetch sends queries/URLs to third-party services you configure.
+- **TUI/WebUI note**: `search.backend`, `search.fallbackBackend`, `search.proxyURL`, `search.proxyAutoDetect` are per-machine settings — expose them in the settings UI (proxy is machine-specific, e.g. `http://127.0.0.1:7897`; never ship a concrete value in defaults).
 
 ## Vector memory retrieval (optional)
 - Enabled only when `embedding.backend` is `transformers` (or `auto` and transformer module loads).
