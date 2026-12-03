@@ -446,14 +446,11 @@ function applyMigrations(db: Database): void {
 
 export class AgentStore {
   readonly db: Database;
-  private currentSessionCwd: string | null = null;
-
   constructor(db: Database) {
     this.db = db;
   }
 
   getOrCreateSession(cwd: string): SessionRow {
-    this.currentSessionCwd = cwd;
     const existing = this.db
       .query("SELECT * FROM sessions WHERE cwd = ?1 LIMIT 1")
       .get(cwd) as SessionRow | null;
@@ -481,10 +478,6 @@ export class AgentStore {
       created_at: ts,
       last_active_at: ts,
     };
-  }
-
-  setCurrentSessionCwd(cwd: string): void {
-    this.currentSessionCwd = cwd;
   }
 
   createSession(cwd: string, title?: string): SessionRow {
@@ -543,10 +536,6 @@ export class AgentStore {
     this.db
       .query("UPDATE sessions SET title = ?1, last_active_at = ?2 WHERE id = ?3")
       .run(title, nowIso(), sessionId);
-  }
-
-  getSessionCwd(): string {
-    return this.currentSessionCwd ?? "";
   }
 
   touchSession(sessionId: string): void {

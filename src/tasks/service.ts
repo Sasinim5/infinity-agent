@@ -59,39 +59,36 @@ Task contract:
 
 export class TaskService {
   private readonly store: AgentStore;
-  private readonly runtime: () => { sessionId: string; cwd: string };
   private model: ModelPort;
   private readonly config: TasksConfig;
   private readonly memoryService: MemoryService;
-  private readonly kbService: KbService;
+  private readonly resolveKbService: (sessionId: string) => KbService;
   private readonly agentMaxSteps: number;
   private readonly showReasoning: boolean;
   private readonly maxOutputChars: number;
   private readonly searchConfig: SearchConfig;
-  private readonly onTaskDoneNotice: (line: string) => void;
+  private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
   private readonly running = new Map<number, AbortController>();
   private schedulerHandle: ReturnType<typeof setInterval> | null = null;
   private readonly processing = new Set<number>();
 
   constructor(input: {
     store: AgentStore;
-    runtime: () => { sessionId: string; cwd: string };
     model: ModelPort;
     config: TasksConfig;
     memoryService: MemoryService;
-    kbService: KbService;
+    resolveKbService: (sessionId: string) => KbService;
     agentMaxSteps: number;
     showReasoning: boolean;
     maxOutputChars: number;
     searchConfig: SearchConfig;
-    onTaskDoneNotice: (line: string) => void;
+    onTaskDoneNotice: (sessionId: string, line: string) => void;
   }) {
     this.store = input.store;
-    this.runtime = input.runtime;
     this.model = input.model;
     this.config = input.config;
     this.memoryService = input.memoryService;
-    this.kbService = input.kbService;
+    this.resolveKbService = input.resolveKbService;
     this.agentMaxSteps = input.agentMaxSteps;
     this.showReasoning = input.showReasoning;
     this.maxOutputChars = input.maxOutputChars;
@@ -120,8 +117,7 @@ export class TaskService {
     this.schedulerHandle = null;
   }
 
-  createTask(parentTopicId: string, prompt: string): number {
-    const { sessionId } = this.runtime();
+  createTask(sessionId: string, parentTopicId: string, prompt: string): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();
     this.store.db
@@ -137,22 +133,19 @@ export class TaskService {
     return row.id;
   }
 
-  listTasks(): TaskRow[] {
-    const { sessionId } = this.runtime();
+  listTasks(sessionId: string): TaskRow[] {
     return this.store.db
       .query("SELECT * FROM tasks WHERE session_id = ?1 ORDER BY id DESC")
       .all(sessionId) as TaskRow[];
   }
 
-  getTask(id: number): TaskRow | null {
-    const { sessionId } = this.runtime();
+  getTask(id: number, sessionId: string): TaskRow | null {
     return (this.store.db
       .query("SELECT * FROM tasks WHERE id = ?1 AND session_id = ?2 LIMIT 1")
       .get(id, sessionId) as TaskRow | null);
   }
 
-  cancelTask(id: number): string {
-    const { sessionId } = this.runtime();
+  cancelTask(id: number, sessionId: string): string {
     const running = this.running.get(id);
     if (running) {
       running.abort();
@@ -164,8 +157,8 @@ export class TaskService {
     return `task #${id} cancelled`;
   }
 
-  verifyTask(id: number, verdict: "accept" | "revise", feedback?: string): string {
-    const task = this.getTask(id);
+  verifyTask(id: number, sessionId: string, verdict: "accept" | "revise", feedback?: string): string {
+    const task = this.getTask(id, sessionId);
     if (!task) {
       return `task #${id} not found`;
     }
@@ -201,15 +194,14 @@ export class TaskService {
     return `task #${id} sent back for revision ${revision}/${MAX_REVISIONS}`;
   }
 
-  listPendingReview(): TaskRow[] {
-    const { sessionId } = this.runtime();
+  listPendingReview(sessionId: string): TaskRow[] {
     return this.store.db
       .query("SELECT * FROM tasks WHERE session_id = ?1 AND status = 'pending_review' ORDER BY id ASC")
       .all(sessionId) as TaskRow[];
   }
 
-  buildPendingVerificationBlock(): string {
-    const pending = this.listPendingReview();
+  buildPendingVerificationBlock(sessionId: string): string {
+    const pending = this.listPendingReview(sessionId);
     if (pending.length === 0) {
       return "";
     }
@@ -231,16 +223,15 @@ export class TaskService {
   }
 
   private async runScheduler(): Promise<void> {
-    const { sessionId } = this.runtime();
     const runningCount = this.running.size;
     if (runningCount >= this.config.maxConcurrent) {
       return;
     }
     const next = this.store.db
       .query(
-        "SELECT * FROM tasks WHERE session_id = ?1 AND status = 'queued' ORDER BY id ASC LIMIT ?2",
+        "SELECT * FROM tasks WHERE status = 'queued' ORDER BY id ASC LIMIT ?1",
       )
-      .all(sessionId, this.config.maxConcurrent - runningCount) as TaskRow[];
+      .all(this.config.maxConcurrent - runningCount) as TaskRow[];
     for (const task of next) {
       if (this.processing.has(task.id)) {
         continue;
@@ -256,8 +247,13 @@ export class TaskService {
 
   private async executeTask(task: TaskRow): Promise<void> {
     const sessionRow = this.store.getSession(task.session_id);
-    const runtimeNow = this.runtime();
-    const taskCwd = sessionRow?.cwd ?? runtimeNow.cwd;
+    if (!sessionRow) {
+      this.store.db
+        .query("UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3")
+        .run("task session missing", nowIso(), task.id);
+      return;
+    }
+    const taskCwd = sessionRow.cwd;
     const topic = this.store.getTopic(task.topic_id);
     if (!topic) {
       this.store.db
@@ -314,6 +310,7 @@ export class TaskService {
           "shell",
         ]
       : READ_ONLY_TOOL_SET;
+    const taskKbService = this.resolveKbService(task.session_id);
     const tools = new ToolRegistry({
       cwd: taskCwd,
       maxOutputChars: this.maxOutputChars,
@@ -321,10 +318,10 @@ export class TaskService {
       autoApprove,
       search: this.searchConfig,
       memoryService: this.memoryService,
-      kbService: this.kbService,
+      kbService: taskKbService,
       denyPermissionPrompts: true,
       allowedTools,
-      onWebPageFetched: (url, text) => this.kbService.onWebPageFetched(url, text),
+      onWebPageFetched: (url, text) => taskKbService.onWebPageFetched(url, text),
       confirm: async () => "no",
     });
     tools.setTurnContext({
@@ -426,7 +423,7 @@ export class TaskService {
       priority: "info",
       content: `Task #${task.id} finished and AWAITS YOUR VERIFICATION: ${truncate(resultText.replace(/\s+/g, " ").trim(), 260)} — check it against the task's ACCEPTANCE CRITERIA, then call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="...").`,
     });
-    this.onTaskDoneNotice(`[task #${task.id} done, pending review] ${topic.title}`);
+    this.onTaskDoneNotice(task.session_id, `[task #${task.id} done, pending review] ${topic.title}`);
     this.running.delete(task.id);
   }
 }

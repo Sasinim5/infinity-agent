@@ -88,6 +88,7 @@ export interface ToolsConfig {
 
 export interface WebConfig {
   allowPrivateUrls: boolean;
+  port: number;
 }
 
 export interface RulesConfig {
@@ -220,6 +221,7 @@ const defaults: AgentConfig = {
   },
   web: {
     allowPrivateUrls: false,
+    port: 8787,
   },
   rules: {
     enabled: true,
@@ -603,6 +605,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof webInput.allowPrivateUrls === "boolean"
           ? webInput.allowPrivateUrls
           : defaults.web.allowPrivateUrls,
+      port:
+        typeof webInput.port === "number" && Number.isInteger(webInput.port) && webInput.port > 0
+          ? webInput.port
+          : defaults.web.port,
     },
     rules: {
       enabled:

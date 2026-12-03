@@ -403,7 +403,7 @@ export class MemoryService {
     return row.c ?? 0;
   }
 
-  listFacts(topicId: string, query?: string, limit = 20): Array<{
+  listFacts(topicId: string, sessionCwd: string, query?: string, limit = 20): Array<{
     id: number;
     type: string;
     status: string;
@@ -421,7 +421,7 @@ export class MemoryService {
            ORDER BY id DESC
            LIMIT ?3`,
         )
-        .all(topicId, this.store.getSessionCwd(), cleanedLimit) as Array<{
+        .all(topicId, sessionCwd, cleanedLimit) as Array<{
         id: number;
         type: string;
         status: string;
@@ -447,7 +447,7 @@ export class MemoryService {
          ORDER BY bm25(facts_fts) ASC
          LIMIT ?4`,
       )
-      .all(ftsQuery, topicId, this.store.getSessionCwd(), cleanedLimit) as Array<{
+      .all(ftsQuery, topicId, sessionCwd, cleanedLimit) as Array<{
       id: number;
       type: string;
       status: string;
@@ -459,6 +459,7 @@ export class MemoryService {
 
   async buildInjection(input: {
     sessionId: string;
+    sessionCwd: string;
     topic: TopicRow;
     userMessage: string;
     previousUserMessage?: string | null;
@@ -469,7 +470,7 @@ export class MemoryService {
       input.userMessage.length < 12 && input.previousUserMessage
         ? `${input.previousUserMessage}\n${input.userMessage}`
         : input.userMessage;
-    const scopeCwd = this.store.getSessionCwd();
+    const scopeCwd = input.sessionCwd;
     const ftsQuery = toFtsOrQuery(queryText);
     // Queries with no FTS-searchable terms (e.g. "1+1=3", "4.6.1") fall back
     // to substring matching so numeric/symbol content stays retrievable.

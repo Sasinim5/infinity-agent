@@ -383,7 +383,6 @@ async function main(): Promise<void> {
     },
   });
   let currentSession = store.getOrCreateSession(startupCwd);
-  store.setCurrentSessionCwd(currentSession.cwd);
   const vectorStore = createVectorStore(
     store.db,
     "embedding" in similarity ? similarity.embedding : null,
@@ -430,16 +429,15 @@ async function main(): Promise<void> {
   });
   const taskService = new TaskService({
     store,
-    runtime: () => ({ sessionId: currentSession.id, cwd: currentSession.cwd }),
     model,
     config: config.tasks,
     memoryService,
-    kbService,
+    resolveKbService: () => kbService,
     agentMaxSteps: config.agent.maxSteps,
     showReasoning: config.showReasoning,
     maxOutputChars: config.tools.maxOutputChars,
     searchConfig: config.search,
-    onTaskDoneNotice: (line) => {
+    onTaskDoneNotice: (_sessionId, line) => {
       process.stdout.write(`\n${line}\n`);
     },
   });
@@ -479,10 +477,10 @@ async function main(): Promise<void> {
       if (!state.currentTopic) {
         return "cannot spawn task without active topic";
       }
-      const taskId = taskService.createTask(state.currentTopic.id, prompt);
+      const taskId = taskService.createTask(currentSession.id, state.currentTopic.id, prompt);
       return `queued task #${taskId}`;
     },
-    onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, verdict, feedback),
+    onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, currentSession.id, verdict, feedback),
     onTodoRead: () => {
       if (!state.currentTopic) {
         return [];
@@ -542,7 +540,6 @@ async function main(): Promise<void> {
     if (refreshedSession) {
       currentSession = refreshedSession;
     }
-    store.setCurrentSessionCwd(nextSession.cwd);
     toolRegistry.setCwd(nextSession.cwd);
     kbService.setCwd(nextSession.cwd);
     state.currentTopic = store.getMostRecentTopic(nextSession.id);
@@ -715,7 +712,7 @@ async function main(): Promise<void> {
         if (!state.currentTopic) {
           return "No active topic.";
         }
-        return formatMemoryList(memoryService.listFacts(state.currentTopic.id, query));
+        return formatMemoryList(memoryService.listFacts(state.currentTopic.id, currentSession.cwd, query));
       },
       memoryForget: (id) => {
         memoryService.forgetFact(id);
@@ -849,14 +846,14 @@ async function main(): Promise<void> {
         if (!state.currentTopic) {
           return "No active topic.";
         }
-        const id = taskService.createTask(state.currentTopic.id, prompt);
+        const id = taskService.createTask(currentSession.id, state.currentTopic.id, prompt);
         return `Queued task #${id}.`;
       },
       taskList: () => {
-        return formatTaskList(taskService.listTasks());
+        return formatTaskList(taskService.listTasks(currentSession.id));
       },
       taskShow: (id) => {
-        const task = taskService.getTask(id);
+        const task = taskService.getTask(id, currentSession.id);
         if (!task) {
           return "Task not found.";
         }
@@ -868,7 +865,7 @@ async function main(): Promise<void> {
           task.result ?? "(no result yet)",
         ].join("\n");
       },
-      taskCancel: (id) => taskService.cancelTask(id),
+      taskCancel: (id) => taskService.cancelTask(id, currentSession.id),
       kbHandle: async (args) => {
         if (args.length === 0) {
           const rows = kbService.listDomains();
@@ -1170,6 +1167,7 @@ async function main(): Promise<void> {
       const [memoryInjection, kbInjection, webPreRetrieve] = await Promise.all([
         memoryService.buildInjection({
           sessionId: currentSession.id,
+          sessionCwd: currentSession.cwd,
           topic,
           userMessage: input,
           previousUserMessage: previousUser?.content ?? null,
@@ -1213,7 +1211,7 @@ async function main(): Promise<void> {
           .filter((block) => block.trim().length > 0)
           .join("\n\n"),
         confirmedDecisionsBlock: memoryInjection.confirmedBlock,
-        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(),
+        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(currentSession.id),
         topicTodos,
         todoTokenBudget: 600,
         persona: config.persona,

@@ -50,7 +50,7 @@ export interface ToolRegistryOptions {
   allowOutsideCwd: boolean;
   autoApprove: string[];
   search: SearchConfig;
-  confirm: (tool: string, summary: string) => Promise<ConfirmDecision>;
+  confirm: (tool: string, summary: string, args: Record<string, unknown>) => Promise<ConfirmDecision>;
   memoryService?: MemoryService;
   kbService?: KbService;
   onWebPageFetched?: (url: string, text: string) => void;
@@ -394,7 +394,7 @@ export class ToolRegistry {
           isError: true,
         };
       }
-      const decision = await this.confirm(request.name, summary);
+      const decision = await this.confirm(request.name, summary, parsedArgs);
       if (decision === "no") {
         const output = "user denied";
         onTrace?.({
@@ -1019,6 +1019,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         const limit = this.readInteger(args, "limit") ?? 8;
         const injected = await this.memoryService.buildInjection({
           sessionId: "",
+          sessionCwd: this.turnContext.sessionCwd,
           topic: {
             id: this.turnContext.topicId,
             session_id: "",

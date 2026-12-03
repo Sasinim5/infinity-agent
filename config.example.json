@@ -90,9 +90,7 @@
       "memory_forget"
     ]
   },
-  "web": {
-    "allowPrivateUrls": false
-  },
+  "web": { "allowPrivateUrls": false, "port": 8787 },
   "catalog": {
     "enabled": true,
     "ttlHours": 24
