@@ -2,87 +2,29 @@ import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { dirname, resolve } from "node:path";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { loadConfig, type AgentConfig } from "./config";
-import { executeCommand, type ModelOption } from "./cli/commands";
-import { buildMainContext, type ContextCompositionEntry } from "./context/builder";
-import { loadRulesForSession, type LoadedRules } from "./context/rules";
+import { executeCommand } from "./cli/commands";
+import { buildMainContext } from "./context/builder";
+import type { LoadedRules } from "./context/rules";
 import { runContaminationCheck } from "./debug/check";
-import { createSimilarityBackend } from "./embed/index";
-import { JsonlLogger } from "./log/jsonl";
 import type { Usage } from "./model/port";
-import type {
-  ModelSelection,
-  ModelRuntimeContext,
-  RuntimeProviderConfig,
-} from "./model/factory";
-import { createModel } from "./model/factory";
-import {
-  getProviderPreset,
-  PROVIDER_PRESET_NAMES,
-  getPresetModelSuggestions,
-} from "./model/presets";
-import {
-  isCatalogStale,
-  loadCatalogCacheSync,
-  refreshCatalogCache,
-  type CatalogSnapshot,
-} from "./model/catalog";
-import { Router } from "./router/router";
-import { openStore, type SessionRow, type TopicRow } from "./store/db";
+import { openStore, type TopicRow } from "./store/db";
 import { estimateTokens } from "./util/tokens";
 import { endsWithQuestion, normalizeText } from "./util/text";
-import { detectWindowsSystemProxy } from "./util/sysproxy";
-import { loadRuntimeState, saveRuntimeState } from "./util/runtimeState";
 import { formatStatusLine, printTopicSwitch } from "./cli/status";
-import { TopicService, parseTopicTodos, type TopicTodoItem } from "./topics/topics";
-import { ToolRegistry, type ConfirmDecision } from "./tools";
+import { parseTopicTodos, type TopicTodoItem } from "./topics/topics";
 import { runAgentLoop } from "./agent/loop";
-import { MemoryService, type LastInjectionDebug } from "./memory/service";
-import { createVectorStore } from "./memory/vectors";
-import { KbService } from "./kb/service";
-import { TaskService } from "./tasks/service";
-import { CredentialStore, maskApiKey } from "./auth/credentials";
 import {
-  WebClient,
   isToolErrorSearchTrigger,
   shellErrorLine,
   shouldTriggerWebGrounding,
 } from "./tools/web";
-
-interface RuntimeState {
-  currentTopic: TopicRow | null;
-  pendingForcedNewTitle: string | null;
-  lastContextComposition: ContextCompositionEntry[];
-  lastMemoryDebug: LastInjectionDebug | null;
-  coreMemoryPrefix: string;
-  coreMemoryTopicId: string | null;
-  currentMainModel: string;
-  auxModel: string;
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "name" in error &&
-    (error as { name?: unknown }).name === "AbortError"
-  );
-}
-
-function normalizeForcedTitle(raw: string | null): string | undefined {
-  if (raw === null) {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  return trimmed ? trimmed : undefined;
-}
-
-function truncateForStorage(text: string, maxChars = 20000): string {
-  if (text.length <= maxChars) {
-    return text;
-  }
-  return `${text.slice(0, maxChars)}\n[truncated ${text.length - maxChars} chars]`;
-}
+import {
+  createAppContext,
+  isAbortError,
+  normalizeForcedTitle,
+  truncateForStorage,
+  type AppContext,
+} from "./app/context";
 
 function formatMemoryList(rows: Array<{
   id: number;
@@ -160,394 +102,30 @@ function formatRulesSummary(rules: LoadedRules): string {
   return lines.join("\n");
 }
 
-interface ResolvedProviderState extends RuntimeProviderConfig {
-  id: string;
-  configured: boolean;
-  local: boolean;
-  configuredModelIds: string[];
-  catalogModelIds: string[];
-}
-
-function mergeModelMetadata(
-  primary: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }>,
-  fallback: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }>,
-): Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }> {
-  const out: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }> = {};
-  const ids = new Set([...Object.keys(fallback), ...Object.keys(primary)]);
-  for (const id of ids) {
-    const p = primary[id] ?? {};
-    const f = fallback[id] ?? {};
-    out[id] = {
-      name: p.name ?? f.name,
-      contextWindow: p.contextWindow ?? f.contextWindow,
-      maxOutput: p.maxOutput ?? f.maxOutput,
-      reasoning: p.reasoning ?? f.reasoning,
-    };
-  }
-  return out;
-}
-
-function buildProviderState(
-  config: AgentConfig,
-  catalog: CatalogSnapshot | null,
-): Record<string, ResolvedProviderState> {
-  const providerIds = new Set<string>([
-    ...Object.keys(config.providers),
-    ...Object.keys(catalog?.providers ?? {}),
-    ...PROVIDER_PRESET_NAMES,
-  ]);
-  const providers: Record<string, ResolvedProviderState> = {};
-  for (const id of providerIds) {
-    const configured = config.providers[id];
-    const catalogProvider = catalog?.providers[id];
-    const preset = getProviderPreset(id);
-    const base =
-      configured ??
-      (catalogProvider
-        ? {
-            type: catalogProvider.type,
-            baseURL: catalogProvider.baseURL,
-            apiKeyEnv: catalogProvider.env[0] ?? "",
-            headers: {},
-            models: catalogProvider.models,
-          }
-        : preset);
-    if (!base) {
-      continue;
-    }
-    const catalogModels = catalogProvider?.models ?? {};
-    const mergedModels = mergeModelMetadata(base.models ?? {}, catalogModels);
-    const modelIds = new Set<string>([
-      ...Object.keys(mergedModels),
-      ...getPresetModelSuggestions(id),
-    ]);
-    for (const modelId of modelIds) {
-      if (!mergedModels[modelId]) {
-        mergedModels[modelId] = {};
-      }
-    }
-    const catalogApiKeyEnvs = (catalogProvider?.env ?? []).filter(
-      (envName) => envName !== base.apiKeyEnv,
-    );
-    providers[id] = {
-      id,
-      type: base.type,
-      baseURL: base.baseURL,
-      apiKeyEnv: base.apiKeyEnv,
-      headers: base.headers ?? {},
-      models: mergedModels,
-      catalogApiKeyEnvs,
-      configured: Boolean(configured),
-      local: id === "ollama" || base.apiKeyEnv === "",
-      configuredModelIds: Object.keys(configured?.models ?? {}),
-      catalogModelIds: Object.keys(catalogProvider?.models ?? {}),
-    };
-  }
-  return providers;
-}
-
-function listModelOptions(
-  providers: Record<string, ResolvedProviderState>,
-  credentials: CredentialStore,
-  currentMainModel: string,
-  filter?: string,
-): { options: ModelOption[]; hiddenCount: number } {
-  const normalizedFilter = filter?.toLowerCase();
-  const options: ModelOption[] = [];
-  for (const provider of Object.values(providers)) {
-    const hasUsableKey =
-      provider.local ||
-      credentials.resolveApiKey(provider.id, provider.apiKeyEnv, provider.catalogApiKeyEnvs ?? [])
-        .apiKey !== null;
-    if (!normalizedFilter && !hasUsableKey) {
-      continue;
-    }
-    const includeCatalogModels = provider.configured || hasUsableKey || provider.local;
-    const modelIds = new Set<string>([
-      ...provider.configuredModelIds,
-      ...getPresetModelSuggestions(provider.id),
-    ]);
-    if (includeCatalogModels) {
-      for (const modelId of provider.catalogModelIds) {
-        modelIds.add(modelId);
-      }
-    }
-    const keyStatus: "ok" | "missing" | "none" = provider.local
-      ? "none"
-      : hasUsableKey
-        ? "ok"
-        : "missing";
-    for (const modelId of modelIds) {
-      const meta = provider.models?.[modelId];
-      options.push({
-        provider: provider.id,
-        model: modelId,
-        displayName: meta?.name,
-        current: `${provider.id}/${modelId}` === currentMainModel,
-        keyStatus,
-        local: provider.local,
-        contextWindow: meta?.contextWindow,
-      });
-    }
-  }
-  const filtered = options
-    .filter((entry) => {
-      if (!normalizedFilter) {
-        return true;
-      }
-      return (
-        entry.provider.toLowerCase().includes(normalizedFilter) ||
-        entry.model.toLowerCase().includes(normalizedFilter)
-      );
-    })
-    .sort(
-      (a, b) =>
-        a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model),
-    );
-  const maxItems = 60;
-  return {
-    options: filtered.slice(0, maxItems),
-    hiddenCount: Math.max(0, filtered.length - maxItems),
-  };
-}
-
-async function main(): Promise<void> {
-  const startupCwd = resolve(process.cwd());
-  const { config, dataDirAbs } = await loadConfig(startupCwd);
-  let searchProxySource: "config" | "system" | null = config.search.proxyURL
-    ? "config"
-    : null;
-  if (!config.search.proxyURL && config.search.proxyAutoDetect) {
-    const detected = detectWindowsSystemProxy();
-    if (detected) {
-      config.search.proxyURL = detected;
-      searchProxySource = "system";
-    }
-  }
-  const logger = new JsonlLogger(dataDirAbs);
-  const credentials = await CredentialStore.load();
-  let catalogSnapshot: CatalogSnapshot | null =
-    config.catalog.enabled ? loadCatalogCacheSync(dataDirAbs) : null;
-  let providerState = buildProviderState(config, catalogSnapshot);
-
-  const modelRuntime: ModelRuntimeContext = {
-    resolveProvider: (providerName) => providerState[providerName] ?? null,
-    resolveApiKey: (providerName, provider) =>
-      credentials.resolveApiKey(
-        providerName,
-        provider.apiKeyEnv,
-        provider.catalogApiKeyEnvs ?? [],
-      ).apiKey,
-  };
-
-  const mainProviderMeta = providerState[config.models.main.provider]?.models?.[config.models.main.model];
-  if (
-    typeof mainProviderMeta?.contextWindow === "number" &&
-    mainProviderMeta.contextWindow > 0
-  ) {
-    const cap = Math.floor(mainProviderMeta.contextWindow * 0.7);
-    config.memory.compaction.contextBudgetTokens = Math.min(
-      config.memory.compaction.contextBudgetTokens,
-      cap,
-    );
-  }
-
-  const store = await openStore(dataDirAbs);
-  const runtimeState = await loadRuntimeState(dataDirAbs);
-  const mainSelection: ModelSelection = { ...config.models.main };
-  if (runtimeState.mainModel) {
-    const [savedProvider, savedModel] = runtimeState.mainModel.split("/");
-    if (savedProvider && savedModel) {
-      mainSelection.provider = savedProvider;
-      mainSelection.model = savedModel;
-    }
-  }
-  let initialMainModelInfo: ReturnType<typeof createModel>;
-  try {
-    initialMainModelInfo = createModel("main", config, mainSelection, modelRuntime);
-  } catch {
-    // Saved selection unavailable (provider/key removed) -> fall back to config default.
-    mainSelection.provider = config.models.main.provider;
-    mainSelection.model = config.models.main.model;
-    initialMainModelInfo = createModel("main", config, mainSelection, modelRuntime);
-  }
-  const auxModelInfo = createModel("aux", config, undefined, modelRuntime);
-  let model = initialMainModelInfo.model;
-  const auxModel = auxModelInfo.model;
-  const similarity = await createSimilarityBackend({
-    backend: config.embedding.backend,
-    model: config.embedding.model,
-    prefix: config.embedding.prefix,
-    logger: (m) => {
-      process.stdout.write(`${m}\n`);
-    },
-  });
-  let currentSession = store.getOrCreateSession(startupCwd);
-  const vectorStore = createVectorStore(
-    store.db,
-    "embedding" in similarity ? similarity.embedding : null,
-  );
-  const memoryService = new MemoryService(store, config.memory, vectorStore);
-  const kbService = new KbService({
+async function runCli(ctx: AppContext): Promise<void> {
+  const {
+    config,
+    dataDirAbs,
+    logger,
     store,
-    fetchApi: {
-      fetchText: async (url: string) => {
-        const client = new WebClient({
-          config: config.search,
-          maxOutputChars: config.tools.maxOutputChars,
-          allowPrivateUrls: config.web.allowPrivateUrls,
-        });
-        return client.webFetch(url);
-      },
-    },
-    cwd: currentSession.cwd,
-    config: config.kb,
-    allowOutsideCwd: config.tools.allowOutsideCwd,
-  });
-  let loadedRules = await loadRulesForSession(currentSession.cwd, config.rules);
-  const webClient = new WebClient({
-    config: config.search,
-    maxOutputChars: config.tools.maxOutputChars,
-    onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
-    allowPrivateUrls: config.web.allowPrivateUrls,
-    onWarning: (message) => {
-      void logger.log("warning", { source: "web", message });
-    },
-  });
-  const topicService = new TopicService({
-    store,
+    mainSelection,
+    auxModel,
     similarity,
-    model: auxModel,
-    memoryConfig: config.memory,
-    showWarnings: (m) => process.stdout.write(`${m}\n`),
-  });
-  const router = new Router({
-    store,
-    backend: similarity,
-    config: config.router,
-    model: auxModel,
-  });
-  const taskService = new TaskService({
-    store,
-    model,
-    config: config.tasks,
     memoryService,
-    resolveKbService: () => kbService,
-    agentMaxSteps: config.agent.maxSteps,
-    showReasoning: config.showReasoning,
-    maxOutputChars: config.tools.maxOutputChars,
-    searchConfig: config.search,
-    onTaskDoneNotice: (_sessionId, line) => {
-      process.stdout.write(`\n${line}\n`);
-    },
-  });
-  taskService.start();
-
-  const state: RuntimeState = {
-    currentTopic: store.getMostRecentTopic(currentSession.id),
-    pendingForcedNewTitle: null,
-    lastContextComposition: [],
-    lastMemoryDebug: null,
-    coreMemoryPrefix: "",
-    coreMemoryTopicId: null,
-    currentMainModel: `${initialMainModelInfo.providerName}/${initialMainModelInfo.modelId}`,
-    auxModel: `${auxModelInfo.providerName}/${auxModelInfo.modelId}`,
-  };
+    webClient,
+    topicService,
+    router,
+    taskService,
+    toolRegistry,
+    state,
+  } = ctx;
 
   const rl = createInterface({
     input: stdin,
     output: stdout,
     terminal: true,
   });
-
-  const toolRegistry = new ToolRegistry({
-    cwd: currentSession.cwd,
-    maxOutputChars: config.tools.maxOutputChars,
-    allowOutsideCwd: config.tools.allowOutsideCwd,
-    autoApprove: config.tools.autoApprove,
-    search: config.search,
-    memoryService,
-    kbService,
-    onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
-    webAllowPrivateUrls: config.web.allowPrivateUrls,
-    onWebWarning: (message) => {
-      void logger.log("warning", { source: "web", message });
-    },
-    onSpawnTask: async (prompt) => {
-      if (!state.currentTopic) {
-        return "cannot spawn task without active topic";
-      }
-      const taskId = taskService.createTask(currentSession.id, state.currentTopic.id, prompt);
-      return `queued task #${taskId}`;
-    },
-    onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, currentSession.id, verdict, feedback),
-    onTodoRead: () => {
-      if (!state.currentTopic) {
-        return [];
-      }
-      return topicService.getTopicTodos(state.currentTopic.id);
-    },
-    onTodoWrite: (todos) => {
-      if (!state.currentTopic) {
-        return;
-      }
-      topicService.setTopicTodos(state.currentTopic.id, todos);
-      const refreshed = store.getTopic(state.currentTopic.id);
-      if (refreshed) {
-        state.currentTopic = refreshed;
-      }
-    },
-    onSnapshotFile: (snap) => {
-      const bytes = snap.content === null ? null : new TextEncoder().encode(snap.content);
-      store.saveFileSnapshot({
-        sessionId: snap.sessionId,
-        topicId: snap.topicId,
-        userMessageId: snap.userMessageId,
-        path: snap.path,
-        content: bytes,
-      });
-    },
-    confirm: async (tool, summary): Promise<ConfirmDecision> => {
-      while (true) {
-        const answer = (
-          await rl.question(
-            `Allow ${tool} ${summary}? [y]es/[n]o/[a]lways this session: `,
-          )
-        )
-          .trim()
-          .toLowerCase();
-        if (answer === "y" || answer === "yes") {
-          return "yes";
-        }
-        if (answer === "n" || answer === "no") {
-          return "no";
-        }
-        if (answer === "a" || answer === "always") {
-          return "always";
-        }
-      }
-    },
-  });
-
-  const reloadRules = async (): Promise<void> => {
-    loadedRules = await loadRulesForSession(currentSession.cwd, config.rules);
-  };
-
-  const switchSession = async (nextSession: SessionRow): Promise<void> => {
-    currentSession = nextSession;
-    store.touchSession(nextSession.id);
-    const refreshedSession = store.getSession(nextSession.id);
-    if (refreshedSession) {
-      currentSession = refreshedSession;
-    }
-    toolRegistry.setCwd(nextSession.cwd);
-    kbService.setCwd(nextSession.cwd);
-    state.currentTopic = store.getMostRecentTopic(nextSession.id);
-    state.pendingForcedNewTitle = null;
-    state.coreMemoryTopicId = null;
-    state.coreMemoryPrefix = "";
-    await reloadRules();
-  };
+  ctx.prompt = (text) => rl.question(text);
 
   process.stdout.write(
     [
@@ -556,15 +134,15 @@ async function main(): Promise<void> {
       `model(aux)=${state.auxModel}`,
       `similarity=${similarity.name}`,
       `routing=${config.router.mode}`,
-      `search-proxy=${config.search.proxyURL ?? "off"}${searchProxySource === "system" ? " (system)" : ""}`,
-      `session=${currentSession.id} (${currentSession.title})`,
-      `cwd=${currentSession.cwd}`,
+      `search-proxy=${config.search.proxyURL ?? "off"}${ctx.searchProxySource === "system" ? " (system)" : ""}`,
+      `session=${ctx.getCurrentSession().id} (${ctx.getCurrentSession().title})`,
+      `cwd=${ctx.getCurrentSession().cwd}`,
       `data=${dataDirAbs}`,
       "Type /help for commands.",
       "",
     ].join("\n"),
   );
-  if (!model.available) {
+  if (!ctx.getModel().available) {
     process.stdout.write(
       `[warn] API key missing for ${mainSelection.provider}. Run /login ${mainSelection.provider} to save your API key.\n`,
     );
@@ -581,87 +159,6 @@ async function main(): Promise<void> {
       rl.close();
     }
   });
-
-  const providerIdsSorted = (): string[] => {
-    return Object.keys(providerState).sort((a, b) => a.localeCompare(b));
-  };
-
-  const providerKeyStatus = (
-    providerId: string,
-  ): {
-    status: "env" | "saved" | "none" | "local";
-    envName: string | null;
-    savedMasked: string | null;
-  } => {
-    const provider = providerState[providerId];
-    if (!provider) {
-      return { status: "none", envName: null, savedMasked: null };
-    }
-    if (provider.local) {
-      return { status: "local", envName: null, savedMasked: null };
-    }
-    const resolved = credentials.resolveApiKey(
-      providerId,
-      provider.apiKeyEnv,
-      provider.catalogApiKeyEnvs ?? [],
-    );
-    const saved = credentials.getSaved(providerId);
-    if (resolved.source === "env") {
-      return {
-        status: "env",
-        envName: resolved.envName ?? null,
-        savedMasked: saved ? maskApiKey(saved) : null,
-      };
-    }
-    if (resolved.source === "saved" && resolved.apiKey) {
-      return {
-        status: "saved",
-        envName: null,
-        savedMasked: maskApiKey(resolved.apiKey),
-      };
-    }
-    return { status: "none", envName: null, savedMasked: null };
-  };
-
-  const rebuildMainModel = (): string | null => {
-    try {
-      const next = createModel("main", config, mainSelection, modelRuntime);
-      model = next.model;
-      taskService.setModel(model);
-      state.currentMainModel = `${next.providerName}/${next.modelId}`;
-      return null;
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
-  };
-
-  const refreshCatalog = async (forced: boolean): Promise<string> => {
-    if (!config.catalog.enabled && !forced) {
-      return "Catalog is disabled in config.";
-    }
-    try {
-      const result = await refreshCatalogCache(dataDirAbs);
-      catalogSnapshot = result.snapshot;
-      providerState = buildProviderState(config, catalogSnapshot);
-      const rebuildError = rebuildMainModel();
-      if (rebuildError) {
-        return `Catalog refreshed (${result.stats.providers} providers, ${result.stats.models} models). Current model unchanged: ${rebuildError}`;
-      }
-      return `Catalog refreshed (${result.stats.providers} providers, ${result.stats.models} models).`;
-    } catch (error) {
-      await logger.log("warning", {
-        subsystem: "catalog",
-        action: forced ? "manual_refresh" : "background_refresh",
-        message: "Failed to refresh models.dev catalog; keeping existing cache.",
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return "Catalog refresh failed; keeping existing catalog cache.";
-    }
-  };
-
-  if (config.catalog.enabled && isCatalogStale(catalogSnapshot, config.catalog.ttlHours)) {
-    void refreshCatalog(false);
-  }
 
   while (!shouldExit) {
     let line = "";
@@ -681,7 +178,7 @@ async function main(): Promise<void> {
 
     const cmd = await executeCommand(input, {
       store,
-      getSession: () => currentSession,
+      getSession: () => ctx.getCurrentSession(),
       state,
       routingMode: config.router.mode,
       setCurrentTopic: (topic) => {
@@ -694,7 +191,7 @@ async function main(): Promise<void> {
       },
       logEvent: async (event, payload) => {
         await logger.log(event, {
-          session_id: currentSession.id,
+          session_id: ctx.getCurrentSession().id,
           ...payload,
         });
       },
@@ -705,14 +202,14 @@ async function main(): Promise<void> {
         runContaminationCheck({
           model: auxModel,
           store,
-          sessionId: currentSession.id,
+          sessionId: ctx.getCurrentSession().id,
           currentTopic: state.currentTopic,
         }),
       memoryList: (query) => {
         if (!state.currentTopic) {
           return "No active topic.";
         }
-        return formatMemoryList(memoryService.listFacts(state.currentTopic.id, currentSession.cwd, query));
+        return formatMemoryList(memoryService.listFacts(state.currentTopic.id, ctx.getCurrentSession().cwd, query));
       },
       memoryForget: (id) => {
         memoryService.forgetFact(id);
@@ -740,104 +237,20 @@ async function main(): Promise<void> {
         aux: state.auxModel,
       }),
       prompt: (text) => rl.question(text),
-      listModelOptions: (filter) =>
-        listModelOptions(providerState, credentials, state.currentMainModel, filter),
-      refreshModelCatalog: () => refreshCatalog(true),
+      listModelOptions: (filter) => ctx.listModelOptions(filter),
+      refreshModelCatalog: () => ctx.refreshCatalog(true),
       listKnownProviders: () =>
-        providerIdsSorted().map((id) => {
-          const status = providerKeyStatus(id);
+        ctx.providerIdsSorted().map((id) => {
+          const status = ctx.providerKeyStatus(id);
           return {
             id,
             keyStatus: status.status,
           };
         }),
-      loginProvider: async (providerId) => {
-        const provider = providerState[providerId];
-        if (!provider) {
-          return `Unknown provider "${providerId}".`;
-        }
-        if (provider.local) {
-          return `${providerId} does not require an API key.`;
-        }
-        const apiKey = (await rl.question("API key: ")).trim();
-        if (!apiKey) {
-          return "Cancelled (empty key).";
-        }
-        try {
-          await credentials.save(providerId, apiKey);
-          const rebuildError =
-            mainSelection.provider === providerId ? rebuildMainModel() : null;
-          if (rebuildError) {
-            return `Saved key for ${providerId}, but failed to rebuild current model: ${rebuildError}`;
-          }
-          return `Saved key for ${providerId} (${maskApiKey(apiKey)}).`;
-        } catch (error) {
-          return `Failed to save key for ${providerId}: ${error instanceof Error ? error.message : String(error)}`;
-        }
-      },
-      logoutProvider: async (providerId) => {
-        try {
-          const removed = await credentials.remove(providerId);
-          const rebuildError =
-            mainSelection.provider === providerId ? rebuildMainModel() : null;
-          if (rebuildError) {
-            return `Removed key for ${providerId}, but failed to rebuild current model: ${rebuildError}`;
-          }
-          if (!removed) {
-            return `No saved key for ${providerId}.`;
-          }
-          return `Removed saved key for ${providerId}.`;
-        } catch (error) {
-          return `Failed to remove key for ${providerId}: ${error instanceof Error ? error.message : String(error)}`;
-        }
-      },
-      listKeys: () => {
-        const lines: string[] = [];
-        lines.push(`Credentials file: ${credentials.getPath()}`);
-        for (const id of providerIdsSorted()) {
-          const status = providerKeyStatus(id);
-          if (status.status === "local") {
-            lines.push(`${id}: local/no-key`);
-            continue;
-          }
-          if (status.status === "env") {
-            const envSuffix = status.envName ? ` (${status.envName})` : "";
-            const savedSuffix = status.savedMasked ? `, saved ${status.savedMasked}` : "";
-            lines.push(`${id}: env${envSuffix}${savedSuffix}`);
-            continue;
-          }
-          if (status.status === "saved") {
-            lines.push(`${id}: saved ${status.savedMasked ?? "***"}`);
-            continue;
-          }
-          lines.push(`${id}: missing`);
-        }
-        return lines.join("\n");
-      },
-      switchMainModel: (specifier) => {
-        const [provider, modelId] = specifier.split("/");
-        if (!provider || !modelId) {
-          return "Usage: /model <provider>/<model>";
-        }
-        try {
-          const next = createModel("main", config, {
-            provider,
-            model: modelId,
-            temperature: mainSelection.temperature,
-            reasoningEffort: mainSelection.reasoningEffort,
-          }, modelRuntime);
-          model = next.model;
-          taskService.setModel(model);
-          mainSelection.provider = provider;
-          mainSelection.model = modelId;
-          state.currentMainModel = `${provider}/${modelId}`;
-          state.coreMemoryTopicId = null;
-          void saveRuntimeState(dataDirAbs, { mainModel: state.currentMainModel });
-          return `Switched main model to ${state.currentMainModel} (saved).`;
-        } catch (error) {
-          return `Model switch failed: ${error instanceof Error ? error.message : String(error)}`;
-        }
-      },
+      loginProvider: (providerId) => ctx.loginProvider(providerId),
+      logoutProvider: (providerId) => ctx.logoutProvider(providerId),
+      listKeys: () => ctx.listKeys(),
+      switchMainModel: (specifier) => ctx.switchMainModel(specifier),
       memoryReindex: async () => {
         await memoryService.reindexVectors();
         return "Memory vector reindex queued.";
@@ -846,14 +259,14 @@ async function main(): Promise<void> {
         if (!state.currentTopic) {
           return "No active topic.";
         }
-        const id = taskService.createTask(currentSession.id, state.currentTopic.id, prompt);
+        const id = taskService.createTask(ctx.getCurrentSession().id, state.currentTopic.id, prompt);
         return `Queued task #${id}.`;
       },
       taskList: () => {
-        return formatTaskList(taskService.listTasks(currentSession.id));
+        return formatTaskList(taskService.listTasks(ctx.getCurrentSession().id));
       },
       taskShow: (id) => {
-        const task = taskService.getTask(id, currentSession.id);
+        const task = taskService.getTask(id, ctx.getCurrentSession().id);
         if (!task) {
           return "Task not found.";
         }
@@ -865,8 +278,9 @@ async function main(): Promise<void> {
           task.result ?? "(no result yet)",
         ].join("\n");
       },
-      taskCancel: (id) => taskService.cancelTask(id, currentSession.id),
+      taskCancel: (id) => taskService.cancelTask(id, ctx.getCurrentSession().id),
       kbHandle: async (args) => {
+        const kbService = ctx.getKbService();
         if (args.length === 0) {
           const rows = kbService.listDomains();
           if (rows.length === 0) {
@@ -936,10 +350,10 @@ async function main(): Promise<void> {
         }
         return "Usage: /kb | /kb domain add <name> <seed...> | /kb ingest <path> [domain] | /kb add <url> [domain] | /kb outline <domain> <url> | /kb pin <id> | /kb forget <id> | /kb status <id> ok|needs_review";
       },
-      showRules: () => formatRulesSummary(loadedRules),
+      showRules: () => formatRulesSummary(ctx.getLoadedRules()),
       reloadRules: async () => {
-        await reloadRules();
-        return `rules reloaded\n${formatRulesSummary(loadedRules)}`;
+        await ctx.reloadRules();
+        return `rules reloaded\n${formatRulesSummary(ctx.getLoadedRules())}`;
       },
       showTodo: () => {
         if (!state.currentTopic) {
@@ -971,20 +385,20 @@ async function main(): Promise<void> {
         }
         return sessions
           .map((item, index) => {
-            const marker = item.id === currentSession.id ? "*" : " ";
+            const marker = item.id === ctx.getCurrentSession().id ? "*" : " ";
             return `${marker} ${index + 1}) ${item.id} | ${item.title} | ${item.cwd}`;
           })
           .join("\n");
       },
       sessionNew: async (pathInput, title) => {
-        const nextCwd = resolve(currentSession.cwd, pathInput);
+        const nextCwd = resolve(ctx.getCurrentSession().cwd, pathInput);
         const created = store.createSession(nextCwd, title);
-        await switchSession(created);
+        await ctx.switchSession(created);
         return `session ${created.id} (${created.title})`;
       },
       sessionSwitch: async (selector) => {
         const sessions = store.listSessions();
-        let target: SessionRow | null = null;
+        let target: (typeof sessions)[number] | null = null;
         if (/^\d+$/.test(selector)) {
           const index = Number.parseInt(selector, 10) - 1;
           if (index >= 0 && index < sessions.length) {
@@ -996,14 +410,14 @@ async function main(): Promise<void> {
         if (!target) {
           return "Session not found.";
         }
-        await switchSession(target);
+        await ctx.switchSession(target);
         return `switched to session ${target.id} (${target.title})`;
       },
       sessionRename: async (title) => {
-        store.renameSession(currentSession.id, title);
-        const refreshed = store.getSession(currentSession.id);
+        store.renameSession(ctx.getCurrentSession().id, title);
+        const refreshed = store.getSession(ctx.getCurrentSession().id);
         if (refreshed) {
-          currentSession = refreshed;
+          ctx.setCurrentSession(refreshed);
         }
         return `renamed session to ${title}`;
       },
@@ -1037,7 +451,7 @@ async function main(): Promise<void> {
           return "Undo cancelled.";
         }
         for (const path of paths) {
-          const absolute = resolve(currentSession.cwd, path);
+          const absolute = resolve(ctx.getCurrentSession().cwd, path);
           const content = unique.get(path) ?? null;
           if (content === null) {
             try {
@@ -1061,7 +475,7 @@ async function main(): Promise<void> {
     }
 
     try {
-      if (!model.available) {
+      if (!ctx.getModel().available) {
         process.stdout.write(
           `[error] Missing API key for ${mainSelection.provider}. Run /login ${mainSelection.provider} to save your API key.\n`,
         );
@@ -1104,7 +518,7 @@ async function main(): Promise<void> {
             : false;
 
         const decision = await router.decide({
-          sessionId: currentSession.id,
+          sessionId: ctx.getCurrentSession().id,
           currentTopicId: state.currentTopic?.id ?? null,
           message: input,
           previousAssistantAskedQuestion,
@@ -1120,7 +534,7 @@ async function main(): Promise<void> {
       let topic: TopicRow | null = state.currentTopic;
       if (action === "create" || !topic || !topicId) {
         const forcedTitle = normalizeForcedTitle(state.pendingForcedNewTitle);
-        topic = topicService.createTopic(currentSession.id, input, forcedTitle);
+        topic = topicService.createTopic(ctx.getCurrentSession().id, input, forcedTitle);
         state.currentTopic = topic;
         topicId = topic.id;
         if (state.pendingForcedNewTitle !== null) {
@@ -1143,7 +557,7 @@ async function main(): Promise<void> {
       }
 
       const decisionId = store.insertRouteDecision({
-        sessionId: currentSession.id,
+        sessionId: ctx.getCurrentSession().id,
         messageId: null,
         method,
         chosenTopicId: topic.id,
@@ -1166,14 +580,14 @@ async function main(): Promise<void> {
         shouldTriggerWebGrounding(input);
       const [memoryInjection, kbInjection, webPreRetrieve] = await Promise.all([
         memoryService.buildInjection({
-          sessionId: currentSession.id,
-          sessionCwd: currentSession.cwd,
+          sessionId: ctx.getCurrentSession().id,
+          sessionCwd: ctx.getCurrentSession().cwd,
           topic,
           userMessage: input,
           previousUserMessage: previousUser?.content ?? null,
           excludeChunkIds: excludedChunkIds,
         }),
-        Promise.resolve(kbService.buildInjection({ topicId: topic.id, query: input })),
+        Promise.resolve(ctx.getKbService().buildInjection({ topicId: topic.id, query: input })),
         shouldWebPreRetrieve
           ? webClient.preRetrieveWebContext(input, new Date())
           : Promise.resolve({ block: "", resultCount: 0, timedOut: false }),
@@ -1196,22 +610,22 @@ async function main(): Promise<void> {
 
       const context = buildMainContext({
         store,
-        sessionId: currentSession.id,
+        sessionId: ctx.getCurrentSession().id,
         topic,
         userMessage: turnUserMessage,
         config: config.context,
         tools: toolRegistry.getSchemas(),
-        cwd: currentSession.cwd,
+        cwd: ctx.getCurrentSession().cwd,
         os: process.platform,
         now: new Date(),
         coreMemoryPrefix: state.coreMemoryPrefix,
-        rulesBlock: loadedRules.block,
+        rulesBlock: ctx.getLoadedRules().block,
         webResultsBlock: webPreRetrieve.block,
         injectedMemoryBlock: [kbInjection.block, memoryInjection.injectedBlock]
           .filter((block) => block.trim().length > 0)
           .join("\n\n"),
         confirmedDecisionsBlock: memoryInjection.confirmedBlock,
-        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(currentSession.id),
+        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(ctx.getCurrentSession().id),
         topicTodos,
         todoTokenBudget: 600,
         persona: config.persona,
@@ -1221,7 +635,7 @@ async function main(): Promise<void> {
       state.lastContextComposition = context.composition;
 
       await logger.log("route_decision", {
-        session_id: currentSession.id,
+        session_id: ctx.getCurrentSession().id,
         decision_id: decisionId,
         topic_id: topic.id,
         action,
@@ -1230,13 +644,13 @@ async function main(): Promise<void> {
         candidates,
       });
       await logger.log("context_composition", {
-        session_id: currentSession.id,
+        session_id: ctx.getCurrentSession().id,
         topic_id: topic.id,
         composition: context.composition,
         token_estimate: context.tokenEstimate,
       });
       await logger.log("memory_injection", {
-        session_id: currentSession.id,
+        session_id: ctx.getCurrentSession().id,
         topic_id: topic.id,
         items: memoryInjection.items.map((item) => ({
           id: item.id,
@@ -1247,7 +661,7 @@ async function main(): Promise<void> {
       });
       if (kbInjection.count > 0) {
         await logger.log("kb_injection", {
-          session_id: currentSession.id,
+          session_id: ctx.getCurrentSession().id,
           topic_id: topic.id,
           count: kbInjection.count,
           token_estimate: kbInjection.tokenEstimate,
@@ -1255,7 +669,7 @@ async function main(): Promise<void> {
       }
       if (webPreRetrieve.resultCount > 0 || webPreRetrieve.timedOut) {
         await logger.log("web_injection", {
-          session_id: currentSession.id,
+          session_id: ctx.getCurrentSession().id,
           topic_id: topic.id,
           result_count: webPreRetrieve.resultCount,
           timed_out: webPreRetrieve.timedOut,
@@ -1263,7 +677,7 @@ async function main(): Promise<void> {
       }
 
       const userMessageId = store.addMessage({
-        sessionId: currentSession.id,
+        sessionId: ctx.getCurrentSession().id,
         topicId: topic.id,
         role: "user",
         content: input,
@@ -1272,10 +686,10 @@ async function main(): Promise<void> {
       store.attachMessageToRouteDecision(decisionId, userMessageId);
       const userRememberIntent = memoryService.hasRememberPhrase(input);
       toolRegistry.setTurnContext({
-        sessionId: currentSession.id,
+        sessionId: ctx.getCurrentSession().id,
         topicId: topic.id,
         userMessageId,
-        sessionCwd: currentSession.cwd,
+        sessionCwd: ctx.getCurrentSession().cwd,
         userMessage: input,
         userRememberIntent,
       });
@@ -1289,7 +703,7 @@ async function main(): Promise<void> {
       const toolErrorSearchSeen = new Set<string>();
       try {
         const loopResult = await runAgentLoop({
-          model,
+          model: ctx.getModel(),
           tools: toolRegistry,
           baseMessages: context.messages,
           maxSteps: config.agent.maxSteps,
@@ -1306,7 +720,7 @@ async function main(): Promise<void> {
           },
           onToolEvent: async (event) => {
             await logger.log("tool_call", {
-              session_id: currentSession.id,
+              session_id: ctx.getCurrentSession().id,
               topic_id: topic.id,
               step: event.step,
               name: event.name,
@@ -1318,7 +732,7 @@ async function main(): Promise<void> {
               duration_ms: event.durationMs,
             });
             store.insertToolEvent({
-              sessionId: currentSession.id,
+              sessionId: ctx.getCurrentSession().id,
               topicId: topic.id,
               userMessageId,
               step: event.step,
@@ -1365,7 +779,7 @@ async function main(): Promise<void> {
           const message = error instanceof Error ? error.message : String(error);
           process.stdout.write(`\n[error] ${message}\n`);
           await logger.log("error", {
-            session_id: currentSession.id,
+            session_id: ctx.getCurrentSession().id,
             stage: "stream",
             message,
           });
@@ -1379,7 +793,7 @@ async function main(): Promise<void> {
       let assistantMessageId: number | null = null;
       if (answer.trim()) {
         assistantMessageId = store.addMessage({
-          sessionId: currentSession.id,
+          sessionId: ctx.getCurrentSession().id,
           topicId: topic.id,
           role: "assistant",
           content: answer,
@@ -1389,13 +803,13 @@ async function main(): Promise<void> {
       }
       if (answer.trim()) {
         memoryService.insertExchangeChunk({
-          sessionId: currentSession.id,
+          sessionId: ctx.getCurrentSession().id,
           topicId: topic.id,
           userMessageId,
           assistantMessageId,
           userText: input,
           assistantText: answer,
-          cwd: currentSession.cwd,
+          cwd: ctx.getCurrentSession().cwd,
         });
       }
       if (memoryService.hasConfirmationPhrase(input)) {
@@ -1417,8 +831,8 @@ async function main(): Promise<void> {
       }
 
       const status = formatStatusLine({
-        sessionTitle: currentSession.title,
-        sessionCwd: currentSession.cwd,
+        sessionTitle: ctx.getCurrentSession().title,
+        sessionCwd: ctx.getCurrentSession().cwd,
         topicTitle: state.currentTopic?.title ?? topic.title,
         score,
         method,
@@ -1438,7 +852,7 @@ async function main(): Promise<void> {
       process.stdout.write(`${status}\n`);
 
       await logger.log("usage", {
-        session_id: currentSession.id,
+        session_id: ctx.getCurrentSession().id,
         topic_id: topic.id,
         usage,
       });
@@ -1446,16 +860,21 @@ async function main(): Promise<void> {
       const message = error instanceof Error ? error.message : String(error);
       process.stdout.write(`[error] ${message}\n`);
       await logger.log("error", {
-        session_id: currentSession.id,
+        session_id: ctx.getCurrentSession().id,
         stage: "turn",
         message,
       });
     }
   }
 
-  taskService.stop();
+  ctx.shutdown();
   rl.close();
   process.stdout.write("Bye.\n");
+}
+
+async function main(): Promise<void> {
+  const ctx = await createAppContext(resolve(process.cwd()));
+  await runCli(ctx);
 }
 
 void main().catch((error) => {
