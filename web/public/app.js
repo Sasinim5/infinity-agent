@@ -358,6 +358,9 @@ function updateChatHead() {
   const tp = curTopics().find((x) => x.id === curTopicId());
   $('chatCrumb').textContent = tp ? tp.title : '—';
   $('chatCrumbId').textContent = tp ? `${tp.id} · ${tp.messageCount} msgs` : '';
+  // route correction is only meaningful when auto routing is on
+  const wr = $('wrongRouteBtn');
+  if (wr) wr.style.display = state.routerMode === 'auto' ? '' : 'none';
 }
 
 /* ---------------- history rendering ---------------- */
@@ -387,7 +390,11 @@ function renderHistory(topicId) {
 function renderMessage(m) {
   if (m.role === 'user') {
     let route = '';
-    if (m.route) {
+    // routing is off (manual) by default — trivial manual/override "decisions"
+    // are noise; only show real auto-routing (rule/similarity/llm) or corrections
+    const via = m.route && m.route.via;
+    const showRoute = m.route && (m.route.correctedToTopicId || (via && via !== 'manual' && via !== 'override'));
+    if (showRoute) {
       const corrected = m.route.correctedToTopicId;
       route = `<div class="route-tag${corrected ? '' : ' missed'}" ${corrected ? 'style="color:var(--green);background:var(--green-soft);border-color:rgba(76,195,138,.3)"' : ''}>
         <span>${corrected ? t('route.corrected') : t('route.to')}</span> <b>&nbsp;${esc(topicTitle(corrected || m.route.topicId))}</b>
@@ -485,11 +492,13 @@ function onRouteDecided(msg) {
   if (ts) {
     ts.topicId = msg.topicId;
     ts.routeDecisionId = msg.routeDecisionId;
-    ts.routeSlot.innerHTML = `<div class="route-tag">
+    if (msg.via && msg.via !== 'manual' && msg.via !== 'override') {
+      ts.routeSlot.innerHTML = `<div class="route-tag">
       <span>${t('route.to')}</span> <b>&nbsp;${esc(msg.title || topicTitle(msg.topicId))}</b>
       <span class="conf">${esc(t('route.via', { via: msg.via }))}${typeof msg.score === 'number' ? ' · sim ' + msg.score.toFixed(2) : ''}</span>
       <button onclick="openRouteFix(${msg.routeDecisionId}, this)">${t('route.wrong')}</button>
     </div>`;
+    }
     // routed to a different topic than viewed → follow it
     if (msg.sessionId === state.currentSessionId && msg.topicId && msg.topicId !== curTopicId()) {
       state.viewTopic[state.currentSessionId] = msg.topicId;
