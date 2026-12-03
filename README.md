@@ -10,6 +10,11 @@ Single CLI chat with hidden topic sessions (manual by default, optional auto rou
 - Windows: run .\\start.bat (or double-click start.bat).
 - One-click first-time setup + type check + launch (Windows): run `.\\setup.bat`.
 
+## Web UI
+- Start the web server: `bun run web` (binds 127.0.0.1, default port 8788; override with `IA_PORT` or `web.port` in config.json), then open `http://127.0.0.1:8788`.
+- Full feature surface of the CLI in the browser: workspaces (multi-workspace concurrent turns), topics, streaming chat, tool cards with full-args approval, memory/KB/todos/tasks/rules panels, model picker, Settings (API keys / models / catalog / router mode), Cmd/Ctrl+K command palette, English/中文 UI (Settings → General).
+- CLI and Web share the same core and database; don't run heavy turns in both at the same time on the same topic.
+
 ### Embeddings backend
 - Default backend is `lexical` (no extra package, offline-friendly).
 - To use transformer embeddings, set `embedding.backend` to `transformers` or `auto`, then manually install `@huggingface/transformers`.
