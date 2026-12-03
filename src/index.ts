@@ -3,28 +3,16 @@ import { stdin, stdout } from "node:process";
 import { dirname, resolve } from "node:path";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { executeCommand } from "./cli/commands";
-import { buildMainContext } from "./context/builder";
 import type { LoadedRules } from "./context/rules";
 import { runContaminationCheck } from "./debug/check";
-import type { Usage } from "./model/port";
-import { openStore, type TopicRow } from "./store/db";
-import { estimateTokens } from "./util/tokens";
-import { endsWithQuestion, normalizeText } from "./util/text";
-import { formatStatusLine, printTopicSwitch } from "./cli/status";
-import { parseTopicTodos, type TopicTodoItem } from "./topics/topics";
-import { runAgentLoop } from "./agent/loop";
-import {
-  isToolErrorSearchTrigger,
-  shellErrorLine,
-  shouldTriggerWebGrounding,
-} from "./tools/web";
+import { printTopicSwitch } from "./cli/status";
+import type { TopicTodoItem } from "./topics/topics";
 import {
   createAppContext,
   isAbortError,
-  normalizeForcedTitle,
-  truncateForStorage,
   type AppContext,
 } from "./app/context";
+import type { SessionRuntime, TurnEvents } from "./app/session";
 
 function formatMemoryList(rows: Array<{
   id: number;
@@ -112,12 +100,8 @@ async function runCli(ctx: AppContext): Promise<void> {
     auxModel,
     similarity,
     memoryService,
-    webClient,
     topicService,
-    router,
     taskService,
-    toolRegistry,
-    state,
   } = ctx;
 
   const rl = createInterface({
@@ -127,16 +111,63 @@ async function runCli(ctx: AppContext): Promise<void> {
   });
   ctx.prompt = (text) => rl.question(text);
 
+  // CLI hosts exactly one active runtime at a time; /session switch moves the pointer.
+  let currentRuntime: SessionRuntime = await ctx.getOrCreateRuntime(ctx.initialSession);
+
+  const turnEvents: TurnEvents = {
+    onContent: (text) => {
+      process.stdout.write(text);
+    },
+    onReasoning: (text) => {
+      process.stdout.write(text);
+    },
+    onToolTrace: (text) => {
+      process.stdout.write(`\n${text}\n`);
+    },
+    onRouteDecided: (info) => {
+      printTopicSwitch(info.action, info.title);
+    },
+    onMemoryInjected: () => {
+      // CLI surfaces memory injection via the status line only.
+    },
+    onStatus: (line) => {
+      process.stdout.write(`${line}\n`);
+    },
+    onNotice: (text) => {
+      process.stdout.write(text);
+    },
+    confirm: async (tool, summary) => {
+      while (true) {
+        const answer = (
+          await rl.question(
+            `Allow ${tool} ${summary}? [y]es/[n]o/[a]lways this session: `,
+          )
+        )
+          .trim()
+          .toLowerCase();
+        if (answer === "y" || answer === "yes") {
+          return "yes";
+        }
+        if (answer === "n" || answer === "no") {
+          return "no";
+        }
+        if (answer === "a" || answer === "always") {
+          return "always";
+        }
+      }
+    },
+  };
+
   process.stdout.write(
     [
       `Infinity Agent M0`,
-      `model(main)=${state.currentMainModel}`,
-      `model(aux)=${state.auxModel}`,
+      `model(main)=${ctx.currentMainModel}`,
+      `model(aux)=${ctx.auxModelName}`,
       `similarity=${similarity.name}`,
       `routing=${config.router.mode}`,
       `search-proxy=${config.search.proxyURL ?? "off"}${ctx.searchProxySource === "system" ? " (system)" : ""}`,
-      `session=${ctx.getCurrentSession().id} (${ctx.getCurrentSession().title})`,
-      `cwd=${ctx.getCurrentSession().cwd}`,
+      `session=${currentRuntime.session.id} (${currentRuntime.session.title})`,
+      `cwd=${currentRuntime.session.cwd}`,
       `data=${dataDirAbs}`,
       "Type /help for commands.",
       "",
@@ -149,10 +180,8 @@ async function runCli(ctx: AppContext): Promise<void> {
   }
 
   let shouldExit = false;
-  let streamingAbort: AbortController | null = null;
   rl.on("SIGINT", () => {
-    if (streamingAbort) {
-      streamingAbort.abort();
+    if (currentRuntime.abortActiveTurn()) {
       process.stdout.write("\n[stream aborted]\n");
     } else {
       shouldExit = true;
@@ -176,22 +205,23 @@ async function runCli(ctx: AppContext): Promise<void> {
       continue;
     }
 
+    const state = currentRuntime.state;
     const cmd = await executeCommand(input, {
       store,
-      getSession: () => ctx.getCurrentSession(),
+      getSession: () => currentRuntime.session,
       state,
       routingMode: config.router.mode,
       setCurrentTopic: (topic) => {
-        state.currentTopic = topic;
-        state.coreMemoryTopicId = null;
+        currentRuntime.state.currentTopic = topic;
+        currentRuntime.state.coreMemoryTopicId = null;
         store.touchTopic(topic.id);
       },
       setPendingForcedNewTitle: (value) => {
-        state.pendingForcedNewTitle = value;
+        currentRuntime.state.pendingForcedNewTitle = value;
       },
       logEvent: async (event, payload) => {
         await logger.log(event, {
-          session_id: ctx.getCurrentSession().id,
+          session_id: currentRuntime.session.id,
           ...payload,
         });
       },
@@ -202,14 +232,14 @@ async function runCli(ctx: AppContext): Promise<void> {
         runContaminationCheck({
           model: auxModel,
           store,
-          sessionId: ctx.getCurrentSession().id,
-          currentTopic: state.currentTopic,
+          sessionId: currentRuntime.session.id,
+          currentTopic: currentRuntime.state.currentTopic,
         }),
       memoryList: (query) => {
-        if (!state.currentTopic) {
+        if (!currentRuntime.state.currentTopic) {
           return "No active topic.";
         }
-        return formatMemoryList(memoryService.listFacts(state.currentTopic.id, ctx.getCurrentSession().cwd, query));
+        return formatMemoryList(memoryService.listFacts(currentRuntime.state.currentTopic.id, currentRuntime.session.cwd, query));
       },
       memoryForget: (id) => {
         memoryService.forgetFact(id);
@@ -220,21 +250,21 @@ async function runCli(ctx: AppContext): Promise<void> {
         return `Confirmed memory #${id}.`;
       },
       decide: (id) => {
-        if (!state.currentTopic) {
+        if (!currentRuntime.state.currentTopic) {
           return "No active topic.";
         }
-        const confirmed = memoryService.confirmLatestProposedDecision(state.currentTopic.id, id);
+        const confirmed = memoryService.confirmLatestProposedDecision(currentRuntime.state.currentTopic.id, id);
         return confirmed ? `Confirmed decision #${confirmed}.` : "No proposed decision found.";
       },
       debugMemory: () => {
-        if (!state.lastMemoryDebug) {
+        if (!currentRuntime.state.lastMemoryDebug) {
           return "No memory injection yet.";
         }
-        return JSON.stringify(state.lastMemoryDebug, null, 2);
+        return JSON.stringify(currentRuntime.state.lastMemoryDebug, null, 2);
       },
       getModelStatus: () => ({
-        main: state.currentMainModel,
-        aux: state.auxModel,
+        main: ctx.currentMainModel,
+        aux: ctx.auxModelName,
       }),
       prompt: (text) => rl.question(text),
       listModelOptions: (filter) => ctx.listModelOptions(filter),
@@ -256,17 +286,17 @@ async function runCli(ctx: AppContext): Promise<void> {
         return "Memory vector reindex queued.";
       },
       taskCreate: (prompt) => {
-        if (!state.currentTopic) {
+        if (!currentRuntime.state.currentTopic) {
           return "No active topic.";
         }
-        const id = taskService.createTask(ctx.getCurrentSession().id, state.currentTopic.id, prompt);
+        const id = taskService.createTask(currentRuntime.session.id, currentRuntime.state.currentTopic.id, prompt);
         return `Queued task #${id}.`;
       },
       taskList: () => {
-        return formatTaskList(taskService.listTasks(ctx.getCurrentSession().id));
+        return formatTaskList(taskService.listTasks(currentRuntime.session.id));
       },
       taskShow: (id) => {
-        const task = taskService.getTask(id, ctx.getCurrentSession().id);
+        const task = taskService.getTask(id, currentRuntime.session.id);
         if (!task) {
           return "Task not found.";
         }
@@ -278,9 +308,9 @@ async function runCli(ctx: AppContext): Promise<void> {
           task.result ?? "(no result yet)",
         ].join("\n");
       },
-      taskCancel: (id) => taskService.cancelTask(id, ctx.getCurrentSession().id),
+      taskCancel: (id) => taskService.cancelTask(id, currentRuntime.session.id),
       kbHandle: async (args) => {
-        const kbService = ctx.getKbService();
+        const kbService = currentRuntime.kbService;
         if (args.length === 0) {
           const rows = kbService.listDomains();
           if (rows.length === 0) {
@@ -350,31 +380,31 @@ async function runCli(ctx: AppContext): Promise<void> {
         }
         return "Usage: /kb | /kb domain add <name> <seed...> | /kb ingest <path> [domain] | /kb add <url> [domain] | /kb outline <domain> <url> | /kb pin <id> | /kb forget <id> | /kb status <id> ok|needs_review";
       },
-      showRules: () => formatRulesSummary(ctx.getLoadedRules()),
+      showRules: () => formatRulesSummary(currentRuntime.loadedRules),
       reloadRules: async () => {
-        await ctx.reloadRules();
-        return `rules reloaded\n${formatRulesSummary(ctx.getLoadedRules())}`;
+        await currentRuntime.reloadRules();
+        return `rules reloaded\n${formatRulesSummary(currentRuntime.loadedRules)}`;
       },
       showTodo: () => {
-        if (!state.currentTopic) {
+        if (!currentRuntime.state.currentTopic) {
           return "No active topic.";
         }
-        return formatTodoList(topicService.getTopicTodos(state.currentTopic.id));
+        return formatTodoList(topicService.getTopicTodos(currentRuntime.state.currentTopic.id));
       },
       compactNow: async () => {
-        if (!state.currentTopic) {
+        if (!currentRuntime.state.currentTopic) {
           return "No active topic.";
         }
-        const result = await topicService.compactNow(state.currentTopic.id);
-        const refreshed = store.getTopic(state.currentTopic.id);
+        const result = await topicService.compactNow(currentRuntime.state.currentTopic.id);
+        const refreshed = store.getTopic(currentRuntime.state.currentTopic.id);
         if (refreshed) {
-          state.currentTopic = refreshed;
+          currentRuntime.state.currentTopic = refreshed;
         }
         if (!result.ok) {
           return `compaction skipped: ${result.reason ?? "no-op"}`;
         }
         if (result.factsExtracted > 0) {
-          state.coreMemoryTopicId = null;
+          currentRuntime.state.coreMemoryTopicId = null;
         }
         return `compacted ${result.compactedMessages} messages, extracted ${result.factsExtracted} facts`;
       },
@@ -385,15 +415,16 @@ async function runCli(ctx: AppContext): Promise<void> {
         }
         return sessions
           .map((item, index) => {
-            const marker = item.id === ctx.getCurrentSession().id ? "*" : " ";
+            const marker = item.id === currentRuntime.session.id ? "*" : " ";
             return `${marker} ${index + 1}) ${item.id} | ${item.title} | ${item.cwd}`;
           })
           .join("\n");
       },
       sessionNew: async (pathInput, title) => {
-        const nextCwd = resolve(ctx.getCurrentSession().cwd, pathInput);
+        const nextCwd = resolve(currentRuntime.session.cwd, pathInput);
         const created = store.createSession(nextCwd, title);
-        await ctx.switchSession(created);
+        currentRuntime = await ctx.getOrCreateRuntime(created);
+        await currentRuntime.activate();
         return `session ${created.id} (${created.title})`;
       },
       sessionSwitch: async (selector) => {
@@ -410,26 +441,27 @@ async function runCli(ctx: AppContext): Promise<void> {
         if (!target) {
           return "Session not found.";
         }
-        await ctx.switchSession(target);
+        currentRuntime = await ctx.getOrCreateRuntime(target);
+        await currentRuntime.activate();
         return `switched to session ${target.id} (${target.title})`;
       },
       sessionRename: async (title) => {
-        store.renameSession(ctx.getCurrentSession().id, title);
-        const refreshed = store.getSession(ctx.getCurrentSession().id);
+        store.renameSession(currentRuntime.session.id, title);
+        const refreshed = store.getSession(currentRuntime.session.id);
         if (refreshed) {
-          ctx.setCurrentSession(refreshed);
+          currentRuntime.session = refreshed;
         }
         return `renamed session to ${title}`;
       },
       undoLastTurn: async () => {
-        if (!state.currentTopic) {
+        if (!currentRuntime.state.currentTopic) {
           return "No active topic.";
         }
-        const userMessageId = store.getLastUserMessageId(state.currentTopic.id);
+        const userMessageId = store.getLastUserMessageId(currentRuntime.state.currentTopic.id);
         if (!userMessageId) {
           return "No user turn found.";
         }
-        const snapshots = store.getSnapshotsForTurn(state.currentTopic.id, userMessageId);
+        const snapshots = store.getSnapshotsForTurn(currentRuntime.state.currentTopic.id, userMessageId);
         const unique = new Map<string, Uint8Array | null>();
         for (const snap of snapshots) {
           if (!unique.has(snap.path)) {
@@ -451,7 +483,7 @@ async function runCli(ctx: AppContext): Promise<void> {
           return "Undo cancelled.";
         }
         for (const path of paths) {
-          const absolute = resolve(ctx.getCurrentSession().cwd, path);
+          const absolute = resolve(currentRuntime.session.cwd, path);
           const content = unique.get(path) ?? null;
           if (content === null) {
             try {
@@ -474,397 +506,7 @@ async function runCli(ctx: AppContext): Promise<void> {
       continue;
     }
 
-    try {
-      if (!ctx.getModel().available) {
-        process.stdout.write(
-          `[error] Missing API key for ${mainSelection.provider}. Run /login ${mainSelection.provider} to save your API key.\n`,
-        );
-        continue;
-      }
-
-      let action: "stay" | "switch" | "create" = "create";
-      let topicId: string | null = null;
-      let method: "rule" | "similarity" | "llm" | "manual" = "manual";
-      let candidates: Array<{ topicId: string; title: string; score: number }> = [];
-      let routeReason = "";
-      let score: number | null = null;
-
-      if (state.pendingForcedNewTitle !== null) {
-        action = "create";
-        method = "manual";
-        routeReason = "forced_new";
-      } else if (config.router.mode === "off") {
-        if (state.currentTopic) {
-          action = "stay";
-          topicId = state.currentTopic.id;
-        } else {
-          action = "create";
-          topicId = null;
-        }
-        method = "manual";
-        routeReason = "routing_off";
-      } else {
-        const shouldApplyAssistantQuestionStayRule = normalizeText(input).length <= 20;
-        const previousAssistantAskedQuestion =
-          state.currentTopic !== null
-            ? shouldApplyAssistantQuestionStayRule
-              ? (() => {
-                  const lastAssistant = store.getLastAssistantMessage(
-                    state.currentTopic!.id,
-                  );
-                  return lastAssistant ? endsWithQuestion(lastAssistant.content) : false;
-                })()
-              : false
-            : false;
-
-        const decision = await router.decide({
-          sessionId: ctx.getCurrentSession().id,
-          currentTopicId: state.currentTopic?.id ?? null,
-          message: input,
-          previousAssistantAskedQuestion,
-        });
-        action = decision.action;
-        topicId = decision.topicId;
-        method = decision.method;
-        candidates = decision.candidates;
-        routeReason = decision.reason;
-        score = decision.score;
-      }
-
-      let topic: TopicRow | null = state.currentTopic;
-      if (action === "create" || !topic || !topicId) {
-        const forcedTitle = normalizeForcedTitle(state.pendingForcedNewTitle);
-        topic = topicService.createTopic(ctx.getCurrentSession().id, input, forcedTitle);
-        state.currentTopic = topic;
-        topicId = topic.id;
-        if (state.pendingForcedNewTitle !== null) {
-          method = "manual";
-        }
-        printTopicSwitch("create", topic.title);
-      } else if (action === "switch") {
-        const nextTopic = store.getTopic(topicId);
-        if (nextTopic) {
-          topic = nextTopic;
-          state.currentTopic = nextTopic;
-          printTopicSwitch("switch", nextTopic.title);
-        }
-      }
-      state.pendingForcedNewTitle = null;
-
-      if (!topic) {
-        process.stdout.write("[error] failed to resolve topic.\n");
-        continue;
-      }
-
-      const decisionId = store.insertRouteDecision({
-        sessionId: ctx.getCurrentSession().id,
-        messageId: null,
-        method,
-        chosenTopicId: topic.id,
-        action,
-        candidates,
-      });
-      if (state.coreMemoryTopicId !== topic.id) {
-        state.coreMemoryPrefix = memoryService.buildCoreMemorySystemPrefix(topic, 1000);
-        state.coreMemoryTopicId = topic.id;
-      }
-      const previousUser = store.getLastNUserMessages(topic.id, 1)[0] ?? null;
-      const excludedChunkIds = store.getRecentChunkIdsForTopic(topic.id, 6);
-      const inboxStart = taskService.consumeTopicInbox(topic.id);
-      const turnUserMessage = inboxStart
-        ? `[Notifications]\n${inboxStart}\n\n${input}`
-        : input;
-      const shouldWebPreRetrieve =
-        config.search.preRetrieval &&
-        config.search.backend !== "off" &&
-        shouldTriggerWebGrounding(input);
-      const [memoryInjection, kbInjection, webPreRetrieve] = await Promise.all([
-        memoryService.buildInjection({
-          sessionId: ctx.getCurrentSession().id,
-          sessionCwd: ctx.getCurrentSession().cwd,
-          topic,
-          userMessage: input,
-          previousUserMessage: previousUser?.content ?? null,
-          excludeChunkIds: excludedChunkIds,
-        }),
-        Promise.resolve(ctx.getKbService().buildInjection({ topicId: topic.id, query: input })),
-        shouldWebPreRetrieve
-          ? webClient.preRetrieveWebContext(input, new Date())
-          : Promise.resolve({ block: "", resultCount: 0, timedOut: false }),
-      ]);
-      state.lastMemoryDebug = {
-        query:
-          input.length < 12 && previousUser
-            ? `${previousUser.content}\n${input}`
-            : input,
-        items: memoryInjection.items.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          score: item.score,
-          tokens: estimateTokens(item.text),
-        })),
-        conflictCheckCount: memoryInjection.conflictCheckCount,
-        tokenEstimate: memoryInjection.tokenEstimate,
-      };
-      const topicTodos = parseTopicTodos(topic);
-
-      const context = buildMainContext({
-        store,
-        sessionId: ctx.getCurrentSession().id,
-        topic,
-        userMessage: turnUserMessage,
-        config: config.context,
-        tools: toolRegistry.getSchemas(),
-        cwd: ctx.getCurrentSession().cwd,
-        os: process.platform,
-        now: new Date(),
-        coreMemoryPrefix: state.coreMemoryPrefix,
-        rulesBlock: ctx.getLoadedRules().block,
-        webResultsBlock: webPreRetrieve.block,
-        injectedMemoryBlock: [kbInjection.block, memoryInjection.injectedBlock]
-          .filter((block) => block.trim().length > 0)
-          .join("\n\n"),
-        confirmedDecisionsBlock: memoryInjection.confirmedBlock,
-        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(ctx.getCurrentSession().id),
-        topicTodos,
-        todoTokenBudget: 600,
-        persona: config.persona,
-        language: config.language,
-        modelId: state.currentMainModel,
-      });
-      state.lastContextComposition = context.composition;
-
-      await logger.log("route_decision", {
-        session_id: ctx.getCurrentSession().id,
-        decision_id: decisionId,
-        topic_id: topic.id,
-        action,
-        method,
-        reason: routeReason,
-        candidates,
-      });
-      await logger.log("context_composition", {
-        session_id: ctx.getCurrentSession().id,
-        topic_id: topic.id,
-        composition: context.composition,
-        token_estimate: context.tokenEstimate,
-      });
-      await logger.log("memory_injection", {
-        session_id: ctx.getCurrentSession().id,
-        topic_id: topic.id,
-        items: memoryInjection.items.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          score: Number(item.score.toFixed(6)),
-        })),
-        token_estimate: memoryInjection.tokenEstimate,
-      });
-      if (kbInjection.count > 0) {
-        await logger.log("kb_injection", {
-          session_id: ctx.getCurrentSession().id,
-          topic_id: topic.id,
-          count: kbInjection.count,
-          token_estimate: kbInjection.tokenEstimate,
-        });
-      }
-      if (webPreRetrieve.resultCount > 0 || webPreRetrieve.timedOut) {
-        await logger.log("web_injection", {
-          session_id: ctx.getCurrentSession().id,
-          topic_id: topic.id,
-          result_count: webPreRetrieve.resultCount,
-          timed_out: webPreRetrieve.timedOut,
-        });
-      }
-
-      const userMessageId = store.addMessage({
-        sessionId: ctx.getCurrentSession().id,
-        topicId: topic.id,
-        role: "user",
-        content: input,
-        tokenEstimate: estimateTokens(input),
-      });
-      store.attachMessageToRouteDecision(decisionId, userMessageId);
-      const userRememberIntent = memoryService.hasRememberPhrase(input);
-      toolRegistry.setTurnContext({
-        sessionId: ctx.getCurrentSession().id,
-        topicId: topic.id,
-        userMessageId,
-        sessionCwd: ctx.getCurrentSession().cwd,
-        userMessage: input,
-        userRememberIntent,
-      });
-
-      streamingAbort = new AbortController();
-      let answer = "";
-      let reasoning = "";
-      let usage: Usage | undefined;
-      let steps = 1;
-      let toolCalls = 0;
-      const toolErrorSearchSeen = new Set<string>();
-      try {
-        const loopResult = await runAgentLoop({
-          model: ctx.getModel(),
-          tools: toolRegistry,
-          baseMessages: context.messages,
-          maxSteps: config.agent.maxSteps,
-          signal: streamingAbort.signal,
-          showReasoning: config.showReasoning,
-          onContent: (text) => {
-            process.stdout.write(text);
-          },
-          onReasoning: (text) => {
-            process.stdout.write(text);
-          },
-          onToolTrace: (text) => {
-            process.stdout.write(`\n${text}\n`);
-          },
-          onToolEvent: async (event) => {
-            await logger.log("tool_call", {
-              session_id: ctx.getCurrentSession().id,
-              topic_id: topic.id,
-              step: event.step,
-              name: event.name,
-              args_summary:
-                event.argumentsText.length > 200
-                  ? `${event.argumentsText.slice(0, 200)}...`
-                  : event.argumentsText,
-              ok: !event.isError,
-              duration_ms: event.durationMs,
-            });
-            store.insertToolEvent({
-              sessionId: ctx.getCurrentSession().id,
-              topicId: topic.id,
-              userMessageId,
-              step: event.step,
-              toolName: event.name,
-              argumentsText: truncateForStorage(event.argumentsText),
-              result: truncateForStorage(event.result),
-              isError: event.isError,
-            });
-          },
-          consumeNotifications: async () => taskService.consumeTopicInbox(topic.id),
-          enrichToolError: async ({ toolName, result }) => {
-            if (!config.search.onToolError || toolName !== "shell") {
-              return null;
-            }
-            if (!isToolErrorSearchTrigger(result)) {
-              return null;
-            }
-            const firstLine = shellErrorLine(result);
-            if (!firstLine) {
-              return null;
-            }
-            const query = firstLine.slice(0, 150);
-            if (toolErrorSearchSeen.has(query)) {
-              return null;
-            }
-            const results = await webClient.webSearch(query, 3);
-            if (results.length === 0) {
-              return null;
-            }
-            toolErrorSearchSeen.add(query);
-            return [
-              "Related search results:",
-              ...results.map((item) => `- ${item.title}\n  ${item.url}\n  ${item.snippet}`),
-            ].join("\n");
-          },
-        });
-        answer = loopResult.finalText;
-        reasoning = loopResult.finalReasoning;
-        usage = loopResult.usage;
-        steps = loopResult.steps;
-        toolCalls = loopResult.toolCalls;
-      } catch (error) {
-        if (!isAbortError(error)) {
-          const message = error instanceof Error ? error.message : String(error);
-          process.stdout.write(`\n[error] ${message}\n`);
-          await logger.log("error", {
-            session_id: ctx.getCurrentSession().id,
-            stage: "stream",
-            message,
-          });
-        }
-      } finally {
-        streamingAbort = null;
-        toolRegistry.setTurnContext(null);
-      }
-      process.stdout.write("\n");
-
-      let assistantMessageId: number | null = null;
-      if (answer.trim()) {
-        assistantMessageId = store.addMessage({
-          sessionId: ctx.getCurrentSession().id,
-          topicId: topic.id,
-          role: "assistant",
-          content: answer,
-          reasoning: reasoning || null,
-          tokenEstimate: estimateTokens(answer),
-        });
-      }
-      if (answer.trim()) {
-        memoryService.insertExchangeChunk({
-          sessionId: ctx.getCurrentSession().id,
-          topicId: topic.id,
-          userMessageId,
-          assistantMessageId,
-          userText: input,
-          assistantText: answer,
-          cwd: ctx.getCurrentSession().cwd,
-        });
-      }
-      if (memoryService.hasConfirmationPhrase(input)) {
-        const allTopicMessages = store.getAllTopicMessages(topic.id);
-        memoryService.confirmRecentTopicProposedDecisions(topic.id, allTopicMessages);
-      }
-
-      await topicService.refreshTopicRepresentation(topic.id);
-      topicService.scheduleTopicCardUpdate(topic.id);
-      topicService.maybeStartBackgroundCompaction(topic.id);
-
-      const latestTopic = store.getTopic(topic.id);
-      if (latestTopic) {
-        state.currentTopic = latestTopic;
-      }
-      const compactedFacts = topicService.consumeCompactionNotice(topic.id);
-      if (compactedFacts > 0) {
-        state.coreMemoryTopicId = null;
-      }
-
-      const status = formatStatusLine({
-        sessionTitle: ctx.getCurrentSession().title,
-        sessionCwd: ctx.getCurrentSession().cwd,
-        topicTitle: state.currentTopic?.title ?? topic.title,
-        score,
-        method,
-        steps,
-        toolCalls,
-        contextTokens: context.tokenEstimate,
-        usageIn: usage?.inputTokens,
-        usageOut: usage?.outputTokens,
-        memoryItems: memoryInjection.injectedCount,
-        kbItems: kbInjection.count,
-        conflictCheckCount: memoryInjection.conflictCheckCount,
-        compactedFacts,
-        modelId: state.currentMainModel,
-        webResults: webPreRetrieve.resultCount,
-        webTimedOut: webPreRetrieve.timedOut,
-      });
-      process.stdout.write(`${status}\n`);
-
-      await logger.log("usage", {
-        session_id: ctx.getCurrentSession().id,
-        topic_id: topic.id,
-        usage,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stdout.write(`[error] ${message}\n`);
-      await logger.log("error", {
-        session_id: ctx.getCurrentSession().id,
-        stage: "turn",
-        message,
-      });
-    }
+    await currentRuntime.handleUserMessage(input, turnEvents);
   }
 
   ctx.shutdown();

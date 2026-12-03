@@ -1,7 +1,6 @@
 import { loadConfig, type AgentConfig } from "../config";
 import type { ModelOption } from "../cli/commands";
 import type { ContextCompositionEntry } from "../context/builder";
-import { loadRulesForSession, type LoadedRules } from "../context/rules";
 import { createSimilarityBackend } from "../embed/index";
 import { JsonlLogger } from "../log/jsonl";
 import type {
@@ -26,13 +25,12 @@ import { openStore, type SessionRow, type TopicRow } from "../store/db";
 import { detectWindowsSystemProxy } from "../util/sysproxy";
 import { loadRuntimeState, saveRuntimeState } from "../util/runtimeState";
 import { TopicService } from "../topics/topics";
-import { ToolRegistry, type ConfirmDecision } from "../tools";
 import { MemoryService, type LastInjectionDebug } from "../memory/service";
 import { createVectorStore } from "../memory/vectors";
-import { KbService } from "../kb/service";
+import type { KbService } from "../kb/service";
 import { TaskService } from "../tasks/service";
 import { CredentialStore, maskApiKey } from "../auth/credentials";
-import { WebClient } from "../tools/web";
+import { SessionRuntime, createKbServiceForCwd } from "./session";
 
 export interface RuntimeState {
   currentTopic: TopicRow | null;
@@ -41,8 +39,6 @@ export interface RuntimeState {
   lastMemoryDebug: LastInjectionDebug | null;
   coreMemoryPrefix: string;
   coreMemoryTopicId: string | null;
-  currentMainModel: string;
-  auxModel: string;
 }
 
 export function isAbortError(error: unknown): boolean {
@@ -235,27 +231,26 @@ export interface AppContext {
   readonly modelRuntime: ModelRuntimeContext;
   readonly mainSelection: ModelSelection;
   readonly auxModel: MainModel;
+  readonly auxModelName: string;
   readonly similarity: SimilarityBackend;
   readonly vectorStore: ReturnType<typeof createVectorStore>;
   readonly memoryService: MemoryService;
-  readonly webClient: WebClient;
   readonly topicService: TopicService;
   readonly router: Router;
   readonly taskService: TaskService;
-  readonly toolRegistry: ToolRegistry;
-  readonly state: RuntimeState;
+  readonly initialSession: SessionRow;
+  /** Per-session runtimes, keyed by session id. */
+  readonly runtimes: Map<string, SessionRuntime>;
+  /** Global main model label ("provider/model"); main model is shared across sessions. */
+  currentMainModel: string;
   /** Interactive prompt; host (CLI/Web) must install an implementation. */
   prompt: (text: string) => Promise<string>;
   getCatalogSnapshot(): CatalogSnapshot | null;
   getProviderState(): Record<string, ResolvedProviderState>;
   getModel(): MainModel;
-  getKbService(): KbService;
-  getCurrentSession(): SessionRow;
-  getLoadedRules(): LoadedRules;
-  reloadRules(): Promise<void>;
-  switchSession(nextSession: SessionRow): Promise<void>;
-  /** Replace the current session reference without side effects (e.g. after rename). */
-  setCurrentSession(session: SessionRow): void;
+  getOrCreateRuntime(session: SessionRow): Promise<SessionRuntime>;
+  /** TaskService callback: resolve the KbService owning a session (runtime registry, ad-hoc fallback). */
+  resolveKbService(sessionId: string): KbService;
   providerIdsSorted(): string[];
   providerKeyStatus(providerId: string): {
     status: "env" | "saved" | "none" | "local";
@@ -342,38 +337,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       process.stdout.write(`${m}\n`);
     },
   });
-  let currentSession = store.getOrCreateSession(startupCwd);
+  const initialSession = store.getOrCreateSession(startupCwd);
   const vectorStore = createVectorStore(
     store.db,
     "embedding" in similarity ? similarity.embedding : null,
   );
   const memoryService = new MemoryService(store, config.memory, vectorStore);
-  const kbService = new KbService({
-    store,
-    fetchApi: {
-      fetchText: async (url: string) => {
-        const client = new WebClient({
-          config: config.search,
-          maxOutputChars: config.tools.maxOutputChars,
-          allowPrivateUrls: config.web.allowPrivateUrls,
-        });
-        return client.webFetch(url);
-      },
-    },
-    cwd: currentSession.cwd,
-    config: config.kb,
-    allowOutsideCwd: config.tools.allowOutsideCwd,
-  });
-  let loadedRules = await loadRulesForSession(currentSession.cwd, config.rules);
-  const webClient = new WebClient({
-    config: config.search,
-    maxOutputChars: config.tools.maxOutputChars,
-    onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
-    allowPrivateUrls: config.web.allowPrivateUrls,
-    onWarning: (message) => {
-      void logger.log("warning", { source: "web", message });
-    },
-  });
   const topicService = new TopicService({
     store,
     similarity,
@@ -387,12 +356,27 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     config: config.router,
     model: auxModel,
   });
+
+  const runtimes = new Map<string, SessionRuntime>();
+  const resolveKbService = (sessionId: string): KbService => {
+    const runtime = runtimes.get(sessionId);
+    if (runtime) {
+      return runtime.kbService;
+    }
+    const session = store.getSession(sessionId);
+    return createKbServiceForCwd({
+      store,
+      config,
+      cwd: session?.cwd ?? startupCwd,
+    });
+  };
+
   const taskService = new TaskService({
     store,
     model,
     config: config.tasks,
     memoryService,
-    resolveKbService: () => kbService,
+    resolveKbService,
     agentMaxSteps: config.agent.maxSteps,
     showReasoning: config.showReasoning,
     maxOutputChars: config.tools.maxOutputChars,
@@ -403,108 +387,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
   });
   taskService.start();
 
-  const state: RuntimeState = {
-    currentTopic: store.getMostRecentTopic(currentSession.id),
-    pendingForcedNewTitle: null,
-    lastContextComposition: [],
-    lastMemoryDebug: null,
-    coreMemoryPrefix: "",
-    coreMemoryTopicId: null,
-    currentMainModel: `${initialMainModelInfo.providerName}/${initialMainModelInfo.modelId}`,
-    auxModel: `${auxModelInfo.providerName}/${auxModelInfo.modelId}`,
-  };
-
   // Assigned before return; closures below only run after createAppContext resolves.
   let ctx!: AppContext;
-
-  const toolRegistry = new ToolRegistry({
-    cwd: currentSession.cwd,
-    maxOutputChars: config.tools.maxOutputChars,
-    allowOutsideCwd: config.tools.allowOutsideCwd,
-    autoApprove: config.tools.autoApprove,
-    search: config.search,
-    memoryService,
-    kbService,
-    onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
-    webAllowPrivateUrls: config.web.allowPrivateUrls,
-    onWebWarning: (message) => {
-      void logger.log("warning", { source: "web", message });
-    },
-    onSpawnTask: async (prompt) => {
-      if (!state.currentTopic) {
-        return "cannot spawn task without active topic";
-      }
-      const taskId = taskService.createTask(currentSession.id, state.currentTopic.id, prompt);
-      return `queued task #${taskId}`;
-    },
-    onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, currentSession.id, verdict, feedback),
-    onTodoRead: () => {
-      if (!state.currentTopic) {
-        return [];
-      }
-      return topicService.getTopicTodos(state.currentTopic.id);
-    },
-    onTodoWrite: (todos) => {
-      if (!state.currentTopic) {
-        return;
-      }
-      topicService.setTopicTodos(state.currentTopic.id, todos);
-      const refreshed = store.getTopic(state.currentTopic.id);
-      if (refreshed) {
-        state.currentTopic = refreshed;
-      }
-    },
-    onSnapshotFile: (snap) => {
-      const bytes = snap.content === null ? null : new TextEncoder().encode(snap.content);
-      store.saveFileSnapshot({
-        sessionId: snap.sessionId,
-        topicId: snap.topicId,
-        userMessageId: snap.userMessageId,
-        path: snap.path,
-        content: bytes,
-      });
-    },
-    confirm: async (tool, summary): Promise<ConfirmDecision> => {
-      while (true) {
-        const answer = (
-          await ctx.prompt(
-            `Allow ${tool} ${summary}? [y]es/[n]o/[a]lways this session: `,
-          )
-        )
-          .trim()
-          .toLowerCase();
-        if (answer === "y" || answer === "yes") {
-          return "yes";
-        }
-        if (answer === "n" || answer === "no") {
-          return "no";
-        }
-        if (answer === "a" || answer === "always") {
-          return "always";
-        }
-      }
-    },
-  });
-
-  const reloadRules = async (): Promise<void> => {
-    loadedRules = await loadRulesForSession(currentSession.cwd, config.rules);
-  };
-
-  const switchSession = async (nextSession: SessionRow): Promise<void> => {
-    currentSession = nextSession;
-    store.touchSession(nextSession.id);
-    const refreshedSession = store.getSession(nextSession.id);
-    if (refreshedSession) {
-      currentSession = refreshedSession;
-    }
-    toolRegistry.setCwd(nextSession.cwd);
-    kbService.setCwd(nextSession.cwd);
-    state.currentTopic = store.getMostRecentTopic(nextSession.id);
-    state.pendingForcedNewTitle = null;
-    state.coreMemoryTopicId = null;
-    state.coreMemoryPrefix = "";
-    await reloadRules();
-  };
 
   const providerIdsSorted = (): string[] => {
     return Object.keys(providerState).sort((a, b) => a.localeCompare(b));
@@ -552,7 +436,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       const next = createModel("main", config, mainSelection, modelRuntime);
       model = next.model;
       taskService.setModel(model);
-      state.currentMainModel = `${next.providerName}/${next.modelId}`;
+      ctx.currentMainModel = `${next.providerName}/${next.modelId}`;
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
@@ -598,35 +482,38 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     modelRuntime,
     mainSelection,
     auxModel,
+    auxModelName: `${auxModelInfo.providerName}/${auxModelInfo.modelId}`,
     similarity,
     vectorStore,
     memoryService,
-    webClient,
     topicService,
     router,
     taskService,
-    toolRegistry,
-    state,
+    initialSession,
+    runtimes,
+    currentMainModel: `${initialMainModelInfo.providerName}/${initialMainModelInfo.modelId}`,
     prompt: async () => {
       throw new Error("AppContext.prompt not initialized by host");
     },
     getCatalogSnapshot: () => catalogSnapshot,
     getProviderState: () => providerState,
     getModel: () => model,
-    getKbService: () => kbService,
-    getCurrentSession: () => currentSession,
-    getLoadedRules: () => loadedRules,
-    reloadRules,
-    switchSession,
-    setCurrentSession: (session) => {
-      currentSession = session;
+    getOrCreateRuntime: async (session) => {
+      const existing = runtimes.get(session.id);
+      if (existing) {
+        return existing;
+      }
+      const runtime = await SessionRuntime.create(ctx, session);
+      runtimes.set(session.id, runtime);
+      return runtime;
     },
+    resolveKbService,
     providerIdsSorted,
     providerKeyStatus,
     rebuildMainModel,
     refreshCatalog,
     listModelOptions: (filter) =>
-      listModelOptionsImpl(providerState, credentials, state.currentMainModel, filter),
+      listModelOptionsImpl(providerState, credentials, ctx.currentMainModel, filter),
     loginProvider: async (providerId) => {
       const provider = providerState[providerId];
       if (!provider) {
@@ -706,10 +593,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         taskService.setModel(model);
         mainSelection.provider = provider;
         mainSelection.model = modelId;
-        state.currentMainModel = `${provider}/${modelId}`;
-        state.coreMemoryTopicId = null;
-        void saveRuntimeState(dataDirAbs, { mainModel: state.currentMainModel });
-        return `Switched main model to ${state.currentMainModel} (saved).`;
+        ctx.currentMainModel = `${provider}/${modelId}`;
+        for (const runtime of runtimes.values()) {
+          runtime.state.coreMemoryTopicId = null;
+        }
+        void saveRuntimeState(dataDirAbs, { mainModel: ctx.currentMainModel });
+        return `Switched main model to ${ctx.currentMainModel} (saved).`;
       } catch (error) {
         return `Model switch failed: ${error instanceof Error ? error.message : String(error)}`;
       }

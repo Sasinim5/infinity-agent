@@ -1,0 +1,649 @@
+import { buildMainContext } from "../context/builder";
+import { loadRulesForSession, type LoadedRules } from "../context/rules";
+import type { Usage } from "../model/port";
+import type { SessionRow, TopicRow } from "../store/db";
+import { estimateTokens } from "../util/tokens";
+import { endsWithQuestion, normalizeText } from "../util/text";
+import { formatStatusLine } from "../cli/status";
+import { parseTopicTodos } from "../topics/topics";
+import { ToolRegistry, type ConfirmDecision } from "../tools";
+import { KbService } from "../kb/service";
+import { WebClient } from "../tools/web";
+import { runAgentLoop } from "../agent/loop";
+import {
+  isToolErrorSearchTrigger,
+  shellErrorLine,
+  shouldTriggerWebGrounding,
+} from "../tools/web";
+import {
+  isAbortError,
+  normalizeForcedTitle,
+  truncateForStorage,
+  type AppContext,
+  type RuntimeState,
+} from "./context";
+import type { AgentConfig } from "../config";
+import type { openStore } from "../store/db";
+
+export interface RouteDecidedInfo {
+  action: "create" | "switch";
+  title: string;
+  topicId: string;
+  via: "rule" | "similarity" | "llm" | "manual";
+  score: number | null;
+  routeDecisionId: number;
+}
+
+export interface MemoryInjectedInfo {
+  items: Array<{ id: number; kind: string; score: number; tokens: number }>;
+  conflictCheckCount: number;
+  tokenEstimate: number;
+}
+
+export interface ToolCallEventInfo {
+  step: number;
+  name: string;
+  argumentsText: string;
+  result: string;
+  isError: boolean;
+  durationMs: number;
+}
+
+export interface TurnEvents {
+  onContent(text: string): void;
+  onReasoning(text: string): void;
+  onToolTrace(text: string): void;
+  /** Optional observer; persistence (log + store) always happens inside the runtime. */
+  onToolEvent?(event: ToolCallEventInfo): void | Promise<void>;
+  onRouteDecided(info: RouteDecidedInfo): void;
+  onMemoryInjected(info: MemoryInjectedInfo): void;
+  onStatus(line: string): void;
+  /** Pre-formatted notice line (replaces scattered stdout writes). */
+  onNotice(text: string): void;
+  confirm(tool: string, summary: string): Promise<ConfirmDecision>;
+}
+
+export function createKbServiceForCwd(input: {
+  store: Awaited<ReturnType<typeof openStore>>;
+  config: AgentConfig;
+  cwd: string;
+}): KbService {
+  const { store, config, cwd } = input;
+  return new KbService({
+    store,
+    fetchApi: {
+      fetchText: async (url: string) => {
+        const client = new WebClient({
+          config: config.search,
+          maxOutputChars: config.tools.maxOutputChars,
+          allowPrivateUrls: config.web.allowPrivateUrls,
+        });
+        return client.webFetch(url);
+      },
+    },
+    cwd,
+    config: config.kb,
+    allowOutsideCwd: config.tools.allowOutsideCwd,
+  });
+}
+
+export class SessionRuntime {
+  readonly state: RuntimeState;
+  toolRegistry!: ToolRegistry;
+  readonly kbService: KbService;
+  readonly webClient: WebClient;
+  session: SessionRow;
+  loadedRules: LoadedRules;
+  private activeTurn: AbortController | null = null;
+  private turnEvents: TurnEvents | null = null;
+
+  private constructor(
+    private readonly ctx: AppContext,
+    session: SessionRow,
+    kbService: KbService,
+    webClient: WebClient,
+    state: RuntimeState,
+    loadedRules: LoadedRules,
+  ) {
+    this.session = session;
+    this.kbService = kbService;
+    this.webClient = webClient;
+    this.state = state;
+    this.loadedRules = loadedRules;
+  }
+
+  static async create(ctx: AppContext, session: SessionRow): Promise<SessionRuntime> {
+    const { config, store, logger, memoryService, topicService, taskService } = ctx;
+    const kbService = createKbServiceForCwd({ store, config, cwd: session.cwd });
+    const webClient = new WebClient({
+      config: config.search,
+      maxOutputChars: config.tools.maxOutputChars,
+      onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
+      allowPrivateUrls: config.web.allowPrivateUrls,
+      onWarning: (message) => {
+        void logger.log("warning", { source: "web", message });
+      },
+    });
+    const state: RuntimeState = {
+      currentTopic: store.getMostRecentTopic(session.id),
+      pendingForcedNewTitle: null,
+      lastContextComposition: [],
+      lastMemoryDebug: null,
+      coreMemoryPrefix: "",
+      coreMemoryTopicId: null,
+    };
+    // NOTE: these callbacks capture `runtime` (this instance) deliberately.
+    // They must never resolve "the currently active runtime" via a global.
+    const runtime = new SessionRuntime(
+      ctx,
+      session,
+      kbService,
+      webClient,
+      state,
+      await loadRulesForSession(session.cwd, config.rules),
+    );
+    const toolRegistry = new ToolRegistry({
+      cwd: session.cwd,
+      maxOutputChars: config.tools.maxOutputChars,
+      allowOutsideCwd: config.tools.allowOutsideCwd,
+      autoApprove: config.tools.autoApprove,
+      search: config.search,
+      memoryService,
+      kbService,
+      onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
+      webAllowPrivateUrls: config.web.allowPrivateUrls,
+      onWebWarning: (message) => {
+        void logger.log("warning", { source: "web", message });
+      },
+      onSpawnTask: async (prompt) => {
+        if (!runtime.state.currentTopic) {
+          return "cannot spawn task without active topic";
+        }
+        const taskId = taskService.createTask(runtime.session.id, runtime.state.currentTopic.id, prompt);
+        return `queued task #${taskId}`;
+      },
+      onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, runtime.session.id, verdict, feedback),
+      onTodoRead: () => {
+        if (!runtime.state.currentTopic) {
+          return [];
+        }
+        return topicService.getTopicTodos(runtime.state.currentTopic.id);
+      },
+      onTodoWrite: (todos) => {
+        if (!runtime.state.currentTopic) {
+          return;
+        }
+        topicService.setTopicTodos(runtime.state.currentTopic.id, todos);
+        const refreshed = store.getTopic(runtime.state.currentTopic.id);
+        if (refreshed) {
+          runtime.state.currentTopic = refreshed;
+        }
+      },
+      onSnapshotFile: (snap) => {
+        const bytes = snap.content === null ? null : new TextEncoder().encode(snap.content);
+        store.saveFileSnapshot({
+          sessionId: snap.sessionId,
+          topicId: snap.topicId,
+          userMessageId: snap.userMessageId,
+          path: snap.path,
+          content: bytes,
+        });
+      },
+      confirm: async (tool, summary): Promise<ConfirmDecision> => {
+        const events = runtime.turnEvents;
+        if (!events) {
+          return "no";
+        }
+        return events.confirm(tool, summary);
+      },
+    });
+    runtime.toolRegistry = toolRegistry;
+    return runtime;
+  }
+
+  /** Re-activation steps previously done by switchSession (touch/refresh/reset/reload rules). */
+  async activate(): Promise<void> {
+    const { store } = this.ctx;
+    store.touchSession(this.session.id);
+    const refreshedSession = store.getSession(this.session.id);
+    if (refreshedSession) {
+      this.session = refreshedSession;
+    }
+    this.state.currentTopic = store.getMostRecentTopic(this.session.id);
+    this.state.pendingForcedNewTitle = null;
+    this.state.coreMemoryTopicId = null;
+    this.state.coreMemoryPrefix = "";
+    await this.reloadRules();
+  }
+
+  async reloadRules(): Promise<void> {
+    this.loadedRules = await loadRulesForSession(this.session.cwd, this.ctx.config.rules);
+  }
+
+  /** Abort the in-flight turn, if any. Returns true when a turn was aborted. */
+  abortActiveTurn(): boolean {
+    if (!this.activeTurn) {
+      return false;
+    }
+    this.activeTurn.abort();
+    return true;
+  }
+
+  async handleUserMessage(input: string, events: TurnEvents): Promise<void> {
+    const { config, store, logger, memoryService, topicService, router, taskService } = this.ctx;
+    const state = this.state;
+    const session = this.session;
+    const toolRegistry = this.toolRegistry;
+    const kbService = this.kbService;
+    const webClient = this.webClient;
+    try {
+      if (!this.ctx.getModel().available) {
+        events.onNotice(
+          `[error] Missing API key for ${this.ctx.mainSelection.provider}. Run /login ${this.ctx.mainSelection.provider} to save your API key.\n`,
+        );
+        return;
+      }
+
+      let action: "stay" | "switch" | "create" = "create";
+      let topicId: string | null = null;
+      let method: "rule" | "similarity" | "llm" | "manual" = "manual";
+      let candidates: Array<{ topicId: string; title: string; score: number }> = [];
+      let routeReason = "";
+      let score: number | null = null;
+
+      if (state.pendingForcedNewTitle !== null) {
+        action = "create";
+        method = "manual";
+        routeReason = "forced_new";
+      } else if (config.router.mode === "off") {
+        if (state.currentTopic) {
+          action = "stay";
+          topicId = state.currentTopic.id;
+        } else {
+          action = "create";
+          topicId = null;
+        }
+        method = "manual";
+        routeReason = "routing_off";
+      } else {
+        const shouldApplyAssistantQuestionStayRule = normalizeText(input).length <= 20;
+        const previousAssistantAskedQuestion =
+          state.currentTopic !== null
+            ? shouldApplyAssistantQuestionStayRule
+              ? (() => {
+                  const lastAssistant = store.getLastAssistantMessage(
+                    state.currentTopic!.id,
+                  );
+                  return lastAssistant ? endsWithQuestion(lastAssistant.content) : false;
+                })()
+              : false
+            : false;
+
+        const decision = await router.decide({
+          sessionId: session.id,
+          currentTopicId: state.currentTopic?.id ?? null,
+          message: input,
+          previousAssistantAskedQuestion,
+        });
+        action = decision.action;
+        topicId = decision.topicId;
+        method = decision.method;
+        candidates = decision.candidates;
+        routeReason = decision.reason;
+        score = decision.score;
+      }
+
+      let topic: TopicRow | null = state.currentTopic;
+      let routeEvent: { action: "create" | "switch"; title: string; topicId: string } | null = null;
+      if (action === "create" || !topic || !topicId) {
+        const forcedTitle = normalizeForcedTitle(state.pendingForcedNewTitle);
+        topic = topicService.createTopic(session.id, input, forcedTitle);
+        state.currentTopic = topic;
+        topicId = topic.id;
+        if (state.pendingForcedNewTitle !== null) {
+          method = "manual";
+        }
+        routeEvent = { action: "create", title: topic.title, topicId: topic.id };
+      } else if (action === "switch") {
+        const nextTopic = store.getTopic(topicId);
+        if (nextTopic) {
+          topic = nextTopic;
+          state.currentTopic = nextTopic;
+          routeEvent = { action: "switch", title: nextTopic.title, topicId: nextTopic.id };
+        }
+      }
+      state.pendingForcedNewTitle = null;
+
+      if (!topic) {
+        events.onNotice("[error] failed to resolve topic.\n");
+        return;
+      }
+
+      const decisionId = store.insertRouteDecision({
+        sessionId: session.id,
+        messageId: null,
+        method,
+        chosenTopicId: topic.id,
+        action,
+        candidates,
+      });
+      if (routeEvent) {
+        events.onRouteDecided({
+          ...routeEvent,
+          via: method,
+          score,
+          routeDecisionId: decisionId,
+        });
+      }
+      if (state.coreMemoryTopicId !== topic.id) {
+        state.coreMemoryPrefix = memoryService.buildCoreMemorySystemPrefix(topic, 1000);
+        state.coreMemoryTopicId = topic.id;
+      }
+      const previousUser = store.getLastNUserMessages(topic.id, 1)[0] ?? null;
+      const excludedChunkIds = store.getRecentChunkIdsForTopic(topic.id, 6);
+      const inboxStart = taskService.consumeTopicInbox(topic.id);
+      const turnUserMessage = inboxStart
+        ? `[Notifications]\n${inboxStart}\n\n${input}`
+        : input;
+      const shouldWebPreRetrieve =
+        config.search.preRetrieval &&
+        config.search.backend !== "off" &&
+        shouldTriggerWebGrounding(input);
+      const [memoryInjection, kbInjection, webPreRetrieve] = await Promise.all([
+        memoryService.buildInjection({
+          sessionId: session.id,
+          sessionCwd: session.cwd,
+          topic,
+          userMessage: input,
+          previousUserMessage: previousUser?.content ?? null,
+          excludeChunkIds: excludedChunkIds,
+        }),
+        Promise.resolve(kbService.buildInjection({ topicId: topic.id, query: input })),
+        shouldWebPreRetrieve
+          ? webClient.preRetrieveWebContext(input, new Date())
+          : Promise.resolve({ block: "", resultCount: 0, timedOut: false }),
+      ]);
+      state.lastMemoryDebug = {
+        query:
+          input.length < 12 && previousUser
+            ? `${previousUser.content}\n${input}`
+            : input,
+        items: memoryInjection.items.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          score: item.score,
+          tokens: estimateTokens(item.text),
+        })),
+        conflictCheckCount: memoryInjection.conflictCheckCount,
+        tokenEstimate: memoryInjection.tokenEstimate,
+      };
+      events.onMemoryInjected({
+        items: state.lastMemoryDebug.items,
+        conflictCheckCount: memoryInjection.conflictCheckCount,
+        tokenEstimate: memoryInjection.tokenEstimate,
+      });
+      const topicTodos = parseTopicTodos(topic);
+
+      const context = buildMainContext({
+        store,
+        sessionId: session.id,
+        topic,
+        userMessage: turnUserMessage,
+        config: config.context,
+        tools: toolRegistry.getSchemas(),
+        cwd: session.cwd,
+        os: process.platform,
+        now: new Date(),
+        coreMemoryPrefix: state.coreMemoryPrefix,
+        rulesBlock: this.loadedRules.block,
+        webResultsBlock: webPreRetrieve.block,
+        injectedMemoryBlock: [kbInjection.block, memoryInjection.injectedBlock]
+          .filter((block) => block.trim().length > 0)
+          .join("\n\n"),
+        confirmedDecisionsBlock: memoryInjection.confirmedBlock,
+        pendingVerificationsBlock: taskService.buildPendingVerificationBlock(session.id),
+        topicTodos,
+        todoTokenBudget: 600,
+        persona: config.persona,
+        language: config.language,
+        modelId: this.ctx.currentMainModel,
+      });
+      state.lastContextComposition = context.composition;
+
+      await logger.log("route_decision", {
+        session_id: session.id,
+        decision_id: decisionId,
+        topic_id: topic.id,
+        action,
+        method,
+        reason: routeReason,
+        candidates,
+      });
+      await logger.log("context_composition", {
+        session_id: session.id,
+        topic_id: topic.id,
+        composition: context.composition,
+        token_estimate: context.tokenEstimate,
+      });
+      await logger.log("memory_injection", {
+        session_id: session.id,
+        topic_id: topic.id,
+        items: memoryInjection.items.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          score: Number(item.score.toFixed(6)),
+        })),
+        token_estimate: memoryInjection.tokenEstimate,
+      });
+      if (kbInjection.count > 0) {
+        await logger.log("kb_injection", {
+          session_id: session.id,
+          topic_id: topic.id,
+          count: kbInjection.count,
+          token_estimate: kbInjection.tokenEstimate,
+        });
+      }
+      if (webPreRetrieve.resultCount > 0 || webPreRetrieve.timedOut) {
+        await logger.log("web_injection", {
+          session_id: session.id,
+          topic_id: topic.id,
+          result_count: webPreRetrieve.resultCount,
+          timed_out: webPreRetrieve.timedOut,
+        });
+      }
+
+      const userMessageId = store.addMessage({
+        sessionId: session.id,
+        topicId: topic.id,
+        role: "user",
+        content: input,
+        tokenEstimate: estimateTokens(input),
+      });
+      store.attachMessageToRouteDecision(decisionId, userMessageId);
+      const userRememberIntent = memoryService.hasRememberPhrase(input);
+      toolRegistry.setTurnContext({
+        sessionId: session.id,
+        topicId: topic.id,
+        userMessageId,
+        sessionCwd: session.cwd,
+        userMessage: input,
+        userRememberIntent,
+      });
+
+      const streamingAbort = new AbortController();
+      this.activeTurn = streamingAbort;
+      this.turnEvents = events;
+      let answer = "";
+      let reasoning = "";
+      let usage: Usage | undefined;
+      let steps = 1;
+      let toolCalls = 0;
+      const toolErrorSearchSeen = new Set<string>();
+      try {
+        const loopResult = await runAgentLoop({
+          model: this.ctx.getModel(),
+          tools: toolRegistry,
+          baseMessages: context.messages,
+          maxSteps: config.agent.maxSteps,
+          signal: streamingAbort.signal,
+          showReasoning: config.showReasoning,
+          onContent: (text) => {
+            events.onContent(text);
+          },
+          onReasoning: (text) => {
+            events.onReasoning(text);
+          },
+          onToolTrace: (text) => {
+            events.onToolTrace(text);
+          },
+          onToolEvent: async (event) => {
+            await logger.log("tool_call", {
+              session_id: session.id,
+              topic_id: topic.id,
+              step: event.step,
+              name: event.name,
+              args_summary:
+                event.argumentsText.length > 200
+                  ? `${event.argumentsText.slice(0, 200)}...`
+                  : event.argumentsText,
+              ok: !event.isError,
+              duration_ms: event.durationMs,
+            });
+            store.insertToolEvent({
+              sessionId: session.id,
+              topicId: topic.id,
+              userMessageId,
+              step: event.step,
+              toolName: event.name,
+              argumentsText: truncateForStorage(event.argumentsText),
+              result: truncateForStorage(event.result),
+              isError: event.isError,
+            });
+            await events.onToolEvent?.(event);
+          },
+          consumeNotifications: async () => taskService.consumeTopicInbox(topic.id),
+          enrichToolError: async ({ toolName, result }) => {
+            if (!config.search.onToolError || toolName !== "shell") {
+              return null;
+            }
+            if (!isToolErrorSearchTrigger(result)) {
+              return null;
+            }
+            const firstLine = shellErrorLine(result);
+            if (!firstLine) {
+              return null;
+            }
+            const query = firstLine.slice(0, 150);
+            if (toolErrorSearchSeen.has(query)) {
+              return null;
+            }
+            const results = await webClient.webSearch(query, 3);
+            if (results.length === 0) {
+              return null;
+            }
+            toolErrorSearchSeen.add(query);
+            return [
+              "Related search results:",
+              ...results.map((item) => `- ${item.title}\n  ${item.url}\n  ${item.snippet}`),
+            ].join("\n");
+          },
+        });
+        answer = loopResult.finalText;
+        reasoning = loopResult.finalReasoning;
+        usage = loopResult.usage;
+        steps = loopResult.steps;
+        toolCalls = loopResult.toolCalls;
+      } catch (error) {
+        if (!isAbortError(error)) {
+          const message = error instanceof Error ? error.message : String(error);
+          events.onNotice(`\n[error] ${message}\n`);
+          await logger.log("error", {
+            session_id: session.id,
+            stage: "stream",
+            message,
+          });
+        }
+      } finally {
+        this.activeTurn = null;
+        this.turnEvents = null;
+        toolRegistry.setTurnContext(null);
+      }
+      events.onContent("\n");
+
+      let assistantMessageId: number | null = null;
+      if (answer.trim()) {
+        assistantMessageId = store.addMessage({
+          sessionId: session.id,
+          topicId: topic.id,
+          role: "assistant",
+          content: answer,
+          reasoning: reasoning || null,
+          tokenEstimate: estimateTokens(answer),
+        });
+      }
+      if (answer.trim()) {
+        memoryService.insertExchangeChunk({
+          sessionId: session.id,
+          topicId: topic.id,
+          userMessageId,
+          assistantMessageId,
+          userText: input,
+          assistantText: answer,
+          cwd: session.cwd,
+        });
+      }
+      if (memoryService.hasConfirmationPhrase(input)) {
+        const allTopicMessages = store.getAllTopicMessages(topic.id);
+        memoryService.confirmRecentTopicProposedDecisions(topic.id, allTopicMessages);
+      }
+
+      await topicService.refreshTopicRepresentation(topic.id);
+      topicService.scheduleTopicCardUpdate(topic.id);
+      topicService.maybeStartBackgroundCompaction(topic.id);
+
+      const latestTopic = store.getTopic(topic.id);
+      if (latestTopic) {
+        state.currentTopic = latestTopic;
+      }
+      const compactedFacts = topicService.consumeCompactionNotice(topic.id);
+      if (compactedFacts > 0) {
+        state.coreMemoryTopicId = null;
+      }
+
+      const status = formatStatusLine({
+        sessionTitle: session.title,
+        sessionCwd: session.cwd,
+        topicTitle: state.currentTopic?.title ?? topic.title,
+        score,
+        method,
+        steps,
+        toolCalls,
+        contextTokens: context.tokenEstimate,
+        usageIn: usage?.inputTokens,
+        usageOut: usage?.outputTokens,
+        memoryItems: memoryInjection.injectedCount,
+        kbItems: kbInjection.count,
+        conflictCheckCount: memoryInjection.conflictCheckCount,
+        compactedFacts,
+        modelId: this.ctx.currentMainModel,
+        webResults: webPreRetrieve.resultCount,
+        webTimedOut: webPreRetrieve.timedOut,
+      });
+      events.onStatus(status);
+
+      await logger.log("usage", {
+        session_id: session.id,
+        topic_id: topic.id,
+        usage,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      events.onNotice(`[error] ${message}\n`);
+      await logger.log("error", {
+        session_id: session.id,
+        stage: "turn",
+        message,
+      });
+    }
+  }
+}
