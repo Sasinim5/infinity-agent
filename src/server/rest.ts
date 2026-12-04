@@ -7,6 +7,7 @@ import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
+import { detectWindowsSystemProxy } from "../util/sysproxy";
 import {
   getOAuthFlowStatus,
   serializeOAuthCredential,
@@ -937,6 +938,48 @@ export async function handleRest(
       });
       hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
       return json({ routerMode: mode });
+    }
+    if (path === "/api/config/search" && method === "PUT") {
+      const body = await readJsonBody(req);
+      let proxyURL: string | null = null;
+      if (typeof body?.proxyURL === "string" && body.proxyURL.trim()) {
+        const candidate = body.proxyURL.trim();
+        if (!/^(https?|socks5h?):\/\/\S+$/i.test(candidate)) {
+          return jsonError("proxyURL must start with http://, https://, socks5:// or socks5h://", 400);
+        }
+        proxyURL = candidate;
+      } else if (body?.proxyURL !== undefined && body?.proxyURL !== null && body?.proxyURL !== "") {
+        return jsonError("proxyURL must be a string or null", 400);
+      }
+      const proxyAutoDetect =
+        typeof body?.proxyAutoDetect === "boolean"
+          ? body.proxyAutoDetect
+          : ctx.config.search.proxyAutoDetect;
+      // Runtime effective value: explicit URL wins; otherwise auto-detect the
+      // system proxy immediately (same behavior as startup).
+      let effectiveProxy = proxyURL;
+      if (!effectiveProxy && proxyAutoDetect) {
+        effectiveProxy = detectWindowsSystemProxy();
+      }
+      ctx.config.search.proxyURL = effectiveProxy;
+      ctx.config.search.proxyAutoDetect = proxyAutoDetect;
+      // Shared by reference: search tools, OAuth flows and future model
+      // constructions all read the same config object.
+      ctx.modelRuntime.proxyURL = effectiveProxy;
+      await patchConfigFile(ctx, (raw) => {
+        const search = ensureObject(raw, "search");
+        search.proxyURL = proxyURL;
+        search.proxyAutoDetect = proxyAutoDetect;
+      });
+      // Rebuild the main model so its adapter picks up the new proxy now.
+      const rebuildError = ctx.rebuildMainModel();
+      hub.broadcast({ type: "config.changed", keys: ["search"] });
+      return json({
+        proxyURL: effectiveProxy,
+        configured: proxyURL,
+        proxyAutoDetect,
+        ...(rebuildError ? { rebuildError } : {}),
+      });
     }
     if (path === "/api/route/stats" && method === "GET") {
       const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;

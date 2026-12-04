@@ -1761,13 +1761,29 @@ async function loadConfig() {
       ['embedding.backend', pick(c, 'embedding.backend')],
       ['router.mode', pick(c, 'router.mode')],
       ['search.backend', pick(c, 'search.backend')],
+      ['search.proxyURL', pick(c, 'search.proxyURL')],
       ['memory.compaction.enabled', pick(c, 'memory.compaction.enabled')],
       ['tasks.maxConcurrent', pick(c, 'tasks.maxConcurrent')],
       ['tools.maxOutputChars', pick(c, 'tools.maxOutputChars')],
       ['web.port', pick(c, 'web.port')],
     ];
     $('genList').innerHTML = rows.map(([k, v]) => `<div><span>${k}</span><b>${esc(v === undefined || v === null ? '—' : String(v))}</b></div>`).join('');
+    const proxyInput = $('proxyUrlInput');
+    if (proxyInput && document.activeElement !== proxyInput) proxyInput.value = pick(c, 'search.proxyURL') || '';
+    const autoChk = $('proxyAutoChk');
+    if (autoChk) autoChk.checked = pick(c, 'search.proxyAutoDetect') !== false;
   } catch { }
+}
+async function saveProxy() {
+  const proxyURL = $('proxyUrlInput').value.trim();
+  const proxyAutoDetect = $('proxyAutoChk').checked;
+  try {
+    const r = await api('/api/config/search', { method: 'PUT', body: { proxyURL: proxyURL || null, proxyAutoDetect } });
+    toast(r.rebuildError
+      ? t('toast.proxySavedRebuildFail', { err: esc(r.rebuildError) })
+      : t('toast.proxySaved', { proxy: esc(r.proxyURL || t('proxy.off')) }), r.rebuildError ? 'warn' : undefined);
+    loadConfig();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
 
 /* config.changed broadcast */
@@ -1777,6 +1793,7 @@ function onConfigChanged(keys) {
     if (k === 'keys' || k === 'providers') { loadKeys(); loadModelsData(); }
     if (k === 'models' || k === 'mainModel') { loadConfigModels(); loadModelsData(); }
     if (k === 'catalog') loadCatalog();
+    if (k === 'search') loadConfig();
   }
 }
 
@@ -2039,6 +2056,7 @@ function bind() {
   }));
   document.querySelectorAll('#routerSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   document.querySelectorAll('#settingsRouterSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
+  $('proxySaveBtn')?.addEventListener('click', saveProxy);
   document.querySelectorAll('#langSeg button').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));
   document.querySelectorAll('.overlay').forEach((o) => o.addEventListener('click', (e) => {
     if (e.target === o) { o.classList.remove('open'); document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open')); }

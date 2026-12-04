@@ -1471,6 +1471,16 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </div>
         <p class="st-note" data-i18n="settings.routerModeNote"></p>
 
+        <div class="st-label" data-i18n="settings.proxyLabel">Network proxy</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="proxyUrlInput" class="pvd-url-input" style="flex:1" placeholder="http://127.0.0.1:7897" autocomplete="off">
+          <button class="mini-btn primary" id="proxySaveBtn" data-i18n="ws.save">Save</button>
+        </div>
+        <label style="font-size:11px;color:var(--t-3);display:flex;gap:6px;align-items:center;margin-top:6px;cursor:pointer">
+          <input type="checkbox" id="proxyAutoChk"> <span data-i18n="settings.proxyAuto">Auto-detect system proxy when URL is empty</span>
+        </label>
+        <p class="st-note" data-i18n="settings.proxyNote">Used for web search, OAuth logins and providers that need it (Copilot / ChatGPT / Gemini). Applies immediately.</p>
+
         <div class="st-label" data-i18n="settings.configTitle">config.json (read-only view)</div>
         <div class="gen-list" id="genList"></div>
       </div>
