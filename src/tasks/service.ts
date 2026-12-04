@@ -158,6 +158,27 @@ export class TaskService {
     return row.id;
   }
 
+  /**
+   * Self-contained task: the task's own topic is also its parent, so inbox
+   * notifications and the auto-verify turn stay inside the task topic instead
+   * of appearing in a user conversation (used by KB build tasks).
+   */
+  createStandaloneTask(sessionId: string, prompt: string): number {
+    const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
+    const ts = nowIso();
+    this.store.db
+      .query(
+        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, created_at, updated_at)
+         VALUES(?1, ?2, ?2, ?3, 'queued', NULL, ?4, ?5)`,
+      )
+      .run(sessionId, topic.id, prompt, ts, ts);
+    const row = this.store.db
+      .query("SELECT last_insert_rowid() as id")
+      .get() as { id: number };
+    void this.runScheduler();
+    return row.id;
+  }
+
   listTasks(sessionId: string): TaskRow[] {
     return this.store.db
       .query("SELECT * FROM tasks WHERE session_id = ?1 ORDER BY id DESC")

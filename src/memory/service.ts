@@ -403,6 +403,34 @@ export class MemoryService {
     return row.c ?? 0;
   }
 
+  /** Recent exchange chunks for the memory panel (the memory body, not facts). */
+  listRecentChunks(sessionCwd: string, limit = 20): Array<{
+    id: number;
+    topicId: string;
+    topicTitle: string;
+    preview: string;
+    createdAt: string;
+  }> {
+    const cleanedLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    return this.store.db
+      .query(
+        `SELECT c.id, c.topic_id as topicId, COALESCE(t.title, '') as topicTitle,
+                substr(c.text, 1, 200) as preview, c.created_at as createdAt
+         FROM chunks c
+         LEFT JOIN topics t ON t.id = c.topic_id
+         WHERE c.cwd = ?1
+         ORDER BY c.id DESC
+         LIMIT ?2`,
+      )
+      .all(sessionCwd, cleanedLimit) as Array<{
+      id: number;
+      topicId: string;
+      topicTitle: string;
+      preview: string;
+      createdAt: string;
+    }>;
+  }
+
   listFacts(topicId: string, sessionCwd: string, query?: string, limit = 20): Array<{
     id: number;
     type: string;

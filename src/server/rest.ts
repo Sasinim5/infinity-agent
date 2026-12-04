@@ -610,7 +610,10 @@ export async function handleRest(
       const facts = ctx.memoryService
         .listFacts(topicId, session.cwd, query, 50)
         .map((fact) => ({ ...fact, content: redactSecrets(fact.content) }));
-      return json({ facts });
+      const chunks = ctx.memoryService
+        .listRecentChunks(session.cwd, 20)
+        .map((chunk) => ({ ...chunk, preview: redactSecrets(chunk.preview) }));
+      return json({ facts, chunks });
     }
     const memoryConfirm = path.match(/^\/api\/memory\/(\d+)\/confirm$/);
     if (memoryConfirm && method === "POST") {
@@ -665,13 +668,10 @@ export async function handleRest(
         return jsonError("suggestion not found or already handled", 404);
       }
       const session = ctx.store.getSession(sessionId) ?? ctx.initialSession;
-      const parentTopic = ctx.store.getMostRecentTopic(session.id);
-      if (!parentTopic) {
-        return jsonError("no active topic in session to attach the build task", 409);
-      }
-      const taskId = ctx.taskService.createTask(
+      // Standalone: the build task's own topic is its parent — execution and
+      // the auto-verify turn stay out of the user's active conversation.
+      const taskId = ctx.taskService.createStandaloneTask(
         session.id,
-        parentTopic.id,
         kbService.buildDomainContract(domain),
       );
       kbService.markSuggestionBuilding(id, taskId);

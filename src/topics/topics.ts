@@ -211,7 +211,13 @@ export class TopicService {
         status: item.status,
       }))
       .filter((item) => item.content.length > 0);
-    this.store.updateTopicTodos(topicId, cleaned.length > 0 ? JSON.stringify(cleaned) : null);
+    // A fully-completed list means the round is over — clear it instead of
+    // showing/injecting a stale all-done list forever.
+    const allDone = cleaned.length > 0 && cleaned.every((item) => item.status === "done");
+    this.store.updateTopicTodos(
+      topicId,
+      cleaned.length > 0 && !allDone ? JSON.stringify(cleaned) : null,
+    );
   }
 
   getTopicTodos(topicId: string): TopicTodoItem[] {

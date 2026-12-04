@@ -130,11 +130,8 @@ export class SessionRuntime {
     const { config, store, logger, memoryService, topicService, taskService } = ctx;
     const kbService = createKbServiceForCwd({ store, config, cwd: session.cwd });
     kbService.onAutoBuild = (sessionId, domain, reason) => {
-      const parent = store.getMostRecentTopic(sessionId);
-      if (!parent) {
-        return null;
-      }
-      const taskId = taskService.createTask(sessionId, parent.id, kbService.buildDomainContract(domain));
+      // Standalone: auto-triggered builds must not inject into user topics.
+      const taskId = taskService.createStandaloneTask(sessionId, kbService.buildDomainContract(domain));
       void logger.log("kb_autobuild", {
         session_id: sessionId,
         domain: domain.name,

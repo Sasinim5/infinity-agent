@@ -220,6 +220,18 @@ async function onHello(msg) {
   state.routerMode = (msg.config && msg.config.routerMode) || 'off';
   state.busy = {};
   for (const at of msg.activeTurns || []) state.busy[at.sessionId] = at.turnId;
+  // Reconcile local turn state with the server's active-turn snapshot: turns
+  // that ended while we were disconnected (server restart, WS drop) never got
+  // turn.end — without this they stay !done forever and the composer shows
+  // "waiting for current turn" permanently.
+  const activeTurnIds = new Set((msg.activeTurns || []).map((at) => at.turnId));
+  for (const [turnId, ts] of Object.entries(state.turns)) {
+    if (!activeTurnIds.has(turnId)) {
+      ts.done = true;
+      if (ts.root && ts.root.isConnected) ts.root.remove();
+      delete state.turns[turnId];
+    }
+  }
   state.approvals.clear();
   for (const ap of msg.pendingApprovals || []) state.approvals.set(ap.approvalId, ap);
 
@@ -1066,10 +1078,10 @@ async function loadMemory(query) {
   if (!state.currentSessionId) return;
   try {
     const data = await apiQ('/api/memory', { sessionId: state.currentSessionId, topicId: curTopicId(), query });
-    renderMemory(data.facts || []);
+    renderMemory(data.facts || [], data.chunks || []);
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
-function renderMemory(facts) {
+function renderMemory(facts, chunks = []) {
   const proposed = facts.filter((f) => f.status === 'proposed');
   const confirmed = facts.filter((f) => f.status === 'confirmed');
   $('memStatFacts').textContent = facts.length;
@@ -1088,6 +1100,14 @@ function renderMemory(facts) {
     </div></div>`;
   $('memProposed').innerHTML = proposed.map(factHtml).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
   $('memConfirmed').innerHTML = confirmed.map(factHtml).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
+  const chunkEl = $('memChunks');
+  if (chunkEl) {
+    $('memChunkCount').textContent = chunks.length || '';
+    chunkEl.innerHTML = chunks.map((c) => `<div class="fact" style="opacity:.85">
+      <div class="f-top"><div class="f-text" style="font-size:11px">${esc(c.preview)}${c.preview.length >= 200 ? '…' : ''}</div></div>
+      <div class="f-meta"><span style="color:var(--route)">${esc(c.topicTitle || c.topicId)}</span><span>·</span><span>${esc(dayOf(c.createdAt))}</span></div>
+    </div>`).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
+  }
 }
 async function memConfirm(id) {
   try {
