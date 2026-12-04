@@ -277,6 +277,9 @@ async function onHello(msg) {
       if (!state.viewTopic[sid]) state.viewTopic[sid] = tid;
     }
   } catch { }
+  // Persist the resolved session immediately (not only on explicit switches) so
+  // the next visit restores whatever was active when the page was last closed.
+  try { if (state.currentSessionId) localStorage.setItem('ia.session', state.currentSessionId); } catch { }
   renderRouterSeg();
   renderWsSwitcher();
   renderApprovalDock();
