@@ -54,6 +54,11 @@ async function main(): Promise<void> {
       hub.broadcast({ type: "memory.changed", sessionId: event.sessionId });
       hub.broadcast({ type: "kb.changed", sessionId: event.sessionId });
     }
+    // A task topic is created when the task starts running — refresh the
+    // sidebar immediately instead of waiting for an unrelated topics.changed.
+    if (event.state === "running") {
+      hub.broadcast({ type: "topics.changed", sessionId: event.sessionId });
+    }
     // tasks.autoVerify: a finished task triggers a main-agent verification turn
     // in the parent topic (when the session is idle; otherwise the inbox
     // notice waits for the next natural turn). The revise loop stays bounded
