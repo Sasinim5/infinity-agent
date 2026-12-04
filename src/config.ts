@@ -80,9 +80,13 @@ export interface TasksConfig {
   allowWrite: boolean;
   /** Auto-start a main-agent verification turn when a task finishes (Web). */
   autoVerify: boolean;
-  /** Sub-agent model list. Empty = tasks follow the main model. The main agent
-      picks one per task via spawn_task's `model` arg; no pick = first entry. */
+  /** Sub-agent model list. Empty = tasks follow the main model (unless
+      modelsAuto). The main agent picks one per task via spawn_task's `model`
+      arg; no pick = first entry. */
   models: TaskModelEntry[];
+  /** When the list is empty, auto-derive fast-model candidates from connected
+      providers instead of following the main model. Default false. */
+  modelsAuto: boolean;
 }
 
 export interface SearchConfig {
@@ -241,6 +245,7 @@ const defaults: AgentConfig = {
     allowWrite: false,
     autoVerify: true,
     models: [],
+    modelsAuto: false,
   },
   search: {
     backend: "duckduckgo",
@@ -611,6 +616,10 @@ function mergeConfig(partial: unknown): AgentConfig {
           hint: typeof raw.hint === "string" && raw.hint.trim() ? raw.hint.trim() : undefined,
         }))
         .filter((entry) => entry.provider.length > 0 && entry.model.length > 0),
+      modelsAuto:
+        typeof tasksInput.modelsAuto === "boolean"
+          ? tasksInput.modelsAuto
+          : defaults.tasks.modelsAuto,
     },
     search: {
       backend:

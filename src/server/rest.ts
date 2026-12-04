@@ -1030,19 +1030,35 @@ export async function handleRest(
     }
     if (path === "/api/config/tasks" && method === "PUT") {
       const body = await readJsonBody(req);
-      if (typeof body?.allowWrite !== "boolean") {
-        return jsonError("allowWrite must be a boolean", 400);
+      const allowWrite =
+        typeof body?.allowWrite === "boolean" ? body.allowWrite : undefined;
+      const modelsAuto =
+        typeof body?.modelsAuto === "boolean" ? body.modelsAuto : undefined;
+      if (allowWrite === undefined && modelsAuto === undefined) {
+        return jsonError("allowWrite and/or modelsAuto (boolean) required", 400);
       }
-      const allowWrite = body.allowWrite;
       // TaskService holds a reference to ctx.config.tasks — new task runs pick
-      // the value up when their registry is built.
-      ctx.config.tasks.allowWrite = allowWrite;
+      // the values up when their registry/model resolution runs.
+      if (allowWrite !== undefined) {
+        ctx.config.tasks.allowWrite = allowWrite;
+      }
+      if (modelsAuto !== undefined) {
+        ctx.config.tasks.modelsAuto = modelsAuto;
+      }
       await patchConfigFile(ctx, (raw) => {
         const tasks = ensureObject(raw, "tasks");
-        tasks.allowWrite = allowWrite;
+        if (allowWrite !== undefined) {
+          tasks.allowWrite = allowWrite;
+        }
+        if (modelsAuto !== undefined) {
+          tasks.modelsAuto = modelsAuto;
+        }
       });
-      hub.broadcast({ type: "config.changed", keys: ["tasks"] });
-      return json({ allowWrite });
+      hub.broadcast({ type: "config.changed", keys: ["tasks", "tasksModels"] });
+      return json({
+        allowWrite: ctx.config.tasks.allowWrite,
+        modelsAuto: ctx.config.tasks.modelsAuto,
+      });
     }
     if (path === "/api/config/search/test" && method === "POST") {
       const body = await readJsonBody(req);

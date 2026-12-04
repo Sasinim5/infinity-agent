@@ -2025,9 +2025,11 @@ async function loadSubModels() {
 function renderSubModels() {
   const list = $('subModelList');
   if (!list) return;
-  const rows = (state.subModelsResolved || []).map((m, i) => `<div class="subm-row">
+  const rows = (state.subModelsResolved || []).map((m, i) => `<div class="subm-row"${m.source === 'auto' ? ' style="opacity:.7"' : ''}>
     <span class="spec">${esc(m.spec)}</span><span class="hint" title="${esc(m.label)}">${esc(m.label)}</span>
-    <button class="mini-btn" style="height:20px;font-size:10px" onclick="subModelRemove(${i})">✕</button>
+    ${m.source === 'auto'
+      ? `<span class="mono" style="font-size:10px;color:var(--t-3)">auto</span>`
+      : `<button class="mini-btn" style="height:20px;font-size:10px" onclick="subModelRemove(${i})">✕</button>`}
   </div>`);
   list.innerHTML = rows.join('') || `<div class="empty" style="padding:8px">${t('settings.subModelsEmpty')}</div>`;
 }
@@ -2082,6 +2084,8 @@ async function loadConfig() {
     if (crossWsChk && document.activeElement !== crossWsChk) crossWsChk.checked = pick(c, 'memory.crossWorkspace') === true;
     const taskWriteChk = $('taskWriteChk');
     if (taskWriteChk && document.activeElement !== taskWriteChk) taskWriteChk.checked = pick(c, 'tasks.allowWrite') === true;
+    const subModelAutoChk = $('subModelAutoChk');
+    if (subModelAutoChk && document.activeElement !== subModelAutoChk) subModelAutoChk.checked = pick(c, 'tasks.modelsAuto') === true;
     const proxyStatus = $('proxyStatus');
     if (proxyStatus) {
       const effective = pick(c, 'search.proxyURL');
@@ -2423,6 +2427,16 @@ function bind() {
       toast(t('toast.taskWriteSaved', { state: allowWrite ? t('toast.taskWriteOn') : t('toast.taskWriteOff') }));
     } catch (err) {
       e.target.checked = !allowWrite;
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
+  $('subModelAutoChk')?.addEventListener('change', async (e) => {
+    const modelsAuto = e.target.checked;
+    try {
+      await api('/api/config/tasks', { method: 'PUT', body: { modelsAuto } });
+      loadSubModels();
+    } catch (err) {
+      e.target.checked = !modelsAuto;
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });

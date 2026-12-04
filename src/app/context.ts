@@ -298,7 +298,7 @@ export interface AppContext {
   getCatalogSnapshot(): CatalogSnapshot | null;
   getProviderState(): Record<string, ResolvedProviderState>;
   /** Sub-agent model list with effective labels (user hint or auto-derived). */
-  getSubagentModels(): Array<{ spec: string; label: string }>;
+  getSubagentModels(): Array<{ spec: string; label: string; source: "config" | "auto" }>;
   getModel(): MainModel;
   getOrCreateRuntime(session: SessionRow): Promise<SessionRuntime>;
   /** TaskService callback: resolve the KbService owning a session (runtime registry, ad-hoc fallback). */
@@ -446,7 +446,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     meta?: { reasoning?: boolean; contextWindow?: number },
   ): string => {
     const parts: string[] = [];
-    if (/(flash|haiku|mini|highspeed|lite|air|nano)/i.test(modelId)) {
+    if (/(flash|haiku|highspeed|lite|air|nano|mini(?!max))/i.test(modelId)) {
       parts.push("fast/cheap");
     }
     if (meta?.reasoning) {
@@ -458,23 +458,56 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     return parts.length > 0 ? parts.join(", ") : "general";
   };
 
-  const getSubagentModels = (): Array<{ spec: string; label: string }> =>
-    config.tasks.models.map((entry) => {
-      const meta = providerState[entry.provider]?.models?.[entry.model];
-      return {
-        spec: `${entry.provider}/${entry.model}`,
-        label: entry.hint ?? deriveModelHint(entry.model, meta),
-      };
+  const getSubagentModels = (): Array<{ spec: string; label: string; source: "config" | "auto" }> => {
+    if (config.tasks.models.length > 0) {
+      return config.tasks.models.map((entry) => {
+        const meta = providerState[entry.provider]?.models?.[entry.model];
+        return {
+          spec: `${entry.provider}/${entry.model}`,
+          label: entry.hint ?? deriveModelHint(entry.model, meta),
+          source: "config" as const,
+        };
+      });
+    }
+    // Auto mode (modelsAuto=true, no config entries): derive a fast-model
+    // candidate per keyed provider so sub-agents get a sensible cheap default
+    // without any user setup. The main model's provider sorts first; providers
+    // with no fast-pattern model are skipped (never auto-pick expensive models).
+    if (!config.tasks.modelsAuto) {
+      return [];
+    }
+    const fastPattern = /(flash|haiku|highspeed|lite|air|nano|mini(?!max))/i;
+    const providerIds = Object.keys(providerState).sort((a, b) => {
+      if (a === mainSelection.provider) return -1;
+      if (b === mainSelection.provider) return 1;
+      return a.localeCompare(b);
     });
+    const out: Array<{ spec: string; label: string; source: "auto" }> = [];
+    for (const id of providerIds) {
+      if (out.length >= 4) break;
+      const provider = providerState[id];
+      if (!provider || (!provider.local && !credentials.resolveApiKey(id, provider.apiKeyEnv, provider.catalogApiKeyEnvs ?? []).apiKey)) {
+        continue;
+      }
+      const modelId = Object.keys(provider.models ?? {}).find((m) => fastPattern.test(m));
+      if (!modelId) continue;
+      const meta = provider.models?.[modelId];
+      out.push({
+        spec: `${id}/${modelId}`,
+        label: `${deriveModelHint(modelId, meta)} (auto)`,
+        source: "auto",
+      });
+    }
+    return out;
+  };
 
   const resolveTaskModel = (
     spec: string | null,
   ): { model: ModelPort; name: string; fallbackFrom: string | null } => {
-    const list = config.tasks.models;
-    // Only entries whose provider has a usable credential (saved key / OAuth
-    // subscription / env var / local) are eligible — mirroring /api/models.
-    const usable = (entry: { provider: string }): boolean => {
-      const provider = providerState[entry.provider];
+    // Effective candidates: explicit config when present, else auto-derived.
+    const effective = getSubagentModels();
+    const usable = (entryProvider: string): boolean => {
+      const provider = providerState[entryProvider];
       if (!provider) {
         return false;
       }
@@ -489,11 +522,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         ).apiKey !== null
       );
     };
-    const pick = (entry: { provider: string; model: string }) => {
+    const pick = (spec: string) => {
+      const slash = spec.indexOf("/");
       const created = createModel(
         "aux",
         config,
-        { provider: entry.provider, model: entry.model },
+        { provider: spec.slice(0, slash), model: spec.slice(slash + 1) },
         modelRuntime,
       );
       return {
@@ -502,10 +536,10 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       };
     };
     if (spec) {
-      const entry = list.find((e) => `${e.provider}/${e.model}` === spec);
-      if (entry && usable(entry)) {
+      const entry = effective.find((e) => e.spec === spec);
+      if (entry && usable(entry.spec.slice(0, entry.spec.indexOf("/")))) {
         try {
-          return { ...pick(entry), fallbackFrom: null };
+          return { ...pick(entry.spec), fallbackFrom: null };
         } catch {
           // requested entry failed to build → main model fallback
         }
@@ -516,10 +550,10 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         fallbackFrom: spec,
       };
     }
-    const firstUsable = list.find((entry) => usable(entry));
+    const firstUsable = effective.find((e) => usable(e.spec.slice(0, e.spec.indexOf("/"))));
     if (firstUsable) {
       try {
-        return { ...pick(firstUsable), fallbackFrom: null };
+        return { ...pick(firstUsable.spec), fallbackFrom: null };
       } catch {
         // fall through to main model
       }
