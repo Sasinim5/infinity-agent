@@ -1495,7 +1495,7 @@ function renderProviders() {
       </div>` : '';
     const form = (p.source === 'missing' || p.source === 'saved') ? `
       <div class="pvd-form" id="pvf-${p.provider}" style="display:${pvFormFor === p.provider ? 'flex' : 'none'}">
-        <input id="pvk-${p.provider}" placeholder="${t('settings.pasteKeyPh')}" autocomplete="off">
+        <input id="pvk-${p.provider}" type="password" placeholder="${t('settings.pasteKeyPh')}" autocomplete="off">
         <input id="pvl-${p.provider}" placeholder="${t('keys.labelPh')}" autocomplete="off" style="max-width:110px">
         <button class="mini-btn primary" onclick="pvSaveKey('${p.provider}')">${t('ws.save')}</button>
         <button class="mini-btn" onclick="pvHideForm()">${t('ws.cancel')}</button>

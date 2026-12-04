@@ -2,6 +2,8 @@ const REDACTION_PATTERNS: RegExp[] = [
   /\bsk-[a-zA-Z0-9]{16,}\b/g,
   /\bghp_[A-Za-z0-9]{20,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bya29\.[A-Za-z0-9._-]{20,}\b/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g,
   /\b(api[_-]?key)\s*=\s*([^\s"'`;]{6,})/gi,
   /\b(password|passwd|pwd)\s*=\s*([^\s"'`;]{4,})/gi,
   /\bBearer\s+[A-Za-z0-9._\-~+/]+=*\b/g,
