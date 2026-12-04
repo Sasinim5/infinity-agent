@@ -117,6 +117,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 
 ### Memory behavior
 - One SQLite memory shared across topics/sessions. Conversation chunks are **isolated per workspace (cwd) by default** — `memory.crossWorkspace` (Settings → General) opts into a single cross-workspace pool; facts follow scope (`user` global / `project` per-cwd / `topic`).
+- **Relevance floor**: `memory.injectMinScoreRatio` / `kb.injectMinScoreRatio` (default 0.2) drop injected items scoring below 20% of the top hit — cuts weak-match tail noise (the top item always survives; 0 disables).
 - Body = verbatim exchange chunks; plus light facts (`correction`/`preference`/`decision`/`fact`).
 - Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, or phrases like `就这样定了` / `decided`.
 - Conflict reminders appear at the end of answers only when real conflicts exist; secrets are redacted before persistence.

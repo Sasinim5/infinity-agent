@@ -765,9 +765,16 @@ export class MemoryService {
     });
 
     const merged = [...normalizedChunks, ...normalizedFacts].sort((a, b) => b.score - a.score);
+    // Relative relevance floor: drop tail items scoring below topScore × ratio
+    // (0 disables). Weak matches waste budget and tempt the model to overuse them.
+    const topScore = merged[0]?.score ?? 0;
+    const minScore = this.config.injectMinScoreRatio > 0 ? topScore * this.config.injectMinScoreRatio : 0;
     const items: MemoryItem[] = [];
     let usedTokens = 0;
     for (const row of merged) {
+      if (minScore > 0 && row.score < minScore) {
+        break; // sorted desc — everything after is below the floor too
+      }
       const estimate = estimateTokens(row.text);
       if (usedTokens + estimate > this.config.injectTokenBudget) {
         continue;

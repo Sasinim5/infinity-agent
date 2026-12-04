@@ -718,11 +718,17 @@ NON-GOALS:
     } catch {
       // proactive evaluation must never break injection
     }
-    const hits = this.searchInternal({
+    const rawHits = this.searchInternal({
       query: input.query,
       limit: 16,
       topicId: input.topicId,
     });
+    // Relative relevance floor (same semantics as memory injection): drop hits
+    // scoring below topScore × ratio. 0 disables.
+    const topScore = rawHits[0]?.score ?? 0;
+    const minScore =
+      this.config.injectMinScoreRatio > 0 ? topScore * this.config.injectMinScoreRatio : 0;
+    const hits = minScore > 0 ? rawHits.filter((hit) => hit.score >= minScore) : rawHits;
     if (hits.length === 0) {
       return { block: "", count: 0, tokenEstimate: 0 };
     }

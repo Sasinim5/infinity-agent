@@ -61,6 +61,9 @@ export interface MemoryConfig {
   /** Share conversation chunks across workspaces (cwds). Default false: injected
       memory stays within the current workspace; user-scope facts remain global. */
   crossWorkspace: boolean;
+  /** Relative relevance floor for injection: items scoring below
+      topScore × ratio are dropped. 0 disables (keep everything). Default 0.2. */
+  injectMinScoreRatio: number;
   compaction: MemoryCompactionConfig;
 }
 
@@ -68,6 +71,8 @@ export interface KbConfig {
   injectTokenBudget: number;
   /** High-confidence interest signals auto-start domain build tasks (§20 v2). */
   autoBuild: boolean;
+  /** Relative relevance floor for KB injection (same semantics as memory's). */
+  injectMinScoreRatio: number;
 }
 
 export interface TaskModelEntry {
@@ -234,6 +239,7 @@ const defaults: AgentConfig = {
   memory: {
     injectTokenBudget: 4000,
     crossWorkspace: false,
+    injectMinScoreRatio: 0.2,
     compaction: {
       enabled: true,
       contextBudgetTokens: 24000,
@@ -244,6 +250,7 @@ const defaults: AgentConfig = {
   kb: {
     injectTokenBudget: 2500,
     autoBuild: true,
+    injectMinScoreRatio: 0.2,
   },
   tasks: {
     maxConcurrent: 1,
@@ -576,6 +583,12 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof memoryInput.crossWorkspace === "boolean"
           ? memoryInput.crossWorkspace
           : defaults.memory.crossWorkspace,
+      injectMinScoreRatio:
+        typeof memoryInput.injectMinScoreRatio === "number" &&
+        memoryInput.injectMinScoreRatio >= 0 &&
+        memoryInput.injectMinScoreRatio < 1
+          ? memoryInput.injectMinScoreRatio
+          : defaults.memory.injectMinScoreRatio,
       compaction: {
         enabled:
           typeof memoryCompactionInput.enabled === "boolean"
@@ -608,6 +621,12 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof kbInput.autoBuild === "boolean"
           ? kbInput.autoBuild
           : defaults.kb.autoBuild,
+      injectMinScoreRatio:
+        typeof kbInput.injectMinScoreRatio === "number" &&
+        kbInput.injectMinScoreRatio >= 0 &&
+        kbInput.injectMinScoreRatio < 1
+          ? kbInput.injectMinScoreRatio
+          : defaults.kb.injectMinScoreRatio,
     },
     tasks: {
       maxConcurrent:

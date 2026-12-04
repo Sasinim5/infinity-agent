@@ -52,6 +52,7 @@
   "memory": {
     "injectTokenBudget": 4000,
     "crossWorkspace": false,
+    "injectMinScoreRatio": 0.2,
     "compaction": {
       "enabled": true,
       "contextBudgetTokens": 24000,
@@ -77,7 +78,8 @@
     ]
   },
   "kb": {
-    "injectTokenBudget": 2500
+    "injectTokenBudget": 2500,
+    "injectMinScoreRatio": 0.2
   },
   "tasks": {
     "maxConcurrent": 1,
