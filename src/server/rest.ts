@@ -1101,6 +1101,20 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["agent"] });
       return json({ streakWarn: nextWarn, streakBlock: nextBlock });
     }
+    if (path === "/api/config/tools" && method === "PUT") {
+      const body = await readJsonBody(req);
+      if (typeof body?.autoApproveAll !== "boolean") {
+        return jsonError("autoApproveAll must be a boolean", 400);
+      }
+      const autoApproveAll = body.autoApproveAll;
+      ctx.config.tools.autoApproveAll = autoApproveAll;
+      await patchConfigFile(ctx, (raw) => {
+        const tools = ensureObject(raw, "tools");
+        tools.autoApproveAll = autoApproveAll;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["tools"] });
+      return json({ autoApproveAll });
+    }
     if (path === "/api/config/search/test" && method === "POST") {
       const body = await readJsonBody(req);
       // Test the candidate proxy from the form when given, else the current one.

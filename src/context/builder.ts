@@ -87,6 +87,9 @@ export function buildMainContext(input: {
   sessionId: string;
   topic: TopicRow;
   userMessage: string;
+  /** Message ids to exclude from the history window (e.g. the just-persisted
+      current user message, which is appended separately as the final message). */
+  excludeMessageIds?: number[];
   config: ContextConfig;
   tools: ChatToolDefinition[];
   cwd: string;
@@ -160,6 +163,7 @@ export function buildMainContext(input: {
   const history = store.getRecentTopicMessagesWithinBudget(
     topic.id,
     config.historyTokenBudget,
+    input.excludeMessageIds,
   );
   for (const msg of history) {
     messages.push({

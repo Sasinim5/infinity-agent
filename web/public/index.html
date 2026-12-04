@@ -1572,6 +1572,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </label>
         <p class="st-note" data-i18n="settings.taskWriteNote">Off (default): tasks are read-only and get no MCP tools. On: tasks can edit files and use MCP tools; in MCP-enforced workspaces their writes are forced through the MCP server. Persists to config.json.</p>
 
+        <div class="st-label" data-i18n="settings.autoApprove">Tool approvals</div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="autoApproveChk"> <span data-i18n="settings.autoApproveLabel">Auto-approve all tools (no permission prompts)</span>
+        </label>
+        <p class="st-note" data-i18n="settings.autoApproveNote">On (default): every tool runs without prompting. Off: write/shell/MCP tools ask for approval each time; read-only tools stay auto-approved. Applies live. Persists to config.json.</p>
+
         <div class="st-label" data-i18n="settings.streak">Tool failure streak breaker</div>
         <div style="display:flex;gap:8px;align-items:center;font-size:12px">
           <span data-i18n="settings.streakWarn">warn at</span>

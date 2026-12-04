@@ -76,6 +76,9 @@ export interface ToolRegistryOptions {
   denyPermissionPrompts?: boolean;
   /** MCP servers: their tools are registered as mcp__<server>__<tool>. */
   mcpManager?: McpManager;
+  /** Dynamic approve-all switch (Settings → General); evaluated per call so
+      toggling applies live to already-built registries. */
+  autoApproveAll?: () => boolean;
   /** Treat mcp__* tools as auto-approved (used by write-capable task registries,
       where edit_file/shell are auto-approved already). */
   autoApproveMcp?: boolean;
@@ -264,6 +267,7 @@ export class ToolRegistry {
   private readonly allowedTools: Set<string> | null;
   private readonly denyPermissionPrompts: boolean;
   private readonly mcpManager?: McpManager;
+  private readonly autoApproveAllFn?: () => boolean;
   private readonly autoApproveMcp: boolean;
   private readonly mcpToolNames = new Set<string>();
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
@@ -292,6 +296,7 @@ export class ToolRegistry {
       : null;
     this.denyPermissionPrompts = options.denyPermissionPrompts === true;
     this.mcpManager = options.mcpManager;
+    this.autoApproveAllFn = options.autoApproveAll;
     this.autoApproveMcp = options.autoApproveMcp === true;
     this.onSnapshotFile = options.onSnapshotFile;
     this.webClient = new WebClient({
@@ -387,12 +392,16 @@ export class ToolRegistry {
    * "auto" = auto-approved (or no permission needed), "always" = previously
    * session-approved, "once" = will require a one-off confirmation.
    */
+  private isApproveAll(): boolean {
+    return this.approveAll || this.autoApproveAllFn?.() === true;
+  }
+
   approvalBadge(toolName: string, args: JsonRecord): "auto" | "always" | "once" {
     const tool = this.tools.get(toolName);
     if (
       !tool ||
       !tool.requiresPermission ||
-      this.approveAll ||
+      this.isApproveAll() ||
       this.autoApproved.has(toolName) ||
       (this.autoApproveMcp && toolName.startsWith("mcp__"))
     ) {
@@ -595,7 +604,7 @@ export class ToolRegistry {
     const sessionKey = approvalKey(request.name, parsedArgs);
     if (
       tool.requiresPermission &&
-      !this.approveAll &&
+      !this.isApproveAll() &&
       !this.autoApproved.has(request.name) &&
       !(this.autoApproveMcp && request.name.startsWith("mcp__")) &&
       !this.sessionApproved.has(sessionKey)

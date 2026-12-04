@@ -462,6 +462,7 @@ export class TaskService {
       sessionId: task.session_id,
       topic,
       userMessage: contextUserMessage,
+      excludeMessageIds: [userMessageId],
       config: {
         historyTokenBudget: 8000,
         globalTail: false,
@@ -557,10 +558,15 @@ export class TaskService {
         return;
       }
       resultText = `task failed: ${error instanceof Error ? error.message : String(error)}`;
-      this.store.db
-        .query("UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3")
+      const failedTransition = this.store.db
+        .query(
+          "UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+        )
         .run(resultText, nowIso(), task.id);
       this.running.delete(task.id);
+      if (failedTransition.changes === 0) {
+        return; // cancelled while finishing — cancellation wins
+      }
       this.onTaskEvent?.({
         sessionId: task.session_id,
         taskId: task.id,
@@ -591,9 +597,18 @@ export class TaskService {
     });
     // Replace the contract-truncation topic title with a result-based one.
     this.refineTaskTitle?.(topic.id, task.prompt, resultText);
-    this.store.db
-      .query("UPDATE tasks SET status = 'pending_review', result = ?1, updated_at = ?2 WHERE id = ?3")
+    // Cancel race guard: if the user cancelled while the loop was finishing,
+    // status is already 'cancelled' — the conditional UPDATE hits 0 rows and
+    // the cancelled state (and skipped verification) wins.
+    const transitioned = this.store.db
+      .query(
+        "UPDATE tasks SET status = 'pending_review', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+      )
       .run(resultText, nowIso(), task.id);
+    if (transitioned.changes === 0) {
+      this.running.delete(task.id);
+      return;
+    }
     this.store.addInboxMessage({
       targetTopicId: task.parent_topic_id,
       sender: "task-runner",

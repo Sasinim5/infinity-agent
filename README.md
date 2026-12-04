@@ -150,7 +150,8 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - Before `edit_file` / `write_file`, original content is snapshotted per turn; `/undo` restores all files changed in the last user turn of the current topic (with confirmation).
 
 ### Tool permissions
-- Default auto-approve: read/search/memory/todo tools; `tools.autoApprove` lists exceptions (`"*"` approves everything).
+- **Approve-all mode is ON by default** (Settings → General → "Auto-approve all tools"): every tool runs without prompting. Turn it off to require manual approval for write/shell/MCP tools — read-only tools (read/search/memory/todo) stay auto-approved either way.
+- `tools.autoApprove` lists extra always-allowed tool names (`"*"` = legacy approve-everything escape hatch).
 - Others prompt with full args: `Allow <tool> <summary>? [y]es/[n]o/[a]lways this session`.
 - Tools: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`, `kb_*`, `spawn_task`, `task_verify`, `send_to`, `model_note_save`, plus dynamic `mcp__<server>__<tool>` for every connected MCP server.
 

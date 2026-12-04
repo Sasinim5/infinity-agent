@@ -200,6 +200,7 @@ export class SessionRuntime {
       memoryService,
       kbService,
       mcpManager: this.ctx.mcpManager,
+      autoApproveAll: () => config.tools.autoApproveAll,
       subagentModels: () => this.ctx.getSubagentModels(),
       onModelNoteSave: (spec, note) => {
         this.ctx.store.upsertModelNote(spec, note, "research");

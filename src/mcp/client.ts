@@ -27,6 +27,52 @@ interface JsonRpcMessage {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/**
+ * Env passed to stdio MCP servers: a minimal base (process/node/proxy vars)
+ * plus explicit config entries — NOT the full process.env, so third-party
+ * server code can't read provider API keys (mirrors the shell tool's stance).
+ */
+const MCP_BASE_ENV_KEYS = [
+  "PATH",
+  "PATHEXT",
+  "COMSPEC",
+  "OS",
+  "SystemRoot",
+  "SystemDrive",
+  "ProgramData",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "HOME",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "NUMBER_OF_PROCESSORS",
+  "SHELL",
+  "LANG",
+  "TERM",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+];
+
+export function buildMcpChildEnv(
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of MCP_BASE_ENV_KEYS) {
+    const value = process.env[key];
+    if (typeof value === "string") {
+      env[key] = value;
+    }
+  }
+  return { ...env, ...(extra ?? {}) };
+}
+
 export interface McpTransport {
   request(method: string, params: unknown, timeoutMs: number): Promise<unknown>;
   notify(method: string, params?: unknown): Promise<void>;
@@ -50,7 +96,7 @@ class StdioTransport implements McpTransport {
   constructor(config: McpServerConfig) {
     const [cmd, ...args] = config.command ?? [];
     this.child = spawn(cmd, args, {
-      env: { ...process.env, ...(config.env ?? {}) },
+      env: buildMcpChildEnv(config.env),
       cwd: config.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,

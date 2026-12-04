@@ -2120,6 +2120,8 @@ async function loadConfig() {
     if (crossWsChk && document.activeElement !== crossWsChk) crossWsChk.checked = pick(c, 'memory.crossWorkspace') === true;
     const taskWriteChk = $('taskWriteChk');
     if (taskWriteChk && document.activeElement !== taskWriteChk) taskWriteChk.checked = pick(c, 'tasks.allowWrite') === true;
+    const autoApproveChk = $('autoApproveChk');
+    if (autoApproveChk && document.activeElement !== autoApproveChk) autoApproveChk.checked = pick(c, 'tools.autoApproveAll') !== false;
     const subModelAutoChk = $('subModelAutoChk');
     if (subModelAutoChk && document.activeElement !== subModelAutoChk) subModelAutoChk.checked = pick(c, 'tasks.modelsAuto') === true;
     const streakWarnInput = $('streakWarnInput');
@@ -2467,6 +2469,16 @@ function bind() {
       toast(t('toast.taskWriteSaved', { state: allowWrite ? t('toast.taskWriteOn') : t('toast.taskWriteOff') }));
     } catch (err) {
       e.target.checked = !allowWrite;
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
+  $('autoApproveChk')?.addEventListener('change', async (e) => {
+    const autoApproveAll = e.target.checked;
+    try {
+      await api('/api/config/tools', { method: 'PUT', body: { autoApproveAll } });
+      toast(t('toast.autoApproveSaved', { state: autoApproveAll ? t('toast.autoApproveOn') : t('toast.autoApproveOff') }));
+    } catch (err) {
+      e.target.checked = !autoApproveAll;
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });

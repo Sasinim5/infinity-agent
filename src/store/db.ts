@@ -791,15 +791,20 @@ ORDER BY t.last_active_at DESC
   getRecentTopicMessagesWithinBudget(
     topicId: string,
     tokenBudget: number,
+    excludeIds?: number[],
   ): MessageRow[] {
     const rows = this.db
       .query(
         "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 ORDER BY id DESC LIMIT 240",
       )
       .all(topicId) as MessageRow[];
+    const excluded = new Set(excludeIds ?? []);
     const selected: MessageRow[] = [];
     let used = 0;
     for (const row of rows) {
+      if (excluded.has(row.id)) {
+        continue;
+      }
       if (used + row.token_estimate > tokenBudget) {
         break;
       }

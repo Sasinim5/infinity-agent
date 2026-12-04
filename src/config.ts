@@ -114,6 +114,10 @@ export interface ToolsConfig {
   maxOutputChars: number;
   allowOutsideCwd: boolean;
   autoApprove: string[];
+  /** Approve every tool without prompting (Settings → General). Default true
+      (the historical behavior); turn off to require manual approval for
+      write/shell/MCP tools — read-only tools stay auto-approved. */
+  autoApproveAll: boolean;
   /** Extra directories readable (read/list/glob/grep only) outside cwd. */
   readOnlyPaths: string[];
 }
@@ -274,7 +278,10 @@ const defaults: AgentConfig = {
   tools: {
     maxOutputChars: 12000,
     allowOutsideCwd: false,
-    autoApprove: ["*"],
+    // Approve-all is governed by autoApproveAll (Settings → General); the list
+    // stays for explicit per-tool exceptions ("*" remains a legacy escape hatch).
+    autoApprove: [],
+    autoApproveAll: true,
     readOnlyPaths: [],
   },
   web: {
@@ -713,6 +720,10 @@ function mergeConfig(partial: unknown): AgentConfig {
       autoApprove: Array.isArray(toolsInput.autoApprove)
         ? toolsInput.autoApprove.filter((v): v is string => typeof v === "string")
         : defaults.tools.autoApprove,
+      autoApproveAll:
+        typeof toolsInput.autoApproveAll === "boolean"
+          ? toolsInput.autoApproveAll
+          : defaults.tools.autoApproveAll,
       readOnlyPaths: Array.isArray(toolsInput.readOnlyPaths)
         ? toolsInput.readOnlyPaths
             .filter((v): v is string => typeof v === "string" && v.trim().length > 0)

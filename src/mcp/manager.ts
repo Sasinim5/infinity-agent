@@ -168,7 +168,14 @@ export class McpManager {
     workspaceCwd: string,
     filePath?: string,
   ): { server: string; extensions: string[] | null } | null {
-    const normalize = (p: string) => p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    // Windows paths are case-insensitive with "\" separators; POSIX paths are
+    // case-sensitive with "/". Normalize per-platform, not Windows-only.
+    const isWin = process.platform === "win32";
+    const normalize = (p: string): string => {
+      const sep = isWin ? p.replace(/\//g, "\\") : p;
+      const trimmed = sep.replace(isWin ? /\\+$/ : /\/+$/, "");
+      return isWin ? trimmed.toLowerCase() : trimmed;
+    };
     const cwdNorm = normalize(workspaceCwd);
     for (const entry of this.servers.values()) {
       if (entry.state.status !== "connected") {
