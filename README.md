@@ -63,7 +63,7 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
 
 ## Status
 
-Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Next on the roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI.
+Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI, and a **generic MCP client** — today the only MCP usage is the built-in Context7 search fallback; plugging arbitrary MCP servers in as agent tools is not implemented yet.
 
 ---
 
