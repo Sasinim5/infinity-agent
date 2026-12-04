@@ -22,7 +22,7 @@ import {
 } from "../model/catalog";
 import { Router } from "../router/router";
 import { openStore, type SessionRow, type TopicRow } from "../store/db";
-import { detectWindowsSystemProxy } from "../util/sysproxy";
+import { detectSystemProxy } from "../util/sysproxy";
 import { loadRuntimeState, saveRuntimeState } from "../util/runtimeState";
 import { TopicService } from "../topics/topics";
 import { MemoryService, type LastInjectionDebug } from "../memory/service";
@@ -273,7 +273,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     ? "config"
     : null;
   if (!config.search.proxyURL && config.search.proxyAutoDetect) {
-    const detected = detectWindowsSystemProxy();
+    const detected = detectSystemProxy();
     if (detected) {
       config.search.proxyURL = detected;
       searchProxySource = "system";

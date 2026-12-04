@@ -26,7 +26,13 @@ Most agents forget between sessions and only know what the model was trained on.
 web.bat
 ```
 
-It auto-creates `config.json` from the example, frees the port, starts the server and opens the browser at `http://127.0.0.1:8788`. Then in the UI: **Settings → Providers & API Keys** → paste an API key (or use *Login with GitHub / ChatGPT / Google*) → pick a model in the top bar → chat. No CLI, no manual config editing, no `bun install` (zero runtime dependencies).
+**For users (macOS / Linux)**:
+
+```bash
+./web.sh        # or: bash web.sh
+```
+
+Both launchers auto-create `config.json` from the example, free the port, start the server and open the browser at `http://127.0.0.1:8788`. Then in the UI: **Settings → Providers & API Keys** → paste an API key (or use *Login with GitHub / ChatGPT / Google*) → pick a model in the top bar → chat. No CLI, no manual config editing, no `bun install` (zero runtime dependencies). The system proxy is auto-detected on Windows (registry), macOS (`scutil`) and via `http(s)_proxy` env vars.
 
 **For developers**:
 

@@ -55,3 +55,71 @@ export function detectWindowsSystemProxy(): string | null {
   }
   return /^https?:\/\//i.test(address) ? address : `http://${address}`;
 }
+
+/** Reads the macOS system proxy via `scutil --proxy` (HTTPS → HTTP → SOCKS). */
+function detectMacSystemProxy(): string | null {
+  if (process.platform !== "darwin") {
+    return null;
+  }
+  let out: string;
+  try {
+    out = execFileSync("scutil", ["--proxy"], {
+      encoding: "utf8",
+      timeout: 3000,
+    });
+  } catch {
+    return null;
+  }
+  const get = (key: string): string | null => {
+    const match = out.match(new RegExp(`${key}\\s*:\\s*(.+)`));
+    return match ? match[1].trim() : null;
+  };
+  const pick = (enableKey: string, hostKey: string, portKey: string): string | null => {
+    if (get(enableKey) !== "1") {
+      return null;
+    }
+    const host = get(hostKey);
+    const port = get(portKey);
+    return host && port ? `${host}:${port}` : null;
+  };
+  const https = pick("HTTPSEnable", "HTTPSProxy", "HTTPSPort");
+  if (https) {
+    return `http://${https}`;
+  }
+  const http = pick("HTTPEnable", "HTTPProxy", "HTTPPort");
+  if (http) {
+    return `http://${http}`;
+  }
+  const socks = pick("SOCKSEnable", "SOCKSProxy", "SOCKSPort");
+  // socks5h: remote DNS resolution — required for blocked networks.
+  return socks ? `socks5h://${socks}` : null;
+}
+
+/** Falls back to the standard proxy environment variables. */
+function detectEnvProxy(): string | null {
+  for (const name of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]) {
+    const value = process.env[name];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Cross-platform system proxy detection: Windows registry, macOS scutil,
+ * then proxy environment variables. Never throws.
+ */
+export function detectSystemProxy(): string | null {
+  try {
+    if (process.platform === "win32") {
+      return detectWindowsSystemProxy() ?? detectEnvProxy();
+    }
+    if (process.platform === "darwin") {
+      return detectMacSystemProxy() ?? detectEnvProxy();
+    }
+    return detectEnvProxy();
+  } catch {
+    return null;
+  }
+}

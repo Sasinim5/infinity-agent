@@ -7,7 +7,7 @@ import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
-import { detectWindowsSystemProxy } from "../util/sysproxy";
+import { detectSystemProxy } from "../util/sysproxy";
 import {
   getOAuthFlowStatus,
   serializeOAuthCredential,
@@ -992,7 +992,7 @@ export async function handleRest(
       // system proxy immediately (same behavior as startup).
       let effectiveProxy = proxyURL;
       if (!effectiveProxy && proxyAutoDetect) {
-        effectiveProxy = detectWindowsSystemProxy();
+        effectiveProxy = detectSystemProxy();
       }
       ctx.config.search.proxyURL = effectiveProxy;
       ctx.config.search.proxyAutoDetect = proxyAutoDetect;
