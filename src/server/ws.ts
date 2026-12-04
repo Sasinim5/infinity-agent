@@ -5,7 +5,7 @@ import type { TopicRow, SessionRow } from "../store/db";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
-import { sessionSummaries } from "./rest";
+import { sessionSummaries, parseMessageMeta } from "./rest";
 
 type Socket = ServerWebSocket<WsData>;
 
@@ -451,6 +451,11 @@ async function runTurn(
       turnId,
       topicId: topic?.id ?? null,
       messageId: lastAssistant?.id ?? null,
+      /* persisted per-turn meta: the live view re-renders its final state from
+         this (same source as history) so live and refreshed views never diverge */
+      meta: parseMessageMeta(lastAssistant?.meta_json ?? null),
+      tokenEstimate: lastAssistant?.token_estimate ?? null,
+      createdAt: lastAssistant?.created_at ?? null,
       status: {
         model: ctx.currentMainModel,
         mem: memoryItemCount,

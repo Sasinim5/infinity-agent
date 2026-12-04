@@ -10,17 +10,26 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 /** minimal markdown-ish: escape + `code` spans; newlines preserved by CSS pre-wrap */
 const md = (s) => esc(s).replace(/`([^`\n]+)`/g, '<code>$1</code>');
-const timeOf = (ts) => {
+const parseTs = (ts) => {
   const s = String(ts || '');
-  const m = s.match(/(\d{2}:\d{2}:\d{2})/);
-  return m ? m[1] : s;
+  if (!s) return null;
+  const d = new Date(s.includes('T') ? s : s.replace(' ', 'T'));
+  return isNaN(d) ? null : d;
+};
+const pad2 = (n) => String(n).padStart(2, '0');
+/* created_at is UTC ISO — always render in local time, never substring the raw string */
+const timeOf = (ts) => {
+  const d = parseTs(ts);
+  if (!d) { const m = String(ts || '').match(/(\d{2}:\d{2}:\d{2})/); return m ? m[1] : String(ts || ''); }
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 };
 const dayOf = (ts) => {
-  const s = String(ts || '');
-  const d = new Date(s.replace(' ', 'T'));
-  if (isNaN(d)) return s.slice(0, 10);
+  const d = parseTs(ts);
+  if (!d) return String(ts || '').slice(0, 10);
   const now = new Date();
-  return d.toDateString() === now.toDateString() ? timeOf(s).slice(0, 5) : s.slice(5, 10);
+  return d.toDateString() === now.toDateString()
+    ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+    : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 };
 
 let toastTimer;
@@ -673,13 +682,13 @@ function newTurnState(sessionId, turnId, topicId, userText) {
   if (userText) {
     const u = document.createElement('div');
     u.className = 'msg user';
-    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(userText)}</div></div><div class="route-slot"></div></div>`;
+    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(userText)}</div></div><div class="route-slot"></div><div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(new Date().toISOString()))}</time></div></div>`;
     root.appendChild(u);
   }
   const a = document.createElement('div');
   a.className = 'msg assistant';
   a.innerHTML = `<div class="avatar">∞</div><div class="msg-body">
-    <div class="msg-head"><span class="who">${esc(currentModelLabel())}</span><span class="thinking"><i></i><i></i><i></i></span></div>
+    <div class="msg-head"><span class="who">${esc(currentModelLabel())}</span><time class="live-ts"></time><span class="thinking"><i></i><i></i><i></i></span></div>
     <div class="route-slot"></div><div class="inject-slot"></div><div class="reason-slot"></div>
     <div class="blocks"></div><div class="status-slot"></div>
   </div>`;
@@ -894,10 +903,27 @@ function onTurnEnd(msg) {
     const cur = ts.root.querySelector('.cursor'); if (cur) cur.remove();
     if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
     const st = msg.status || {};
+    const meta = msg.meta || null;
+    /* Re-render the final turn from the persisted per-turn meta — the same
+       source history uses — so live and refreshed views never diverge
+       (injection panel incl. KB items, ≈tok status line, model label, time). */
+    if (meta && meta.injected) {
+      ts.injectSlot.innerHTML = `<details class="inject"><summary><span class="chev">▶</span>
+        <span>${t('inject.title')}</span><span class="n">${meta.injected.count} · ${meta.injected.tokens} tok</span></summary>
+        <div class="inject-body">${(meta.injected.items || []).map((it) => `<div class="inj-item"><span class="kind ${esc(it.kind)}">${esc(it.kind)}</span><span class="lbl">${esc(it.label)}</span></div>`).join('')}</div>
+      </details>`;
+    }
+    if (meta && meta.model) {
+      const whoEl = ts.assistantEl.querySelector('.who');
+      if (whoEl) whoEl.textContent = (state.modelDisplay && state.modelDisplay[meta.model]) || meta.model;
+    }
+    const timeEl = ts.assistantEl.querySelector('.live-ts');
+    if (timeEl && msg.createdAt) timeEl.textContent = timeOf(msg.createdAt);
     // known server behavior: status.compacted is always null → read statusLine text
     const compacted = st.statusLine && /compacted/i.test(st.statusLine);
+    const firstBit = typeof msg.tokenEstimate === 'number' ? `≈ ${msg.tokenEstimate} tok` : (st.model || '');
     ts.statusSlot.innerHTML = `<div class="status-line" title="${esc(st.statusLine || '')}">
-      <span class="sl">${esc(st.model || '')}</span><span class="sep">·</span>
+      <span class="sl">${esc(firstBit)}</span><span class="sep">·</span>
       <span class="sl mem">${t('topbar.mem')} ${st.mem ?? 0}</span><span class="sep">·</span>
       <span class="sl conflict">${t('topbar.conflict')} ${st.conflictCheck ?? 0}</span>
       ${compacted ? `<span class="sep">·</span><span class="sl compacted">${t('status.compacted')}</span>` : ''}

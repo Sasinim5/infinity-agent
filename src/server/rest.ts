@@ -38,7 +38,7 @@ function jsonError(message: string, status: number, code?: string): Response {
   return json({ error: message, ...(code ? { code } : {}) }, status);
 }
 
-function parseMessageMeta(metaJson: string | null): Record<string, unknown> | null {
+export function parseMessageMeta(metaJson: string | null): Record<string, unknown> | null {
   if (!metaJson) {
     return null;
   }
