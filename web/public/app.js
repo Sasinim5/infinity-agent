@@ -634,13 +634,29 @@ function renderMessage(m) {
     </div></div>`;
   }
   if (m.role === 'assistant') {
+    /* per-turn meta (new messages; null on old ones): real model, injected
+       context panel, mem/conflict status — same visuals as the live turn */
+    const meta = m.meta || null;
+    const who = meta && meta.model
+      ? ((state.modelDisplay && state.modelDisplay[meta.model]) || meta.model)
+      : currentModelLabel();
+    const inject = meta && meta.injected
+      ? `<details class="inject"><summary><span class="chev">▶</span>
+          <span>${t('inject.title')}</span><span class="n">${meta.injected.count} · ${meta.injected.tokens} tok</span></summary>
+          <div class="inject-body">${(meta.injected.items || []).map((it) => `<div class="inj-item"><span class="kind ${esc(it.kind)}">${esc(it.kind)}</span><span class="lbl">${esc(it.label)}</span></div>`).join('')}</div>
+        </details>` : '';
     const tools = (m.toolEvents && m.toolEvents.length) ? histToolGroupHtml(m.toolEvents) : '';
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
+    const statusLine = meta
+      ? `<div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span><span class="sep">·</span>
+          <span class="sl mem">${t('topbar.mem')} ${meta.mem ?? 0}</span><span class="sep">·</span>
+          <span class="sl conflict">${t('topbar.conflict')} ${meta.conflictCheck ?? 0}</span></div>`
+      : `<div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>`;
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
-      <div class="msg-head"><span class="who">${esc(currentModelLabel())}</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
-      ${reasoning}<div class="md">${md(m.content)}</div>${tools}
-      <div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>
+      <div class="msg-head"><span class="who">${esc(who)}</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
+      ${inject}${reasoning}<div class="md">${md(m.content)}</div>${tools}
+      ${statusLine}
     </div></div>`;
   }
   return `<div class="msg"><div class="avatar" style="background:var(--bg-3);color:var(--t-3)">·</div><div class="msg-body"><div class="md" style="color:var(--t-3);font-size:12px">${md(m.content)}</div></div></div>`;
