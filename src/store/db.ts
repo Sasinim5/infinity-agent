@@ -1066,5 +1066,17 @@ export async function openStore(dataDir: string): Promise<AgentStore> {
   const db = new Database(dbPath, { create: true });
   db.exec(SCHEMA_SQL);
   applyMigrations(db);
+  // Keep the WAL small and the DB hot-copyable: checkpoint on startup and
+  // periodically (TRUNCATE folds WAL content back into the main db file).
+  const checkpoint = (): void => {
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // a busy checkpoint must never break the app
+    }
+  };
+  checkpoint();
+  const timer = setInterval(checkpoint, 30 * 60 * 1000);
+  (timer as unknown as { unref?: () => void }).unref?.();
   return new AgentStore(db);
 }
