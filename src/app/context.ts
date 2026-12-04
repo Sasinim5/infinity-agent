@@ -326,7 +326,13 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     mainSelection.model = config.models.main.model;
     initialMainModelInfo = createModel("main", config, mainSelection, modelRuntime);
   }
-  const auxModelInfo = createModel("aux", config, undefined, modelRuntime);
+  // aux defaults to following the EFFECTIVE main selection (including the
+  // runtime-state restore), not the raw config main - otherwise switching the
+  // main model leaves aux (card updates, compaction, routing LLM) behind on a
+  // possibly-dead provider.
+  const auxModelInfo = config.models.aux
+    ? createModel("aux", config, undefined, modelRuntime)
+    : createModel("aux", config, { ...mainSelection }, modelRuntime);
   let model = initialMainModelInfo.model;
   const auxModel = auxModelInfo.model;
   const similarity = await createSimilarityBackend({
@@ -348,7 +354,10 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     similarity,
     model: auxModel,
     memoryConfig: config.memory,
-    showWarnings: (m) => process.stdout.write(`${m}\n`),
+    showWarnings: (m) => {
+      process.stdout.write(`${m}\n`);
+      void logger.log("warning", { source: "topic-card", message: m });
+    },
   });
   const router = new Router({
     store,
