@@ -58,6 +58,7 @@ const apiQ = (path, params) => {
 const state = {
   sessions: [],
   queueCount: {},
+  showSysTopics: (() => { try { return localStorage.getItem('ia.showSysTopics') === '1'; } catch { return false; } })(),
   currentSessionId: null,
   topics: {},        // sessionId -> [{id,title,messageCount,updatedAt,isTaskTopic}]
   viewTopic: {},     // sessionId -> topicId | null
@@ -456,18 +457,39 @@ async function loadTopics(sessionId) {
 }
 function renderTopics() {
   const filter = ($('topicFilter').value || '').toLowerCase();
-  const tps = curTopics().filter((tp) => !filter || tp.title.toLowerCase().includes(filter));
-  $('topicCount').textContent = t('sidebar.active', { n: curTopics().length });
-  $('topicList').innerHTML = tps.map((tp) => {
+  // The sidebar lists user-created topics only; task/system topics live in a
+  // collapsed group at the bottom (and via the tasks panel).
+  const visible = curTopics().filter((tp) => !tp.isTaskTopic);
+  const hidden = curTopics().filter((tp) => tp.isTaskTopic);
+  const tps = visible.filter((tp) => !filter || tp.title.toLowerCase().includes(filter));
+  const renderRow = (tp) => {
     const active = tp.id === curTopicId();
     const running = Object.values(state.turns).some((ts) => ts.sessionId === state.currentSessionId && !ts.done && ts.topicId === tp.id);
     return `<div class="topic${active ? ' active' : ''}" data-topic="${tp.id}" onclick="selectTopic('${tp.id}')">
       <div class="t-top"><span class="t-title">${esc(tp.title)}</span>${tp.isTaskTopic ? '<span class="t-badge task">task</span>' : ''}</div>
       <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${running ? `<span class="t-run">● ${t('turn.inProgress')}</span>` : ''}</div>
     </div>`;
-  }).join('') || `<div class="empty" style="padding:16px">${t('sidebar.noTopics')}</div>`;
+  };
+  let html = tps.map(renderRow).join('') || `<div class="empty" style="padding:16px">${t('sidebar.noTopics')}</div>`;
+  if (hidden.length > 0) {
+    const open = !!state.showSysTopics;
+    const sysRows = open
+      ? hidden.filter((tp) => !filter || tp.title.toLowerCase().includes(filter)).map(renderRow).join('')
+      : '';
+    html += `<div class="sys-topics-toggle" onclick="toggleSysTopics()">
+      <span class="chev">${open ? '▾' : '▸'}</span> ${t('sidebar.sysTopics', { n: hidden.length })}
+    </div><div id="sysTopicList"${open ? '' : ' style="display:none"'}>${sysRows}</div>`;
+  }
+  $('topicCount').textContent = t('sidebar.active', { n: visible.length });
+  $('topicList').innerHTML = html;
   updateChatHead();
 }
+function toggleSysTopics() {
+  state.showSysTopics = !state.showSysTopics;
+  try { localStorage.setItem('ia.showSysTopics', state.showSysTopics ? '1' : ''); } catch { }
+  renderTopics();
+}
+window.toggleSysTopics = toggleSysTopics;
 async function createTopic() {
   if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
   try {

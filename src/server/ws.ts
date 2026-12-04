@@ -432,6 +432,10 @@ async function runTurn(
     });
   }
   hub.broadcast({ type: "topics.changed", sessionId });
+  // Turn-driven writes (chunks, facts, KB seeding) have landed by now — refresh
+  // the memory/KB panels live instead of waiting for the user to click them.
+  hub.broadcast({ type: "memory.changed", sessionId });
+  hub.broadcast({ type: "kb.changed", sessionId });
 }
 
 function handleMessageAbort(

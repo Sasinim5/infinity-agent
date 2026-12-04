@@ -49,6 +49,11 @@ async function main(): Promise<void> {
       ...(event.inboxTopicId ? { inboxTopicId: event.inboxTopicId } : {}),
       ...(event.summary ? { summary: event.summary } : {}),
     });
+    // Task work also writes memory/KB (chunks, seeds) — refresh those panels.
+    if (event.state === "done" || event.state === "failed") {
+      hub.broadcast({ type: "memory.changed", sessionId: event.sessionId });
+      hub.broadcast({ type: "kb.changed", sessionId: event.sessionId });
+    }
     // tasks.autoVerify: a finished task triggers a main-agent verification turn
     // in the parent topic (when the session is idle; otherwise the inbox
     // notice waits for the next natural turn). The revise loop stays bounded
