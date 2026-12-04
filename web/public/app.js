@@ -261,19 +261,32 @@ async function onHello(msg) {
   state.approvals.clear();
   for (const ap of msg.pendingApprovals || []) state.approvals.set(ap.approvalId, ap);
 
-  // pick session: keep current if still valid, else lastActiveSessionId, else first
+  // pick session: keep current if still valid, else the workspace persisted in
+  // localStorage (survives refresh), else lastActiveSessionId, else first.
   const ids = state.sessions.map((s) => s.id);
   if (!ids.includes(state.currentSessionId)) {
-    state.currentSessionId = ids.includes(msg.lastActiveSessionId) ? msg.lastActiveSessionId
-      : (msg.lastActiveSessionId && ids.includes(msg.lastActiveSessionId)) ? msg.lastActiveSessionId
+    let saved = null;
+    try { saved = localStorage.getItem('ia.session'); } catch { }
+    state.currentSessionId = (saved && ids.includes(saved)) ? saved
+      : ids.includes(msg.lastActiveSessionId) ? msg.lastActiveSessionId
       : ids[0] || null;
   }
+  try {
+    const savedTopics = JSON.parse(localStorage.getItem('ia.viewTopic') || '{}');
+    for (const [sid, tid] of Object.entries(savedTopics)) {
+      if (!state.viewTopic[sid]) state.viewTopic[sid] = tid;
+    }
+  } catch { }
   renderRouterSeg();
   renderWsSwitcher();
   renderApprovalDock();
   await refreshSessions();           // also loads topics for current session
   await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels()]);
-  if (state.currentSessionId) await selectTopic(state.viewTopic[state.currentSessionId] || mostRecentTopicId(), { forceHistory: true });
+  if (state.currentSessionId) {
+    const want = state.viewTopic[state.currentSessionId];
+    const valid = want && curTopics().some((tp) => tp.id === want) ? want : mostRecentTopicId();
+    await selectTopic(valid, { forceHistory: true });
+  }
   else renderStreamEmpty(t('empty.noSessions'));
   updateComposerState();
   refreshTopbarChips(null);
@@ -328,6 +341,7 @@ function renderWsSwitcher() {
 function switchWorkspace(id) {
   if (id === state.currentSessionId) { closeWsPop(); return; }
   state.currentSessionId = id;
+  try { localStorage.setItem('ia.session', id); } catch { }
   state.overrideTopicId = null;
   renderOverrideChip();
   closeWsPop();
@@ -570,6 +584,7 @@ async function selectTopic(topicId, opts = {}) {
     delete state.liveFinal[state.currentSessionId];
   }
   state.viewTopic[state.currentSessionId] = topicId || null;
+  try { localStorage.setItem('ia.viewTopic', JSON.stringify(state.viewTopic)); } catch { }
   renderTopics();
   updateChatHead();
   if (!topicId) { renderStreamEmpty(curTopics().length ? t('empty.pickTopic') : t('sidebar.noTopics')); mountLiveTurn(); return; }
