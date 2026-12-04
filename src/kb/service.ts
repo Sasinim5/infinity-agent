@@ -18,6 +18,9 @@ interface DomainRow {
   version_hint: string;
   refresh_days: number;
   capacity_chunks: number;
+  created_at: string;
+  build_state: string;
+  build_task_id: number | null;
 }
 
 interface NodeRow {
@@ -99,6 +102,70 @@ function overlapBoost(query: string, text: string): number {
 
 function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+/** Hosts worth auto-seeding a KB domain for (skip localhost/IP/non-content). */
+function isContentHost(host: string): boolean {
+  if (!host || !host.includes(".")) {
+    return false;
+  }
+  if (/^(localhost|127\.|0\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) {
+    return false;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+(:\d+)?$/.test(host)) {
+    return false;
+  }
+  return true;
+}
+
+/** Heuristic source tier for auto-seeded hosts (official docs > source > community). */
+function guessHostTier(host: string): number {
+  const official =
+    /(^|\.)(docs?|developer|dev|learn|wiki|reference|api)\./.test(host) ||
+    /(^|\.)github\.io$/.test(host) ||
+    /(^|\.)(github\.com|readthedocs\.io|context7\.com)$/.test(host) ||
+    /(^|\.)(epicgames\.com|godotengine\.org|unity3d\.com|moonshot\.cn|mozilla\.org|python\.org|rust-lang\.org|go\.dev|microsoft\.com|apple\.com|google\.com)$/.test(host);
+  if (official) {
+    return 1;
+  }
+  const community = /(^|\.)(medium\.com|csdn\.net|zhihu\.com|reddit\.com|stackoverflow\.com|quora\.com|blogspot\.|wordpress\.)/.test(host);
+  return community ? 3 : 2;
+}
+
+function firstPathSegment(url: string): string {
+  try {
+    const path = new URL(url).pathname;
+    const seg = path.split("/").filter(Boolean)[0];
+    return seg ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function titleFromUrl(url: string): string {
+  try {
+    const path = new URL(url).pathname;
+    const seg = path.split("/").filter(Boolean).pop() ?? url;
+    const cleaned = seg.replace(/\.(html?|aspx?|php|md)$/i, "").replace(/[-_]+/g, " ").trim();
+    return (cleaned || url).slice(0, 200);
+  } catch {
+    return url.slice(0, 200);
+  }
+}
+
+/** Interest-match keyword variants for a domain host (docs.unrealengine.com -> unreal/unrealengine). */
+function domainKeywordVariants(host: string): string[] {
+  const parts = host.split(".");
+  let core = parts[0] === "www" ? (parts[1] ?? parts[0]) : parts[0];
+  if (/^(docs?|developer|dev|learn|wiki|reference|api)$/.test(core) && parts.length > 1) {
+    core = parts[1];
+  }
+  const variants = new Set<string>([core.toLowerCase()]);
+  const stripped = core.toLowerCase().replace(/engine$/, "");
+  if (stripped.length >= 3) {
+    variants.add(stripped);
+  }
+  return [...variants].filter((v) => v.length >= 3);
 }
 
 function isProbablyBinary(bytes: Uint8Array): boolean {
@@ -302,6 +369,8 @@ export class KbService {
            ) VALUES(?1, NULL, 1, ?2, '', ?3, 2, NULL, 0, 0, 'ok', ?4, ?5, NULL)`,
         )
         .run(domain.id, title.slice(0, 200), link, now, expiresAt);
+      const nodeId = (this.store.db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
+      this.replaceChunks(nodeId, link, title.slice(0, 200));
       count += 1;
     }
     return `kb outline created ${count} nodes`;
@@ -309,12 +378,16 @@ export class KbService {
 
   onWebPageFetched(url: string, text: string): void {
     const host = toHost(url);
-    if (!host) {
+    if (!host || !isContentHost(host)) {
       return;
     }
-    const domain = this.findDomainByHost(host);
+    let domain = this.findDomainByHost(host);
     if (!domain) {
-      return;
+      // Tool-layer auto-seeding (5.7.2 without router): a fetched page from an
+      // unknown host creates the domain, and the L1 outline is fetched in the
+      // background - the knowledge tree seeds itself from real usage.
+      domain = this.createAutoDomain(host);
+      this.maybeFetchOutline(domain, url);
     }
     this.upsertNodeContent({
       domainId: domain.id,
@@ -322,12 +395,263 @@ export class KbService {
       title: url,
       summary: shortSummary(text),
       sourceUrl: url,
-      sourceTier: 1,
+      sourceTier: guessHostTier(host),
       text,
       reason: "auto_fetch",
       parentId: null,
       skipChunking: true,
     });
+  }
+
+  /**
+   * Search-result seeding: snippets are knowledge pointers (title + URL +
+   * one-liner). Store them as L1 pointer nodes so kb_search can hit them and
+   * kb_expand / heat expansion can deepen them later. Idempotent by
+   * (domain, url, level).
+   */
+  onWebSearchResults(results: Array<{ title: string; url: string; snippet: string }>): void {
+    for (const result of results.slice(0, 5)) {
+      if (!result.url || !/^https?:\/\//i.test(result.url)) {
+        continue;
+      }
+      const host = toHost(result.url);
+      if (!host || !isContentHost(host)) {
+        continue;
+      }
+      let domain = this.findDomainByHost(host);
+      if (!domain) {
+        domain = this.createAutoDomain(host);
+        this.maybeFetchOutline(domain, result.url);
+      }
+      this.upsertNodeContent({
+        domainId: domain.id,
+        level: 1,
+        title: (result.title || result.url).slice(0, 300),
+        summary: result.snippet ?? "",
+        sourceUrl: result.url,
+        sourceTier: guessHostTier(host),
+        // Index title+snippet as a single chunk so the pointer is searchable
+        // (L1 nodes without chunks are invisible to kb_search).
+        text: `${result.title ?? ""}\n${result.snippet ?? ""}`,
+        reason: "search",
+        parentId: null,
+      });
+    }
+  }
+
+  private createAutoDomain(host: string): DomainRow {
+    this.store.db
+      .query(
+        `INSERT INTO kb_domains(name, seeds_json, version_hint, refresh_days, capacity_chunks, created_at, build_state)
+         VALUES(?1, ?2, '', 30, 3000, ?3, 'suggested')`,
+      )
+      .run(host, JSON.stringify([host]), nowIso());
+    const created = this.getDomainByName(host);
+    if (!created) {
+      throw new Error("failed to auto-create kb domain");
+    }
+    return created;
+  }
+
+  /** Domains awaiting a build decision (suggested) or currently building. */
+  listSuggestions(): Array<{
+    id: number;
+    name: string;
+    buildState: string;
+    buildTaskId: number | null;
+    nodes: number;
+    createdAt: string;
+  }> {
+    const rows = this.store.db
+      .query("SELECT * FROM kb_domains WHERE build_state IN ('suggested','building') ORDER BY id DESC")
+      .all() as DomainRow[];
+    const out: Array<{ id: number; name: string; buildState: string; buildTaskId: number | null; nodes: number; createdAt: string }> = [];
+    for (const domain of rows) {
+      if (domain.build_state === "building" && domain.build_task_id) {
+        const task = this.store.db
+          .query("SELECT status FROM tasks WHERE id = ?1")
+          .get(domain.build_task_id) as { status: string } | null;
+        if (task?.status === "accepted") {
+          this.store.db
+            .query("UPDATE kb_domains SET build_state = 'built' WHERE id = ?1")
+            .run(domain.id);
+          continue;
+        }
+      }
+      const nodes = (this.store.db
+        .query("SELECT COUNT(*) as n FROM kb_nodes WHERE domain_id = ?1")
+        .get(domain.id) as { n: number }).n;
+      out.push({
+        id: domain.id,
+        name: domain.name,
+        buildState: domain.build_state,
+        buildTaskId: domain.build_task_id,
+        nodes,
+        createdAt: domain.created_at,
+      });
+    }
+    return out;
+  }
+
+  getSuggestion(id: number): DomainRow | null {
+    const domain = this.store.db
+      .query("SELECT * FROM kb_domains WHERE id = ?1 LIMIT 1")
+      .get(id) as DomainRow | null;
+    return domain && domain.build_state === "suggested" ? domain : null;
+  }
+
+  markSuggestionBuilding(id: number, taskId: number): void {
+    this.store.db
+      .query("UPDATE kb_domains SET build_state = 'building', build_task_id = ?1 WHERE id = ?2")
+      .run(taskId, id);
+  }
+
+  dismissSuggestion(id: number): boolean {
+    const domain = this.store.db
+      .query("SELECT build_state FROM kb_domains WHERE id = ?1 LIMIT 1")
+      .get(id) as { build_state: string } | null;
+    if (!domain || (domain.build_state !== "suggested" && domain.build_state !== "building")) {
+      return false;
+    }
+    this.store.db
+      .query("UPDATE kb_domains SET build_state = 'dismissed' WHERE id = ?1")
+      .run(id);
+    return true;
+  }
+
+  /** Contract for a domain-build sub-agent task (accepted suggestion). */
+  buildDomainContract(domain: DomainRow): string {    return `[kb-build:domain_id=${domain.id}]
+# 任务：构建知识库领域「${domain.name}」
+
+SYSTEM CONTRACT:
+- 领域 ${domain.name} 具备可用覆盖：L1 大纲（若已存在则跳过）+ 至少 5 个关键页面的正文内容，全部来自该域页面。
+- 内容可被 kb_search 检索：用 3 个该领域典型问题验证均能命中。
+
+EXECUTION PLAN:
+1. 用 kb_search / kb_outline 检查领域现状，已有内容不重复抓取。
+2. 从大纲中按与最近会话问题的相关性挑选不超过 8 个关键页面。
+3. 逐个 web_fetch 抓取（内容自动入库），抓取失败的跳过。
+4. 用 kb_search 验证 3 个典型问题的命中情况。
+
+ACCEPTANCE CRITERIA:
+- kb_search 对 3 个典型问题均能命中 ${domain.name} 的节点。
+- 新增内容全部来自 ${domain.name}，来源分级 ≤ 2。
+
+NON-GOALS:
+- 不抓取其他域名；不修改任何本地文件；不做与知识库无关的工作。
+
+结果报告：抓取页面数、3 个验证问题及命中情况、失败项。`;
+  }
+
+  /**
+   * Background L1 outline seeding for a freshly auto-created domain: fetch the
+   * host sitemap once and register outline nodes (title + URL only). Attempt
+   * is recorded so a missing sitemap is not refetched on every page.
+   */
+  private maybeFetchOutline(domain: DomainRow, sourceUrl: string): void {
+    const attemptKey = `outline:${domain.id}`;
+    const attempted = this.store.db
+      .query("SELECT count FROM kb_fetch_counters WHERE domain_id = ?1 AND day = ?2 LIMIT 1")
+      .get(domain.id, attemptKey) as { count: number } | null;
+    if ((attempted?.count ?? 0) > 0) {
+      return;
+    }
+    this.store.db
+      .query("INSERT INTO kb_fetch_counters(domain_id, day, count) VALUES(?1, ?2, 1)")
+      .run(domain.id, attemptKey);
+    const host = toHost(sourceUrl);
+    void this.fetchApi
+      .fetchText(`https://${host}/sitemap.xml`)
+      .then((xml) => {
+        const locs = [...xml.matchAll(/<loc>\s*([^<]+?)\s*<\/loc>/gi)].map((m) => m[1].trim());
+        const sourcePrefix = firstPathSegment(sourceUrl);
+        const sameHost = locs.filter((loc) => toHost(loc) === host);
+        // Section-relevant URLs first, but keep the rest - an L1 outline is a
+        // domain map, not just the current section.
+        const preferred = sourcePrefix
+          ? sameHost.filter((loc) => firstPathSegment(loc) === sourcePrefix)
+          : [];
+        const rest = sameHost.filter((loc) => !preferred.includes(loc));
+        const picked = [...preferred, ...rest].slice(0, 150);
+        const now = nowIso();
+        const expiresAt = addDays(now, domain.refresh_days);
+        const tier = guessHostTier(host);
+        let count = 0;
+        for (const loc of picked) {
+          const title = titleFromUrl(loc);
+          this.store.db
+            .query(
+              `INSERT INTO kb_nodes(
+                 domain_id, parent_id, level, title, summary, source_url, source_tier, version,
+                 heat, pinned, status, fetched_at, expires_at, content_hash
+               ) VALUES(?1, NULL, 1, ?2, '', ?3, ?4, NULL, 0, 0, 'ok', ?5, ?6, NULL)`,
+            )
+            .run(domain.id, title, loc, tier, now, expiresAt);
+          const nodeId = (this.store.db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
+          // Title-only chunk keeps outline nodes searchable (5.7.1: retrieval
+          // must be able to hit the outline level).
+          this.replaceChunks(nodeId, loc, title);
+          count += 1;
+        }
+        if (count > 0) {
+          this.store.db
+            .query("UPDATE kb_domains SET version_hint = ?1 WHERE id = ?2 AND version_hint = ''")
+            .run(`outline:${count}`, domain.id);
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** Force-expand a node to L3 full text (model-invoked kb_expand). */
+  expandNode(nodeId: number): string {
+    const node = this.store.db
+      .query("SELECT * FROM kb_nodes WHERE id = ?1 LIMIT 1")
+      .get(nodeId) as NodeRow | null;
+    if (!node) {
+      return `(kb node not found: ${nodeId})`;
+    }
+    if (node.level >= 3) {
+      return `kb node #${nodeId} is already full text`;
+    }
+    if (node.status === "disputed") {
+      return `kb node #${nodeId} is disputed; resolve manually`;
+    }
+    const key = todayKey();
+    const row = this.store.db
+      .query("SELECT count FROM kb_fetch_counters WHERE domain_id = ?1 AND day = ?2 LIMIT 1")
+      .get(node.domain_id, key) as { count: number } | null;
+    if ((row?.count ?? 0) >= 5) {
+      return `daily fetch budget exhausted for this domain; try tomorrow`;
+    }
+    this.store.db.transaction(() => {
+      if (row) {
+        this.store.db
+          .query("UPDATE kb_fetch_counters SET count = count + 1 WHERE domain_id = ?1 AND day = ?2")
+          .run(node.domain_id, key);
+      } else {
+        this.store.db
+          .query("INSERT INTO kb_fetch_counters(domain_id, day, count) VALUES(?1, ?2, 1)")
+          .run(node.domain_id, key);
+      }
+    })();
+    void this.fetchApi
+      .fetchText(node.source_url)
+      .then((text) => {
+        this.upsertNodeContent({
+          domainId: node.domain_id,
+          level: 3,
+          title: node.title,
+          summary: shortSummary(text),
+          sourceUrl: node.source_url,
+          sourceTier: node.source_tier,
+          text,
+          reason: "expand",
+          parentId: nodeId,
+        });
+        this.shrinkDomainIfNeeded(node.domain_id);
+      })
+      .catch(() => {});
+    return `expanding kb node #${nodeId} in background`;
   }
 
   setNodePinned(nodeId: number, pinned: boolean): string {
@@ -360,6 +684,7 @@ export class KbService {
     if (!node) {
       return "(kb node not found)";
     }
+    this.maybeRefreshStale(nodeId);
     const chunks = this.store.db
       .query("SELECT anchor, content FROM kb_chunks WHERE node_id = ?1 ORDER BY id ASC")
       .all(nodeId) as Array<{ anchor: string; content: string }>;
@@ -383,6 +708,16 @@ export class KbService {
   }
 
   buildInjection(input: { topicId: string; query: string }): { block: string; count: number; tokenEstimate: number } {
+    try {
+      const topic = this.store.db
+        .query("SELECT session_id FROM topics WHERE id = ?1 LIMIT 1")
+        .get(input.topicId) as { session_id: string } | null;
+      if (topic) {
+        this.evaluateAutoBuild(topic.session_id);
+      }
+    } catch {
+      // proactive evaluation must never break injection
+    }
     const hits = this.searchInternal({
       query: input.query,
       limit: 16,
@@ -703,6 +1038,7 @@ export class KbService {
     }
     for (const hit of deduped) {
       this.bumpHeat(hit.nodeId, hit.oldHeat, hit.fetchedAt);
+      this.maybeRefreshStale(hit.nodeId);
       if (hit.level <= 2) {
         this.maybeExpandNode(hit.nodeId, hit.domainId, hit.source, hit.tier, hit.status);
       }
@@ -780,6 +1116,134 @@ export class KbService {
       });
       this.shrinkDomainIfNeeded(domainId);
     }).catch(() => {});
+  }
+
+  private readonly refreshingNodes = new Set<number>();
+
+  /** Host hook (app layer): spawn a domain-build task. Returns taskId or null. */
+  onAutoBuild?: (sessionId: string, domain: DomainRow, reason: string) => number | null;
+
+  /**
+   * §20 v2 proactive judgment: when the session shows sustained interest in a
+   * suggested domain's subject (>=5 related user messages in 3 days) and the
+   * domain is authoritative (tier 1), auto-start its build task. A 6h quiet
+   * period after any kb-build task prevents chain triggers. Medium-confidence
+   * domains stay as user-gated suggestions.
+   */
+  private evaluateAutoBuild(sessionId: string): void {
+    if (!this.config.autoBuild || !this.onAutoBuild) {
+      return;
+    }
+    const lastBuild = this.store.db
+      .query("SELECT created_at FROM tasks WHERE prompt LIKE '[kb-build:%' ORDER BY id DESC LIMIT 1")
+      .get() as { created_at: string } | null;
+    if (lastBuild && Date.now() - Date.parse(lastBuild.created_at) < 6 * 3600 * 1000) {
+      return;
+    }
+    const suggested = this.store.db
+      .query("SELECT * FROM kb_domains WHERE build_state = 'suggested' ORDER BY id ASC")
+      .all() as DomainRow[];
+    if (suggested.length === 0) {
+      return;
+    }
+    const since = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+    const messages = this.store.db
+      .query("SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' AND created_at > ?2")
+      .all(sessionId, since) as Array<{ content: string }>;
+    if (messages.length < 5) {
+      return;
+    }
+    for (const domain of suggested) {
+      if (guessHostTier(domain.name) !== 1) {
+        continue;
+      }
+      const variants = domainKeywordVariants(domain.name);
+      if (variants.length === 0) {
+        continue;
+      }
+      let hits = 0;
+      for (const message of messages) {
+        const lowered = message.content.toLowerCase();
+        if (variants.some((variant) => lowered.includes(variant))) {
+          hits += 1;
+        }
+      }
+      if (hits >= 5) {
+        const taskId = this.onAutoBuild(
+          sessionId,
+          domain,
+          `interest: ${hits} related user messages in 3d, tier-1 domain`,
+        );
+        if (taskId) {
+          this.markSuggestionBuilding(domain.id, taskId);
+        }
+        return; // at most one auto-start per evaluation
+      }
+    }
+  }
+
+  /**
+   * Freshness judgment (5.7.4): a retrieval hit on a stale node triggers a
+   * background re-fetch; the upsert path then judges tier/history as usual
+   * (same content just extends freshness, changed content is versioned).
+   */
+  private maybeRefreshStale(nodeId: number): void {
+    if (this.refreshingNodes.has(nodeId)) {
+      return;
+    }
+    const node = this.store.db
+      .query(
+        "SELECT id, domain_id, level, title, source_url, source_tier, status, expires_at FROM kb_nodes WHERE id = ?1 LIMIT 1",
+      )
+      .get(nodeId) as NodeRow | null;
+    if (!node || node.status === "disputed" || node.level < 2) {
+      return;
+    }
+    if (!/^https?:\/\//i.test(node.source_url)) {
+      return;
+    }
+    if (Date.parse(node.expires_at) > Date.now()) {
+      return;
+    }
+    const key = todayKey();
+    const row = this.store.db
+      .query("SELECT count FROM kb_fetch_counters WHERE domain_id = ?1 AND day = ?2 LIMIT 1")
+      .get(node.domain_id, key) as { count: number } | null;
+    if ((row?.count ?? 0) >= 5) {
+      return;
+    }
+    this.store.db.transaction(() => {
+      if (row) {
+        this.store.db
+          .query("UPDATE kb_fetch_counters SET count = count + 1 WHERE domain_id = ?1 AND day = ?2")
+          .run(node.domain_id, key);
+      } else {
+        this.store.db
+          .query("INSERT INTO kb_fetch_counters(domain_id, day, count) VALUES(?1, ?2, 1)")
+          .run(node.domain_id, key);
+      }
+    })();
+    this.refreshingNodes.add(nodeId);
+    void this.fetchApi
+      .fetchText(node.source_url)
+      .then((text) => {
+        this.upsertNodeContent({
+          domainId: node.domain_id,
+          level: node.level,
+          title: node.title,
+          summary: shortSummary(text),
+          sourceUrl: node.source_url,
+          sourceTier: node.source_tier,
+          text,
+          reason: "refresh",
+          parentId: null,
+        });
+        this.shrinkDomainIfNeeded(node.domain_id);
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.refreshingNodes.delete(nodeId);
+      });
   }
 
   private shrinkDomainIfNeeded(domainId: number): void {

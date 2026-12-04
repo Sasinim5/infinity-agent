@@ -170,6 +170,7 @@ export class WebClient {
   private readonly config: SearchConfig;
   private readonly maxOutputChars: number;
   private readonly onWebPageFetched: (url: string, text: string) => void;
+  private readonly onWebSearchResults?: (results: SearchResult[]) => void;
   private readonly allowPrivateUrls: boolean;
   private readonly onWarning: (message: string) => void;
 
@@ -177,14 +178,27 @@ export class WebClient {
     config: SearchConfig;
     maxOutputChars: number;
     onWebPageFetched?: (url: string, text: string) => void;
+    onWebSearchResults?: (results: SearchResult[]) => void;
     allowPrivateUrls?: boolean;
     onWarning?: (message: string) => void;
   }) {
     this.config = options.config;
     this.maxOutputChars = options.maxOutputChars;
     this.onWebPageFetched = options.onWebPageFetched ?? (() => {});
+    this.onWebSearchResults = options.onWebSearchResults;
     this.allowPrivateUrls = options.allowPrivateUrls === true;
     this.onWarning = options.onWarning ?? (() => {});
+  }
+
+  private notifySearchResults(results: SearchResult[]): void {
+    if (results.length === 0 || !this.onWebSearchResults) {
+      return;
+    }
+    try {
+      this.onWebSearchResults(results);
+    } catch {
+      // kb seeding must never break search
+    }
   }
 
   private async assertUrlAllowed(url: string): Promise<void> {
@@ -268,7 +282,9 @@ export class WebClient {
 
   async webSearch(query: string, limit = 5): Promise<SearchResult[]> {
     try {
-      return await this.webSearchPrimary(query, limit);
+      const results = await this.webSearchPrimary(query, limit);
+      this.notifySearchResults(results);
+      return results;
     } catch (error) {
       if (this.config.fallbackBackend !== "context7") {
         throw error;
@@ -279,13 +295,15 @@ export class WebClient {
         timeoutMs: Math.max(this.config.timeoutMs, 15000),
       });
       const { libraryId, text } = await client.searchDocs(query);
-      return [
+      const fallbackResults = [
         {
           title: `[context7] ${libraryId}`,
           url: `https://context7.com${libraryId}`,
           snippet: text,
         },
       ];
+      this.notifySearchResults(fallbackResults);
+      return fallbackResults;
     }
   }
 

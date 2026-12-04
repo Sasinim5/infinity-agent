@@ -127,6 +127,20 @@ export class SessionRuntime {
   static async create(ctx: AppContext, session: SessionRow): Promise<SessionRuntime> {
     const { config, store, logger, memoryService, topicService, taskService } = ctx;
     const kbService = createKbServiceForCwd({ store, config, cwd: session.cwd });
+    kbService.onAutoBuild = (sessionId, domain, reason) => {
+      const parent = store.getMostRecentTopic(sessionId);
+      if (!parent) {
+        return null;
+      }
+      const taskId = taskService.createTask(sessionId, parent.id, kbService.buildDomainContract(domain));
+      void logger.log("kb_autobuild", {
+        session_id: sessionId,
+        domain: domain.name,
+        task_id: taskId,
+        reason,
+      });
+      return taskId;
+    };
     const webClient = new WebClient({
       config: config.search,
       maxOutputChars: config.tools.maxOutputChars,

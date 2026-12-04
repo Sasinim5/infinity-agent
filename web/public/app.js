@@ -117,12 +117,33 @@ function hideConn() { $('connBanner').className = 'conn'; }
 
 function connect() {
   showConn('warn', t('app.connecting'));
-  try { ws = new WebSocket(wsUrl()); } catch { scheduleReconnect(); return; }
-  ws.onopen = () => { wsAlive = true; wsBackoff = 1000; lastFrameAt = Date.now(); showConn('ok', t('app.connected')); setTimeout(hideConn, 1200); };
-  ws.onmessage = (ev) => { lastFrameAt = Date.now(); let msg; try { msg = JSON.parse(ev.data); } catch { return; } dispatch(msg); };
-  ws.onclose = () => { wsAlive = false; scheduleReconnect(); };
-  ws.onerror = () => { try { ws.close(); } catch { } };
+  let sock;
+  try { sock = new WebSocket(wsUrl()); } catch { scheduleReconnect(); return; }
+  ws = sock;
+  // Guard every handler by socket identity so a stale socket's events never
+  // schedule reconnects or dispatch into the current session.
+  sock.onopen = () => { if (ws !== sock) return; wsAlive = true; wsBackoff = 1000; lastFrameAt = Date.now(); showConn('ok', t('app.connected')); setTimeout(hideConn, 1200); };
+  sock.onmessage = (ev) => { if (ws !== sock) return; lastFrameAt = Date.now(); let msg; try { msg = JSON.parse(ev.data); } catch { return; } dispatch(msg); };
+  sock.onclose = () => { if (ws !== sock) return; wsAlive = false; scheduleReconnect(); };
+  sock.onerror = () => { try { sock.close(); } catch { } };
 }
+/* Immediate freshness check for moments the throttled watchdog can't cover
+   (tab regains focus after sleep/backgrounding). Server pings every 30s, so
+   >40s of silence means the connection is dead - reconnect now. */
+function ensureFreshConnection() {
+  const stale = !ws || ws.readyState !== 1 || Date.now() - lastFrameAt > 40000;
+  if (!stale) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer); reconnectTimer = null;
+    clearInterval(countdownTimer); countdownTimer = null;
+  }
+  const old = ws; ws = null;
+  try { old && old.close(); } catch { }
+  connect();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) ensureFreshConnection(); });
+window.addEventListener('focus', ensureFreshConnection);
+window.addEventListener('online', ensureFreshConnection);
 function scheduleReconnect() {
   if (reconnectTimer) return;
   const wait = wsBackoff;
@@ -169,6 +190,9 @@ function dispatch(msg) {
       return;
     case 'config.changed': return onConfigChanged(msg.keys || []);
     case 'task.event': return onTaskEvent(msg);
+    case 'kb.changed':
+      if (msg.sessionId === state.currentSessionId && currentPane() === 'kb') { loadKb(); }
+      return;
     case 'task.tool.start': return onTaskToolStart(msg);
     case 'task.tool.end': return onTaskToolEnd(msg);
     case 'task.stream.delta': return onTaskStreamDelta(msg);
@@ -1041,7 +1065,40 @@ async function loadKb() {
     const data = await apiQ('/api/kb/tree', { sessionId: state.currentSessionId });
     renderKb(data.domains || []);
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+  loadKbSuggestions();
 }
+async function loadKbSuggestions() {
+  if (!state.currentSessionId) return;
+  try {
+    const data = await apiQ('/api/kb/suggestions', { sessionId: state.currentSessionId });
+    renderKbSuggestions(data.suggestions || []);
+  } catch { /* suggestions are best-effort */ }
+}
+function renderKbSuggestions(list) {
+  const el = $('kbSuggestions');
+  if (!el) return;
+  if (!list.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  el.style.display = 'flex';
+  el.innerHTML = `<div class="sec-title"><span>${t('kb.suggested')}</span></div>` + list.map((s) => `
+    <div class="domain" style="padding:9px 11px;border:1px dashed var(--line);border-radius:9px">
+      <div style="display:flex;align-items:center;gap:8px"><span class="d-ico">✦</span><span class="d-name">${esc(s.name)}</span>
+      <span class="d-count">${t('kb.suggestedNodes', { n: s.nodes })}</span></div>
+      <div style="display:flex;gap:6px;margin-top:7px">
+        ${s.buildState === 'building'
+          ? `<span class="mini-btn" style="opacity:.75;pointer-events:none">⏳ ${t('kb.building', { id: s.buildTaskId })}</span>`
+          : `<button class="mini-btn" onclick="kbSuggestionAct(${s.id},'accept')">${t('kb.accept')}</button>
+             <button class="mini-btn" style="opacity:.7" onclick="kbSuggestionAct(${s.id},'dismiss')">${t('kb.dismiss')}</button>`}
+      </div>
+    </div>`).join('');
+}
+async function kbSuggestionAct(id, action) {
+  try {
+    const r = await api(`/api/kb/suggestions/${id}/${action}?sessionId=${state.currentSessionId}`, { method: 'POST' });
+    if (action === 'accept') toast(t('kb.buildStarted', { id: r.taskId }));
+    loadKbSuggestions();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.kbSuggestionAct = kbSuggestionAct;
 function renderKb(domains) {
   $('kbStatDomains').textContent = domains.length;
   $('kbStatNodes').textContent = domains.reduce((a, d) => a + (d.level1 || 0) + (d.level2 || 0) + (d.level3 || 0), 0);
@@ -1137,6 +1194,7 @@ function cancelTask(taskId) {
 function onTaskEvent(msg) {
   if (msg.sessionId === state.currentSessionId) {
     loadTasks();
+    loadKbSuggestions(); // build_state transitions (building -> built)
     if (msg.state === 'done' || msg.state === 'failed') {
       // task finished: drop the live buffer and reload persisted history
       if (state.taskLive) {

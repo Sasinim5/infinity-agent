@@ -3,7 +3,7 @@ import { createAppContext } from "../app/context";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
 import { handleRest } from "./rest";
-import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot } from "./ws";
+import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot, tryAutoTaskVerifyTurn } from "./ws";
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -49,6 +49,21 @@ async function main(): Promise<void> {
       ...(event.inboxTopicId ? { inboxTopicId: event.inboxTopicId } : {}),
       ...(event.summary ? { summary: event.summary } : {}),
     });
+    // tasks.autoVerify: a finished task triggers a main-agent verification turn
+    // in the parent topic (when the session is idle; otherwise the inbox
+    // notice waits for the next natural turn). The revise loop stays bounded
+    // by MAX_REVISIONS inside verifyTask.
+    if (event.state === "done" && event.inboxTopicId && ctx.config.tasks.autoVerify) {
+      const verifyText = `[System] Background task #${event.taskId} finished and is pending your verification. Its result and full work history are in the task topic. Review the result against the ACCEPTANCE CRITERIA in the original task prompt, then call task_verify(id=${event.taskId}, verdict="accept") or task_verify(id=${event.taskId}, verdict="revise", feedback="..."). Perform the verification now — do not just acknowledge.`;
+      void tryAutoTaskVerifyTurn(
+        ctx,
+        hub,
+        approvals,
+        event.sessionId,
+        event.inboxTopicId,
+        verifyText,
+      );
+    }
   };
 
   // Live task progress (tool calls + streaming text) -> task.* broadcasts.

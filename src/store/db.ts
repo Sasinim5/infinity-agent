@@ -430,6 +430,12 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "revision_count")) {
     db.exec("ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0");
   }
+  if (!hasColumn(db, "kb_domains", "build_state")) {
+    db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
+  }
+  if (!hasColumn(db, "kb_domains", "build_task_id")) {
+    db.exec("ALTER TABLE kb_domains ADD COLUMN build_task_id INTEGER NULL");
+  }
   const chunksFtsSql = getTableSql(db, "chunks_fts");
   if (chunksFtsSql && needsFtsRebuild(chunksFtsSql)) {
     db.exec("DROP TABLE chunks_fts");

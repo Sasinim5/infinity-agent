@@ -278,6 +278,9 @@ export class ToolRegistry {
       config: options.search,
       maxOutputChars: options.maxOutputChars,
       onWebPageFetched: options.onWebPageFetched,
+      onWebSearchResults: options.kbService
+        ? (results) => options.kbService!.onWebSearchResults(results)
+        : undefined,
       allowPrivateUrls: options.webAllowPrivateUrls,
       onWarning: options.onWebWarning,
     });
@@ -677,14 +680,45 @@ export class ToolRegistry {
         if (!pattern) {
           throw new Error("pattern is required");
         }
-        const basePath = this.resolvePath(this.readString(args, "path") ?? ".", true);
+        let basePath = this.resolvePath(this.readString(args, "path") ?? ".", true);
         const globPattern = this.readString(args, "glob") ?? null;
         const regex = new RegExp(pattern);
         const results: string[] = [];
         const skipDirs = new Set(["node_modules", ".git", "data"]);
 
+        // Models naturally pass a file path; grep that single file instead of failing ENOTDIR.
+        let singleFile: string | null = null;
+        try {
+          const st = await stat(basePath);
+          if (st.isFile()) {
+            singleFile = basePath;
+            basePath = dirname(basePath);
+          }
+        } catch {
+          // let the walk surface the error
+        }
+
         const walk = async (dirPath: string): Promise<void> => {
           if (results.length >= MAX_GREP_RESULTS) {
+            return;
+          }
+          if (singleFile) {
+            const relPath = relative(basePath, singleFile).replace(/\\/g, "/");
+            if (matchesGlob(relPath, globPattern)) {
+              const fileStat = await stat(singleFile);
+              if (fileStat.size <= MAX_GREP_BYTES) {
+                const content = await readFile(singleFile, "utf8");
+                const lines = content.split(/\r?\n/);
+                for (let i = 0; i < lines.length; i += 1) {
+                  if (regex.test(lines[i])) {
+                    results.push(`${relPath}:${i + 1}: ${lines[i].slice(0, 200)}`);
+                    if (results.length >= MAX_GREP_RESULTS) {
+                      break;
+                    }
+                  }
+                }
+              }
+            }
             return;
           }
           const entries = await readdir(dirPath, { withFileTypes: true });
@@ -1252,6 +1286,32 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     this.autoApproved.add("kb_search");
     this.autoApproved.add("kb_read");
     this.autoApproved.add("kb_outline");
+    this.autoApproved.add("kb_expand");
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "kb_expand",
+          description:
+            "Expand a KB outline/section node into full text (fetches its source in the background). Use when kb_search hits an outline-level node but you need the details; the expanded content is available to future searches.",
+          parameters: {
+            type: "object",
+            properties: {
+              node_id: { type: "integer" },
+            },
+            required: ["node_id"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        const id = this.readInteger(args, "node_id");
+        if (!id) {
+          throw new Error("node_id is required");
+        }
+        return this.kbService!.expandNode(id);
+      },
+    });
     this.register({
       schema: {
         type: "function",

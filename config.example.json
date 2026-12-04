@@ -63,7 +63,8 @@
   },
   "tasks": {
     "maxConcurrent": 1,
-    "allowWrite": false
+    "allowWrite": false,
+    "autoVerify": true
   },
   "search": {
     "backend": "duckduckgo",

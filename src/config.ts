@@ -60,11 +60,15 @@ export interface MemoryConfig {
 
 export interface KbConfig {
   injectTokenBudget: number;
+  /** High-confidence interest signals auto-start domain build tasks (§20 v2). */
+  autoBuild: boolean;
 }
 
 export interface TasksConfig {
   maxConcurrent: number;
   allowWrite: boolean;
+  /** Auto-start a main-agent verification turn when a task finishes (Web). */
+  autoVerify: boolean;
 }
 
 export interface SearchConfig {
@@ -191,10 +195,12 @@ const defaults: AgentConfig = {
   },
   kb: {
     injectTokenBudget: 2500,
+    autoBuild: true,
   },
   tasks: {
     maxConcurrent: 1,
     allowWrite: false,
+    autoVerify: true,
   },
   search: {
     backend: "duckduckgo",
@@ -528,6 +534,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof kbInput.injectTokenBudget === "number" && kbInput.injectTokenBudget > 0
           ? Math.floor(kbInput.injectTokenBudget)
           : defaults.kb.injectTokenBudget,
+      autoBuild:
+        typeof kbInput.autoBuild === "boolean"
+          ? kbInput.autoBuild
+          : defaults.kb.autoBuild,
     },
     tasks: {
       maxConcurrent:
@@ -538,6 +548,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof tasksInput.allowWrite === "boolean"
           ? tasksInput.allowWrite
           : defaults.tasks.allowWrite,
+      autoVerify:
+        typeof tasksInput.autoVerify === "boolean"
+          ? tasksInput.autoVerify
+          : defaults.tasks.autoVerify,
     },
     search: {
       backend:

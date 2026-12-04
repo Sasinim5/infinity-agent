@@ -637,6 +637,47 @@ export async function handleRest(
       const kbService = ctx.resolveKbService(sessionId);
       return json({ domains: kbService.listDomains() });
     }
+    if (path === "/api/kb/suggestions" && method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      return json({ suggestions: ctx.resolveKbService(sessionId).listSuggestions() });
+    }
+    const kbSuggestion = path.match(/^\/api\/kb\/suggestions\/(\d+)\/(accept|dismiss)$/);
+    if (kbSuggestion && method === "POST") {
+      const id = Number(kbSuggestion[1]);
+      const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;
+      const kbService = ctx.resolveKbService(sessionId);
+      if (kbSuggestion[2] === "dismiss") {
+        const existing = ctx.store.db
+          .query("SELECT build_task_id, build_state FROM kb_domains WHERE id = ?1")
+          .get(id) as { build_task_id: number | null; build_state: string } | null;
+        if (!kbService.dismissSuggestion(id)) {
+          return jsonError("suggestion not found", 404);
+        }
+        // Dismissing a building domain also cancels its build task.
+        if (existing?.build_state === "building" && existing.build_task_id) {
+          ctx.taskService.cancelTask(existing.build_task_id, sessionId);
+        }
+        hub.broadcast({ type: "kb.changed", sessionId });
+        return json({ ok: true });
+      }
+      const domain = kbService.getSuggestion(id);
+      if (!domain) {
+        return jsonError("suggestion not found or already handled", 404);
+      }
+      const session = ctx.store.getSession(sessionId) ?? ctx.initialSession;
+      const parentTopic = ctx.store.getMostRecentTopic(session.id);
+      if (!parentTopic) {
+        return jsonError("no active topic in session to attach the build task", 409);
+      }
+      const taskId = ctx.taskService.createTask(
+        session.id,
+        parentTopic.id,
+        kbService.buildDomainContract(domain),
+      );
+      kbService.markSuggestionBuilding(id, taskId);
+      hub.broadcast({ type: "kb.changed", sessionId });
+      return json({ ok: true, taskId });
+    }
     const kbNode = path.match(/^\/api\/kb\/node\/(\d+)$/);
     if (kbNode && method === "GET") {
       const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;

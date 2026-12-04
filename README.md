@@ -1,205 +1,152 @@
-# Infinity Agent (M0 routing validation prototype)
+# Infinity Agent
 
-Single CLI chat with hidden topic sessions (manual by default, optional auto routing) to validate routing accuracy and contamination control.
+A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everything, grows its own knowledge base, and delegates work to verifiable sub-agents** — with a full Web UI and a CLI sharing the same core.
 
-## Setup
-1. `bun install`
-2. Copy `config.example.json` to `config.json` and edit if needed.
-3. Configure API key via `/login <provider>` after launch, or set provider env vars.
-4. Start: `bun run start`
-- Windows: run .\\start.bat (or double-click start.bat).
-- One-click first-time setup + type check + launch (Windows): run `.\\setup.bat`.
+Most agents forget between sessions and only know what the model was trained on. Infinity Agent is built around three program-driven mechanisms (no reliance on model self-discipline):
 
-## Web UI
-- Start the web server: `bun run web` (binds 127.0.0.1, default port 8788; override with `IA_PORT` or `web.port` in config.json), then open `http://127.0.0.1:8788`.
-- Full feature surface of the CLI in the browser: workspaces (multi-workspace concurrent turns), topics, streaming chat, tool cards with full-args approval, memory/KB/todos/tasks/rules panels, model picker, Settings (API keys / models / catalog / router mode), Cmd/Ctrl+K command palette, English/中文 UI (Settings → General).
-- CLI and Web share the same core and database; don't run heavy turns in both at the same time on the same topic.
+- **Never forget** — every exchange is stored verbatim and retrieved across all sessions/topics (SQLite FTS5 + optional vectors). Decisions are two-state (`proposed` → `confirmed`) with end-of-answer conflict reminders.
+- **Self-growing knowledge base** — web searches and fetches automatically seed domains, outline, and index content; hot nodes expand to full text in the background; stale content re-verifies itself on hit. When it finds a new domain, it asks you (or judges sustained interest and builds it proactively).
+- **Sub-agents with a verification loop** — dispatch well-specified work to isolated background agents with live progress streaming; when they finish, a main-agent turn **automatically verifies the result against acceptance criteria** and can send it back for revision (bounded), then reports to you.
+
+## Highlights
+
+- **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools but shares one global memory. Multi-workspace concurrent turns in the Web UI.
+- **Self-growing KB** — `web_search`/`web_fetch` auto-seed domains & outlines (no manual seeding, no router required); heat-based background expansion; freshness re-verification on hit; `kb_expand` for on-demand deepening; capacity-based shrinking.
+- **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory.
+- **Multi-provider** — Kimi, DeepSeek, OpenAI, Anthropic, OpenRouter, Ollama… with a models.dev catalog, runtime `/model` switching (persisted), and `/login` key storage.
+- **Web search that works behind firewalls** — pluggable backends (DuckDuckGo/SearXNG/Brave/Tavily) with **Context7 MCP fallback** and automatic Windows system-proxy detection (search traffic only; model API stays direct).
+- **Coding tools done carefully** — edit/write with optimistic locks, per-turn file snapshots + `/undo`, path guard with read-only whitelists, approval flow with full args.
+- **Program-driven by design** — memory injection, web pre-retrieval, error-driven search, KB growth: all triggered by the runtime, not by asking the model nicely.
+
+## Quickstart
+
+```bash
+bun install
+cp config.example.json config.json   # edit if needed
+bun run start                        # CLI
+bun run web                          # Web UI → http://127.0.0.1:8788
+```
+
+- Windows: `setup.bat` (install + typecheck + launch) or `start.bat` / `web.bat`.
+- API key: set provider env var (e.g. `KIMI_API_KEY`) or `/login <provider>` after launch (saved to `%USERPROFILE%\.infinity-agent\auth.json`).
+- Requires [Bun](https://bun.sh). Data lives in `./data/` (SQLite + JSONL logs) — delete it for a clean slate.
+
+## How it works
+
+```
+you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any provider via ModelPort)
+          │                                        │
+          │   program-driven, every turn:          │   tools: files/shell/web/memory/kb/todo
+          │   memory retrieval ─┐                  │   background tasks (sub-agents)
+          │   KB retrieval ─────┼─► context        │     └─ auto verify → revise loop
+          │   web pre-retrieval ┘                  │
+          ▼                                        ▼
+        SQLite: messages/chunks/facts/topics/tasks/kb_*  +  JSONL logs
+```
+
+## Documentation
+
+| Doc | Content |
+|---|---|
+| `docs/architecture.md` | Full design (v0.5 direction + numbered design decisions §14–§20) |
+| `docs/HANDOFF.md` | Module map + prioritized test checklist (P0–P7) |
+| `docs/web/PROTOCOL.md` | Web REST/WS protocol contract |
+| `docs/M0_ROUTING_VALIDATION_2026-12-03.md` | Routing prototype validation report (why auto-routing is off by default) |
+| `docs/TEST_LOG_*.md` | Production test/fix logs |
+| `docs/FUNCTION_INDEX.md` | Function index + change log |
+
+## Status
+
+Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won — see the M0 validation report).
+
+---
+
+## Reference
 
 ### Embeddings backend
 - Default backend is `lexical` (no extra package, offline-friendly).
 - To use transformer embeddings, set `embedding.backend` to `transformers` or `auto`, then manually install `@huggingface/transformers`.
 - Transformer backend downloads model weights from the internet on first run.
 
-## Commands
-- `/help`
-- `/topics`
-- `/topic <id-prefix|title-substring>`
-- `/new [title]`
-- `/rename <title>`
-- `/session`
-- `/session list`
-- `/session new <path> [title]`
-- `/session switch <n|id-prefix>`
-- `/session rename <title>`
-- `/rules`
-- `/rules reload`
-- `/todo`
-- `/compact`
-- `/wrong <id-prefix|title-substring|new>` (auto routing mode only)
-- `/debug route` (auto routing mode only)
-- `/debug context`
-- `/debug check`
-- `/debug memory`
-- `/memory [query]`
-- `/memory forget <id>`
-- `/memory confirm <id>`
-- `/decide [id]`
-- `/memory reindex`
-- `/kb`
-- `/kb domain add <name> <seed-url-or-host>...`
-- `/kb ingest <path> [domain]`
-- `/kb add <url> [domain]`
-- `/kb outline <domain> <url>`
-- `/kb pin <id>`
-- `/kb forget <id>`
-- `/kb status <id> ok|needs_review`
-- `/task <prompt>`
-- `/task show <id>`
-- `/task cancel <id>`
-- `/tasks`
-- `/undo`
-- `/model`
-- `/model <filter>`
-- `/model <provider>/<model>`
-- `/model refresh`
-- `/login [provider]`
-- `/logout <provider>`
-- `/keys`
-- `/stats` (auto routing mode only)
-- `/exit`
+### Commands
+- `/help` `/exit`
+- Topics: `/topics` `/topic <id|title>` `/new [title]` `/rename <title>` `/wrong <target>` (auto routing) `/compact` `/todo`
+- Sessions: `/session` `/session list` `/session new <path> [title]` `/session switch <n|id>` `/session rename <title>`
+- Memory: `/memory [query]` `/memory forget <id>` `/memory confirm <id>` `/memory reindex` `/decide [id]` `/debug memory` `/debug context` `/debug check`
+- KB: `/kb` `/kb domain add <name> <host>...` `/kb ingest <path> [domain]` `/kb add <url> [domain]` `/kb outline <domain> <url>` `/kb pin <id>` `/kb forget <id>` `/kb status <id> ok|needs_review`
+- Tasks: `/task <prompt>` `/tasks` `/task show <id>` `/task cancel <id>`
+- Models: `/model` `/model <filter>` `/model <provider>/<model>` `/model refresh` `/login [provider]` `/logout <provider>` `/keys`
+- Files: `/undo` `/rules` `/rules reload`
+- Routing (auto mode only): `/stats` `/debug route`
 
-## Multi-provider models
+### Multi-provider models
 - Configure providers under `providers` and runtime choices under `models.main` / `models.aux` (aux defaults to main).
-- Built-in provider presets are available by name (without redefining provider blocks): `kimi-code-cn`, `kimi-code-global`, `moonshot-cn`, `moonshot`, `openai`, `deepseek`, `openrouter`, `zai-coding`, `ollama`, `anthropic`.
-- Legacy `provider` config is still supported and auto-mapped to `providers.default` + `models.main`.
-- Runtime switch (not persisted): `/model` (numbered picker), `/model <filter>` (filtered numbered picker), `/model <provider>/<model>` (direct switch).
-- Catalog refresh: `/model refresh` (forces models.dev refresh now).
-- Status line includes active model id.
+- Built-in provider presets: `kimi-code-cn`, `kimi-code-global`, `moonshot-cn`, `moonshot`, `openai`, `deepseek`, `openrouter`, `zai-coding`, `ollama`, `anthropic`.
+- Legacy `provider` config is auto-mapped to `providers.default` + `models.main`.
+- `/model` switches at runtime **and persists** (`data/runtime-state.json`; falls back to config default if the saved selection becomes unavailable).
+- `/model refresh` forces a models.dev catalog refresh; catalog metadata provides display names and context windows.
 
-## API key persistence
-- `/login [provider]` saves API keys to `%USERPROFILE%\\.infinity-agent\\auth.json` (plaintext; protect your account yourself).
-- `/logout <provider>` deletes the saved key for that provider.
-- `/keys` shows key source per provider (`env`, `saved`, `missing`, `local`) and masks saved keys like `sk-ab...yz`.
-- `/login` uses normal terminal input (`API key:`), so typed characters are visible.
+### API key persistence
+- `/login [provider]` saves keys to `%USERPROFILE%\.infinity-agent\auth.json` (plaintext; protect your account yourself).
+- `/keys` shows key source per provider (`env`, `saved`, `missing`, `local`) with masked display.
 
-## models.dev catalog
-- On startup, the app loads cached `models.dev` data from `<dataDir>/cache/models-dev.json` when present.
-- If cache is stale (`catalog.ttlHours`, default 24h), it refreshes in background without blocking startup.
-- If refresh fails, the app silently keeps cache or falls back to presets and writes a warning event to JSONL logs.
-- `catalog.enabled` defaults to `true`.
-
-## Web search and grounding
+### Web search and grounding
 - Tools: `web_search` and `web_fetch`.
-- Search backends: `duckduckgo` (default), `searxng`, `brave`, `tavily`, `off`.
-- Fallback: on any primary-backend failure, search falls back to Context7 docs via MCP (`search.fallbackBackend`, default `context7`, set `"off"` to disable; optional `CONTEXT7_API_KEY` env raises rate limits).
-- Proxy (`search.proxyURL`, default `null`): routes **search/fetch traffic only** through an HTTP proxy (model API stays direct). On Windows, when `proxyURL` is null and `search.proxyAutoDetect` is `true` (default), the system proxy is auto-detected from the registry at startup (banner shows `search-proxy=... (system)`).
-- Program-triggered pre-retrieval can inject web evidence for time-sensitive/correction prompts.
-- Shell tool failures can auto-append related web results for common dependency/CLI/API errors.
-- Privacy: web search/fetch sends queries/URLs to third-party services you configure.
-- **TUI/WebUI note**: `search.backend`, `search.fallbackBackend`, `search.proxyURL`, `search.proxyAutoDetect` are per-machine settings — expose them in the settings UI (proxy is machine-specific, e.g. `http://127.0.0.1:7897`; never ship a concrete value in defaults).
+- Backends: `duckduckgo` (default), `searxng`, `brave`, `tavily`, `off`; `search.fallbackBackend` = `context7` (default) falls back to Context7 docs via MCP on any primary failure (`CONTEXT7_API_KEY` env optional).
+- Proxy (`search.proxyURL`, default `null`): routes **search/fetch traffic only** through an HTTP proxy (model API stays direct). On Windows, `search.proxyAutoDetect` (default `true`) reads the system proxy from the registry at startup.
+- Program-triggered pre-retrieval injects web evidence for time-sensitive/correction prompts; shell tool failures auto-append related results for common dependency/CLI/API errors.
 
-## Vector memory retrieval (optional)
-- Enabled only when `embedding.backend` is `transformers` (or `auto` and transformer module loads).
-- Stores normalized float32 vectors in SQLite (`chunk_vectors`, `fact_vectors`) and blends vector+BM25 retrieval.
-- `/memory reindex` queues full re-embedding.
+### Memory behavior
+- One global SQLite memory shared across topics/sessions, filtered by scope (`user`/`project`/`topic`).
+- Body = verbatim exchange chunks; plus light facts (`correction`/`preference`/`decision`/`fact`).
+- Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, or phrases like `就这样定了` / `decided`.
+- Conflict reminders appear at the end of answers only when real conflicts exist; secrets are redacted before persistence.
+- Retrieval: hybrid BM25 + overlap/scope/recency/time-window boosts; numeric/symbol-only queries (`1+1=3`, `4.6.1`) fall back to substring matching.
 
-## Knowledge base (KB)
-- Adds local/domain knowledge storage with layered nodes (`L1 outline`, `L2 section`, `L3 full`) and structural chunking.
-- Auto tools: `kb_search`, `kb_read`, `kb_outline`; approval-required tool: `kb_ingest`.
-- Retrieval runs before each main request and injects "Knowledge base excerpts (with sources)" with a safety guard line.
-- `web_fetch` callbacks can auto-upsert known seeded domains.
+### Background compaction
+- When non-compacted history exceeds `triggerRatio × contextBudgetTokens` (default 0.65 × 24000), an aux background pass compacts older messages into the topic card + `working_state` + proposed facts; recent exchanges stay verbatim; `/compact` forces it.
 
-## Background tasks
-- `/task <prompt>` queues a background task with its own topic.
-- `/tasks`, `/task show <id>`, `/task cancel <id>` manage task lifecycle.
-- Task completion writes an inbox notification into the parent topic and prints `[task #id done] ...`.
-- Default background task toolset is read-only unless `tasks.allowWrite=true`.
+### Knowledge base (KB)
+- Layered nodes (`L1 outline` / `L2 section` / `L3 full`) with structural chunking and per-domain capacity.
+- **Self-seeding**: unknown content hosts from `web_search`/`web_fetch` auto-create domains, index pointer/content nodes, and fetch a one-time sitemap outline — no manual seeding required.
+- **Self-judgment**: hot nodes (≥3 hits) expand to full text in the background; stale nodes re-fetch on hit (identical content extends freshness, changes are versioned in `kb_history`, lower-tier sources are marked `disputed`).
+- **Suggestions**: newly discovered domains appear in the KB panel as suggestion cards — accept spawns a domain-build sub-agent, dismiss silences them; sustained session interest (≥5 related messages/3d on a tier-1 domain) can auto-start builds (`kb.autoBuild`, 6h quiet period).
+- Tools: `kb_search`, `kb_read`, `kb_outline`, `kb_expand`, `kb_ingest` (approval).
 
-## File snapshots and undo
-- Before `edit_file` / `write_file`, original file content is snapshotted for the current turn.
-- `/undo` restores all files changed in the last user turn of the current topic (with confirmation).
+### Background tasks (sub-agents)
+- `/task <prompt>` or the `spawn_task` tool queues an isolated background agent with its own topic.
+- Contract-based prompts (dispatch gate in the tool description): long/bulky/fresh-attention work only; quick lookups stay in the main loop.
+- Live progress (tool cards + streaming text) in the Web UI; read-only toolset by default (`tasks.allowWrite=true` to allow writes); no permission prompts inside tasks.
+- Completion lands in `pending_review` and **auto-starts a main-agent verification turn** (`tasks.autoVerify`, default on): accept closes it; revise sends feedback back for another run (max 3 revisions).
+- `send_to` tool delivers prompts into any topic's inbox — including other sessions (context-affine dispatch).
 
-## Persona and language (optional)
-- `persona.enabled` defaults to `false`.
-- `language.thinking` defaults to `auto`; `language.reply` defaults to `follow_user`.
-- Disabled by default so existing prompt behavior stays unchanged.
+### File snapshots and undo
+- Before `edit_file` / `write_file`, original content is snapshotted per turn; `/undo` restores all files changed in the last user turn of the current topic (with confirmation).
 
-## Memory behavior
-- Memory is shared across topics/sessions in one global SQLite DB and filtered by scope (`user`/`project`/`topic`).
-- Primary memory body is verbatim exchange chunks (`user + assistant`), plus light facts (`correction`/`preference`/`decision`/`fact`).
-- Decision facts saved by the model are `proposed` first; they become `confirmed` via `/decide`, `/memory confirm <id>`, or explicit confirmation phrases in user input.
-- Confirmation phrase examples: `就这样定了`, `就这么定`, `确定了`, `定了`, `confirmed`, `let's go with`, `decided`.
-- Conflict reminders are never blocking and should appear at the end of the assistant answer only when real conflicts exist.
-- Secret-like strings are redacted before persistence to messages, chunks, facts, and logs.
-- Topic todo list is persisted per topic via `todo_write`/`todo_read` and shown with `/todo`.
+### Tool permissions
+- Default auto-approve: read/search/memory/todo tools; `tools.autoApprove` lists exceptions (`"*"` approves everything).
+- Others prompt with full args: `Allow <tool> <summary>? [y]es/[n]o/[a]lways this session`.
+- Tools: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`, `kb_*`, `spawn_task`, `task_verify`, `send_to`.
 
-## Context + memory injection
-- Before each main request, the runtime retrieves relevant chunks/facts (hybrid BM25 + overlap/scope/recency/time-window boosts) and prepends them right before the current user message.
-- A separate block includes relevant **confirmed** decisions/preferences/corrections and instructs the model to append end-of-answer conflict reminders if needed.
-- Status line includes `mem N` and `conflict-check K`; memory injection events are logged to JSONL.
-- User-core confirmed preferences/corrections are injected in system context (small stable prefix).
+### Key config
+- `providers` + `models.main` / `models.aux` — provider-agnostic models.
+- `search.*` — backend, fallback, proxy (`proxyURL`, `proxyAutoDetect`), pre-retrieval, timeouts.
+- `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
+- `tasks.*` — `maxConcurrent`, `allowWrite`, `autoVerify`.
+- `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize).
+- `memory.*` — injection budget, compaction controls.
+- `tools.*` — `maxOutputChars`, `allowOutsideCwd`, `readOnlyPaths` (read-only whitelist outside cwd), `autoApprove`.
+- `rules.*`, `catalog.*`, `persona.*`, `language.*`, `router.mode` (`"off"` default / `"auto"`).
 
-## Background compaction
-- Enabled by `memory.compaction.enabled` (default `true`).
-- When non-compacted topic history exceeds `triggerRatio * contextBudgetTokens`, an aux background pass compacts older messages into:
-  - updated topic card,
-  - `working_state`,
-  - proposed extracted facts.
-- Recent exchanges remain un-compacted; swap is applied at next turn boundary (no mid-turn replacement).
-- Status line shows `↻ compacted (+N facts)` once after swap.
-- `/compact` runs compaction immediately for the current topic (still keeps recent exchanges and skips if already running).
+See `config.providers.example.json` for provider preset examples.
 
-## Session-scoped project rules
-- Enabled by default (`rules.enabled: true`, `rules.maxTokens: 4000`).
-- Loads user rule file: `~/.infinity-agent/AGENTS.md`.
-- Loads project rule file by walking current session cwd upward (first found per directory): `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, stopping at `.git` or `.p4config`/`P4CONFIG`.
-- Rules are injected into system context (after base instructions, before topic card).
-- Use `/rules` to inspect loaded files and token estimates; `/rules reload` to refresh.
-
-## M0 behavior
-- Routing default is manual (`router.mode = "off"`): messages stay on current topic; if none exists, one is created from the message.
-- Optional automatic mode (`router.mode = "auto"`): rule -> similarity -> optional LLM fallback.
-- Embeddings are optional. If transformer backend is unavailable/fails in `auto`, backend falls back to lexical similarity.
-- Logs: `data/logs/YYYY-MM-DD.jsonl`
-- DB: `data/agent.db`
-- Tool calls are enabled through model tool-calling loops with per-tool permission prompts.
-
-## Tool permissions
-- Auto-approved by default: `read_file`, `list_dir`, `glob`, `grep`, `memory_search`, `memory_save`, `memory_forget`.
-- Other tools prompt: `Allow <tool> <summary>? [y]es/[n]o/[a]lways this session:`
-- Tools available: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`.
-
-## Key config additions
-- `providers` + `models.main` / `models.aux`: provider-agnostic model configuration.
-- `search.*`: web search backend, pre-retrieval, tool-error search, timeout/budget controls.
-- `persona.*`, `language.*`: optional style/language controls.
-- `router.mode`: `"off"` (default) or `"auto"`.
-- `context.globalTail`: default `false`.
-- `agent.maxSteps`: tool loop max iterations (default `25`).
-- `memory.injectTokenBudget`: per-turn memory injection token budget (default `4000`).
-- `kb.injectTokenBudget`: per-turn KB injection token budget (default `2500`).
-- `tasks.maxConcurrent`: max concurrent background tasks (default `1`).
-- `tasks.allowWrite`: allow background task write tools (default `false`).
-- `memory.compaction`: background compaction controls.
-- `tools.maxOutputChars`: truncate tool output (default `12000`).
-- `tools.allowOutsideCwd`: allow paths outside cwd (default `false`).
-- `tools.autoApprove`: tool names that skip the confirmation prompt; `"*"` (the default) auto-approves all tools.
-- `rules.enabled` / `rules.maxTokens`: project-rules loading and token budget.
-- `catalog.enabled` + `catalog.ttlHours`: models.dev catalog refresh toggle/TTL.
-
-See `config.providers.example.json` for alternative provider presets/examples.
-
-## Manual validation flow (design doc 12.6)
+### Manual validation flow (design doc 12.6)
 1. Prepare 2-3 topics (unrelated / overlapping wording / same domain) with canary facts.
 2. Interleave within one session every 1-2 turns for 20-30 turns.
 3. Check each turn for canary leakage, implicit cross-topic assumptions, and positive-control carry-over correctness.
 4. If contamination appears, inspect `/debug context` and `/debug route`.
 5. Record cases externally (scenario, turn, source, evidence) for threshold tuning.
 
-## Notes
-- If the selected provider API key is missing, app still starts and suggests `/login <provider>`; message sends fail gracefully.
-- `/topic` switches topic only; `/wrong` records routing corrections for accuracy.
-- `/stats` accuracy is computed as `1 - (/wrong corrections / decisions)`.
-- `/debug check` runs only on demand and uses the model.
-
-
+### Notes
+- Missing provider API key: app still starts and suggests `/login <provider>`; message sends fail gracefully.
+- Logs: `data/logs/YYYY-MM-DD.jsonl`; DB: `data/agent.db`.

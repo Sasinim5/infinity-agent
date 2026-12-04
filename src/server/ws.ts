@@ -99,14 +99,52 @@ export async function handleWsMessage(
   }
 }
 
+/**
+ * Auto-start a main-agent verification turn when a background task finishes
+ * (tasks.autoVerify). Returns false when the session is busy or the target is
+ * invalid — in that case the inbox notice simply waits for the next natural
+ * turn (existing behavior).
+ */
+export async function tryAutoTaskVerifyTurn(
+  ctx: AppContext,
+  hub: Hub,
+  approvals: ApprovalRegistry,
+  sessionId: string,
+  topicId: string,
+  text: string,
+): Promise<boolean> {
+  if (activeTurns.has(sessionId)) {
+    return false;
+  }
+  const session = ctx.store.getSession(sessionId);
+  if (!session) {
+    return false;
+  }
+  const topic = ctx.store.getTopic(topicId);
+  if (!topic || topic.session_id !== sessionId) {
+    return false;
+  }
+  const turnId = `t_${++turnCounter}`;
+  activeTurns.set(sessionId, { turnId, topicId });
+  let runtime: SessionRuntime;
+  try {
+    runtime = await ctx.getOrCreateRuntime(session);
+  } catch {
+    activeTurns.delete(sessionId);
+    return false;
+  }
+  hub.broadcast({ type: "turn.start", sessionId, turnId, topicId });
+  void runTurn(ctx, hub, approvals, runtime, turnId, text, topic);
+  return true;
+}
+
 async function handleMessageSend(
   ctx: AppContext,
   hub: Hub,
   approvals: ApprovalRegistry,
   ws: Socket,
   msg: WsMessage,
-): Promise<void> {
-  const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+): Promise<void> {  const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
   const text = typeof msg.text === "string" ? msg.text : "";
   if (!sessionId || !text.trim()) {
     hub.send(ws, errorEnvelope("sessionId and text are required", "message.send"));
