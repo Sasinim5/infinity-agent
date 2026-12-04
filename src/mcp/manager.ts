@@ -20,9 +20,13 @@ const CONNECT_TIMEOUT_MS = 30000;
 const CALL_TIMEOUT_MS = 60000;
 
 /** Tool names must match [a-zA-Z0-9_-]+ for function-calling APIs. */
+export function mcpServerPrefix(server: string): string {
+  return `mcp__${server.replace(/[^a-zA-Z0-9_-]/g, "_")}__`;
+}
+
 export function mcpToolName(server: string, tool: string): string {
   const clean = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, "_");
-  return `mcp__${clean(server)}__${clean(tool)}`;
+  return `${mcpServerPrefix(server)}${clean(tool)}`;
 }
 
 interface McpCallTarget {
@@ -154,6 +158,40 @@ export class McpManager {
     return null;
   }
 
+  /**
+   * MCP-first enforcement: when a CONNECTED server declares this workspace via
+   * `enforceFor`, direct file writes are gated in favor of its tools. Returns
+   * null when no enforcement applies (server missing/errored → fallback to
+   * normal file tools, exactly the requested behavior).
+   */
+  enforcementFor(
+    workspaceCwd: string,
+    filePath?: string,
+  ): { server: string; extensions: string[] | null } | null {
+    const normalize = (p: string) => p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const cwdNorm = normalize(workspaceCwd);
+    for (const entry of this.servers.values()) {
+      if (entry.state.status !== "connected") {
+        continue;
+      }
+      const prefixes = entry.config.enforceFor ?? [];
+      if (!prefixes.some((prefix) => cwdNorm.startsWith(normalize(prefix)))) {
+        continue;
+      }
+      const extensions = entry.config.enforceExtensions?.length
+        ? entry.config.enforceExtensions
+        : null;
+      if (extensions && filePath) {
+        const lower = filePath.toLowerCase();
+        if (!extensions.some((ext) => lower.endsWith(ext))) {
+          continue;
+        }
+      }
+      return { server: entry.config.name, extensions: extensions ?? null };
+    }
+    return null;
+  }
+
   async callTool(target: McpCallTarget, args: Record<string, unknown>): Promise<string> {
     const entry = this.servers.get(target.server);
     if (!entry) {
@@ -180,5 +218,11 @@ export class McpManager {
     await Promise.all(
       [...this.servers.values()].map((entry) => entry.client.reset().catch(() => null)),
     );
+    // Keep the invariant "enforcement active ⟺ status connected" true even
+    // after teardown (e.g. tests or future in-process restarts).
+    for (const entry of this.servers.values()) {
+      entry.state.status = "error";
+      entry.state.error = entry.state.error ?? "disconnected";
+    }
   }
 }

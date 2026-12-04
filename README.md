@@ -106,6 +106,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - Declare servers under `mcp.servers` in `config.json`: local stdio servers via `command` (array, e.g. `["npx", "-y", "some-mcp-server"]`, optional `env`/`cwd`), remote streamable-HTTP servers via `url` (optional `headers`); `"enabled": false` disables an entry.
 - On startup each server is connected in the background (`initialize` → `tools/list`); its tools appear to the model as `mcp__<server>__<tool>` and follow the same approval policy as built-in tools (`tools.autoApprove`).
 - The topbar shows an **MCP pill** next to the memory chips: green when every server is connected, amber with a per-server list (status, tool count, error, one-click reconnect) when anything is off. Servers that fail never block startup or other servers.
+- **MCP-first enforcement** (program-driven, not model discretion): a server may claim workspaces via `enforceFor` (cwd prefixes) and optionally `enforceExtensions`. While that server is connected, `edit_file`/`write_file` on matching files are hard-rejected with a pointer to the server's tools — direct file edits become the automatic fallback only when the MCP server is unavailable. (`shell` is not gated; it stays available for builds/git.)
 - Tools only (resources/prompts not yet); MCP tools are not exposed to background sub-agents.
 
 ### Web search and grounding
@@ -153,7 +154,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - `search.*` — backend, fallback, proxy (`proxyURL`, `proxyAutoDetect`), pre-retrieval, timeouts.
 - `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
 - `tasks.*` — `maxConcurrent`, `allowWrite`, `autoVerify`.
-- `mcp.servers` — MCP servers to connect (stdio `command` or HTTP `url`); their tools are exposed as `mcp__<server>__<tool>`.
+- `mcp.servers` — MCP servers to connect (stdio `command` or HTTP `url`); their tools are exposed as `mcp__<server>__<tool>`. `enforceFor`/`enforceExtensions` claim workspaces so matching file writes must go through the server's tools while it is connected.
 - `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize).
 - `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), compaction controls.
 - `tools.*` — `maxOutputChars`, `allowOutsideCwd`, `readOnlyPaths` (read-only whitelist outside cwd), `autoApprove`.

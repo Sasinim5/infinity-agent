@@ -16,6 +16,7 @@ import type { SearchConfig } from "../config";
 import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
 import type { McpManager } from "../mcp/manager";
+import { mcpServerPrefix } from "../mcp/manager";
 import type { TopicTodoItem } from "../topics/topics";
 import { redactSecrets } from "../util/redact";
 import { assertPathReadable, assertWithinCwd } from "../util/paths";
@@ -385,7 +386,22 @@ export class ToolRegistry {
 
   getSchemas(): ChatToolDefinition[] {
     this.syncMcpTools();
-    return [...this.tools.values()].map((tool) => tool.schema);
+    // MCP-first enforcement: mark gated write tools so the model sees the
+    // restriction before attempting a call (run() enforces it regardless).
+    const enforcement = this.mcpManager?.enforcementFor(this.cwd) ?? null;
+    return [...this.tools.values()].map((tool) => {
+      const name = tool.schema.function.name;
+      if (enforcement && (name === "edit_file" || name === "write_file")) {
+        return {
+          ...tool.schema,
+          function: {
+            ...tool.schema.function,
+            description: `${tool.schema.function.description ?? ""} [DISABLED in this workspace while MCP server "${enforcement.server}" is connected — use ${mcpServerPrefix(enforcement.server)}* tools instead${enforcement.extensions ? ` for ${enforcement.extensions.join("/")} files` : ""}]`,
+          },
+        };
+      }
+      return tool.schema;
+    });
   }
 
   async run(
@@ -466,6 +482,33 @@ export class ToolRegistry {
         durationMs: Date.now() - started,
         isError: true,
       };
+    }
+
+    // MCP-first enforcement: while a server that claims this workspace is
+    // connected, direct writes to its files are rejected with guidance; the
+    // gate lifts automatically when the server is unavailable.
+    if (request.name === "edit_file" || request.name === "write_file") {
+      const pathArg = typeof parsedArgs.path === "string" ? parsedArgs.path : undefined;
+      const enforcement = this.mcpManager?.enforcementFor(this.cwd, pathArg) ?? null;
+      if (enforcement) {
+        const output =
+          `direct file writes are disabled in this workspace while MCP server "${enforcement.server}" is connected` +
+          `${enforcement.extensions ? ` (for ${enforcement.extensions.join("/")} files)` : ""} — ` +
+          `use its tools instead (${mcpServerPrefix(enforcement.server)}*). ` +
+          `This restriction lifts automatically if the MCP server becomes unavailable.`;
+        onTrace?.({
+          name: request.name,
+          summary: "blocked: MCP-first enforcement",
+          ok: false,
+          chars: output.length,
+        });
+        return {
+          ok: false,
+          output,
+          durationMs: Date.now() - started,
+          isError: true,
+        };
+      }
     }
 
     const summary = summarizeArgs(parsedArgs, request.name);

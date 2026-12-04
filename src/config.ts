@@ -120,6 +120,13 @@ export interface McpServerEntry {
   url?: string;
   headers?: Record<string, string>;
   enabled?: boolean;
+  /** Workspace path prefixes where this server's tools take priority: while the
+      server is connected, direct file writes (edit_file/write_file) inside these
+      workspaces are rejected in favor of the server's MCP tools. */
+  enforceFor?: string[];
+  /** Restrict enforcement to these file extensions (e.g. [".tscn", ".gd"]).
+      Absent = every file write in the enforced workspace is gated. */
+  enforceExtensions?: string[];
 }
 
 export interface McpConfig {
@@ -705,6 +712,14 @@ function mergeConfig(partial: unknown): AgentConfig {
               )
             : undefined,
           enabled: typeof raw.enabled === "boolean" ? raw.enabled : undefined,
+          enforceFor: Array.isArray(raw.enforceFor)
+            ? raw.enforceFor.filter((p): p is string => typeof p === "string" && p.length > 0)
+            : undefined,
+          enforceExtensions: Array.isArray(raw.enforceExtensions)
+            ? raw.enforceExtensions
+                .filter((e): e is string => typeof e === "string" && e.length > 0)
+                .map((e) => (e.startsWith(".") ? e.toLowerCase() : `.${e.toLowerCase()}`))
+            : undefined,
         }))
         .filter((entry) => entry.name.length > 0 && ((entry.command?.length ?? 0) > 0 || !!entry.url)),
     },

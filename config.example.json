@@ -64,6 +64,8 @@
       {
         "name": "filesystem",
         "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "C:\\path\\to\\dir"],
+        "enforceFor": ["C:\\path\\to\\dir"],
+        "enforceExtensions": [".tscn", ".gd"],
         "enabled": false
       },
       {

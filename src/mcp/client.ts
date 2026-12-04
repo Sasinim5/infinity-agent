@@ -5,6 +5,7 @@
  * Covers the tools capability only: initialize → tools/list → tools/call.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { McpServerEntry } from "../config";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -14,17 +15,8 @@ export interface McpToolInfo {
   inputSchema?: Record<string, unknown>;
 }
 
-export interface McpServerConfig {
-  name: string;
-  /** stdio transport: command + args (e.g. ["npx", "-y", "some-mcp-server"]). */
-  command?: string[];
-  env?: Record<string, string>;
-  cwd?: string;
-  /** streamable HTTP transport endpoint. */
-  url?: string;
-  headers?: Record<string, string>;
-  enabled?: boolean;
-}
+/** Canonical shape lives in config.ts (mcp.servers entries). */
+export type McpServerConfig = McpServerEntry;
 
 interface JsonRpcMessage {
   jsonrpc: string;
