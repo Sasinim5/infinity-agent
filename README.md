@@ -63,7 +63,7 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
 
 ## Status
 
-Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI.
+Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI, and a **skills system** — user-defined or installable skill packages with program-driven task matching and forced activation (mirroring MCP-first enforcement: matched skill must be used; generic fallback only when the skill is unavailable).
 
 ---
 
