@@ -1,5 +1,12 @@
 # Infinity Agent
 
+> [!WARNING]
+> **Early testing stage — run at your own risk.** This is a personal project under active testing, not a hardened release:
+>
+> - The local server has **no authentication** (127.0.0.1 only). Do **not** expose the port; be aware that any local process — including a malicious web page in your browser — could reach it until auth hardening lands.
+> - **Approve-all tool mode is ON by default**: the agent can run shell commands and edit files without prompting. Turn it off in **Settings → General** if you want manual approvals.
+> - Expect breaking changes. Your data (memory DB, keys, config) stays local — back up `./data/` and `~/.infinity-agent/` before upgrades.
+
 A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everything, grows its own knowledge base, and delegates work to verifiable sub-agents** — with a full Web UI and a CLI sharing the same core.
 
 Most agents forget between sessions and only know what the model was trained on. Infinity Agent is built around three program-driven mechanisms (no reliance on model self-discipline):
