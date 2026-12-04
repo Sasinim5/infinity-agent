@@ -13,8 +13,8 @@ Most agents forget between sessions and only know what the model was trained on.
 - **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools but shares one global memory. Concurrent turns across workspaces **and across topics within a workspace** (per-turn tool registries, per-topic locks); a per-session queue keeps the composer usable while any turn runs.
 - **Self-growing KB** — `web_search`/`web_fetch` auto-seed domains & outlines (no manual seeding, no router required); heat-based background expansion; freshness re-verification on hit; `kb_expand` for on-demand deepening; capacity-based shrinking.
 - **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory.
-- **Multi-provider** — Kimi, DeepSeek, OpenAI, Anthropic, OpenRouter, Ollama… with a models.dev catalog, runtime `/model` switching (persisted), and `/login` key storage.
-- **Web search that works behind firewalls** — pluggable backends (DuckDuckGo/SearXNG/Brave/Tavily) with **Context7 MCP fallback** and automatic Windows system-proxy detection (search traffic only; model API stays direct).
+- **Subscriptions & keys done right** — use the subscriptions you already have (*Login with GitHub / ChatGPT / Google*) or paste API keys. Every provider holds a **pool of keys**, and each key remembers the model last used with it: switch subscriptions from the top bar and the model follows; when one key hits a quota limit, a toast offers one-click rotation to the next.
+- **Web search that works behind firewalls** — pluggable backends (DuckDuckGo/SearXNG/Brave/Tavily) with **Context7 MCP fallback**; one proxy setting (Settings → Network, with a connection test) covers search, OAuth logins and providers that need it, plus automatic Windows system-proxy detection.
 - **Coding tools done carefully** — edit/write with optimistic locks, per-turn file snapshots + `/undo`, path guard with read-only whitelists, approval flow with full args.
 - **Program-driven by design** — memory injection, web pre-retrieval, error-driven search, KB growth: all triggered by the runtime, not by asking the model nicely.
 
@@ -38,9 +38,9 @@ bun run web                          # Web UI → http://127.0.0.1:8788
 ```
 
 - Windows: `setup.bat` (install + typecheck + launch) or `start.bat` / `web.bat`.
-- API key: set provider env var (e.g. `KIMI_API_KEY`) or `/login <provider>` after launch (saved to `%USERPROFILE%\.infinity-agent\auth.json`).
+- Keys: paste in Settings (or OAuth login), set a provider env var, or `/login <provider>`; stored in `%USERPROFILE%\.infinity-agent\auth.json` and masked in every UI.
 - Requires [Bun](https://bun.sh). Data lives in `./data/` (SQLite + JSONL logs) — delete it for a clean slate.
-- Web UI highlights: parallel turns across topics (plus a per-session queue when busy), live-refreshing memory/KB/todos/tasks panels (memory includes recent chunks), tool cards with full-args approval, model picker, Settings, Cmd/Ctrl+K palette, English/中文 UI. The sidebar lists your topics; system/task topics live in a collapsible group at the bottom.
+- Web UI highlights: parallel turns across topics (plus a per-session queue when busy), live-refreshing memory/KB/todos/tasks panels (memory includes recent chunks), tool cards with full-args approval, model picker, **global subscription switcher** (key pill next to the model pill), Settings with providers/models/**network proxy (with test)**, Cmd/Ctrl+K palette, English/中文 UI. The sidebar lists your topics; system/task topics live in a collapsible group at the bottom.
 
 ## How it works
 
@@ -63,6 +63,7 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
 | `docs/HANDOFF.md` | Module map + prioritized test checklist (P0–P7) |
 | `docs/web/PROTOCOL.md` | Web REST/WS protocol contract |
 | `docs/M0_ROUTING_VALIDATION_2026-12-03.md` | Routing prototype validation report (why auto-routing is off by default) |
+| `docs/AB_VERIFY_LOOP_2026-12-04.md` | A/B evidence for the task verify → revise loop |
 | `docs/TEST_LOG_*.md` | Production test/fix logs |
 | `docs/FUNCTION_INDEX.md` | Function index + change log |
 
@@ -92,19 +93,25 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 
 ### Multi-provider models
 - Configure providers under `providers` and runtime choices under `models.main` / `models.aux` (aux defaults to main).
-- Built-in provider presets: `kimi-code-cn`, `kimi-code-global`, `moonshot-cn`, `moonshot`, `openai`, `deepseek`, `openrouter`, `zai-coding`, `ollama`, `anthropic`.
+- Built-in provider presets: `kimi-code-cn`, `kimi-code-global`, `moonshot-cn`, `moonshot`, `openai`, `deepseek`, `openrouter`, `zai-coding`, `ollama`, `anthropic`, plus subscription-login providers `github-copilot`, `chatgpt`, `google`.
 - Legacy `provider` config is auto-mapped to `providers.default` + `models.main`.
 - `/model` switches at runtime **and persists** (`data/runtime-state.json`; falls back to config default if the saved selection becomes unavailable).
 - `/model refresh` forces a models.dev catalog refresh; catalog metadata provides display names and context windows.
 
-### API key persistence
-- `/login [provider]` saves keys to `%USERPROFILE%\.infinity-agent\auth.json` (plaintext; protect your account yourself).
-- `/keys` shows key source per provider (`env`, `saved`, `missing`, `local`) with masked display.
+### Subscriptions, keys & OAuth logins
+- **Key pool**: each provider holds multiple keys (`auth.json` v2, auto-migrated from the single-key format). One key is active per provider; env vars still win when set. `/keys` or Settings shows the pool with masked display (`sk-ab...yz`); raw key material never leaves the server in any REST/WS response.
+- **Key = subscription**: every key remembers the model last used with it. Activating a key from the top-bar switcher (or Settings) also switches the main model to that key's model — or the provider's default model if it has none yet.
+- **Quota rotation**: on 402/429/quota errors the UI offers one-click rotation to the next key in the pool (model follows).
+- **OAuth logins** (no API key needed, tokens auto-refresh and persist back into the pool):
+  - `github-copilot` — device code flow: enter the shown code at `github.com/login/device`; short-lived Copilot session tokens are exchanged and refreshed automatically.
+  - `chatgpt` — browser PKCE flow for ChatGPT/Codex subscriptions (loopback callback on port 1455; keep it free during login).
+  - `google` — browser PKCE flow (gemini-cli public client) against the Code Assist API, with automatic project provisioning on first use.
+- Proxy for OAuth/model traffic: Settings → Network (see below).
 
 ### Web search and grounding
 - Tools: `web_search` and `web_fetch`.
 - Backends: `duckduckgo` (default), `searxng`, `brave`, `tavily`, `off`; `search.fallbackBackend` = `context7` (default) falls back to Context7 docs via MCP on any primary failure (`CONTEXT7_API_KEY` env optional).
-- Proxy (`search.proxyURL`, default `null`): routes **search/fetch traffic only** through an HTTP proxy (model API stays direct). On Windows, `search.proxyAutoDetect` (default `true`) reads the system proxy from the registry at startup.
+- Proxy (`search.proxyURL`, default `null`): configurable live in **Settings → Network** (with a connection test; empty URL + auto-detect re-reads the system proxy immediately). One setting covers search/fetch traffic, OAuth logins, and model providers that need it (Copilot/ChatGPT/Gemini). On Windows, `search.proxyAutoDetect` (default `true`) reads the system proxy from the registry at startup.
 - Program-triggered pre-retrieval injects web evidence for time-sensitive/correction prompts; shell tool failures auto-append related results for common dependency/CLI/API errors.
 
 ### Memory behavior
