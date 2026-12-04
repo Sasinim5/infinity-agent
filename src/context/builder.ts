@@ -175,7 +175,14 @@ export function buildMainContext(input: {
     });
   }
 
-  let finalUserMessage = userMessage;
+  /* Program-injected context (memory / KB / web / decisions / global tail /
+     todos) is delivered as a SEPARATE user-role message immediately before the
+     user's typed text, wrapped in explicit boundary labels — so the model never
+     mistakes injected memory for something the user said. Role "user" (not
+     "system") on purpose: the Anthropic adapter hoists system messages into the
+     top-level system param, which would move per-turn content out of its
+     recency position and break prompt caching. */
+  const contextBlocks: string[] = [];
   const memoryPrefixBlocks = [
     input.pendingVerificationsBlock?.trim() ?? "",
     input.webResultsBlock?.trim() ?? "",
@@ -183,8 +190,8 @@ export function buildMainContext(input: {
     input.injectedMemoryBlock?.trim() ?? "",
   ].filter((block) => block.length > 0);
   if (memoryPrefixBlocks.length > 0) {
-    const memoryPrefix = `${memoryPrefixBlocks.join("\n\n")}\n\n`;
-    finalUserMessage = `${memoryPrefix}${finalUserMessage}`;
+    const memoryPrefix = memoryPrefixBlocks.join("\n\n");
+    contextBlocks.push(memoryPrefix);
     const memoryTokens = estimateTokens(memoryPrefix);
     tokenEstimate += memoryTokens;
     composition.push({
@@ -204,10 +211,9 @@ export function buildMainContext(input: {
         (m) => `[topic:${m.topic_id}] ${m.role}: ${m.content.slice(0, 300)}`,
       );
       const tailText = buildGlobalTailBlock(tailLines);
-      const tailPrefix = `${tailText}\n\n`;
-      finalUserMessage = `${tailPrefix}${finalUserMessage}`;
+      contextBlocks.push(tailText);
 
-      const tailTokens = estimateTokens(tailPrefix);
+      const tailTokens = estimateTokens(tailText);
       tokenEstimate += tailTokens;
       composition.push({
         block: "global-tail",
@@ -221,7 +227,7 @@ export function buildMainContext(input: {
   if (todoBlock) {
     const todoTokens = estimateTokens(todoBlock);
     if (todoTokens <= (input.todoTokenBudget ?? 600)) {
-      finalUserMessage = `${todoBlock}\n\n${finalUserMessage}`;
+      contextBlocks.push(todoBlock);
       tokenEstimate += todoTokens;
       composition.push({
         block: "todo",
@@ -231,8 +237,18 @@ export function buildMainContext(input: {
     }
   }
 
-  messages.push({ role: "user", content: finalUserMessage });
-  const userTokens = estimateTokens(finalUserMessage);
+  if (contextBlocks.length > 0) {
+    messages.push({
+      role: "user",
+      content: [
+        "[System-injected context — background reference retrieved for this turn, NOT typed by the user. The user's actual message is the next message.]",
+        ...contextBlocks,
+        "[End of system-injected context]",
+      ].join("\n\n"),
+    });
+  }
+  messages.push({ role: "user", content: userMessage });
+  const userTokens = estimateTokens(userMessage);
   tokenEstimate += userTokens;
   composition.push({
     block: "user",
