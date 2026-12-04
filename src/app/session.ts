@@ -60,6 +60,8 @@ export interface TurnEvents {
   onRouteDecided(info: RouteDecidedInfo): void;
   onMemoryInjected(info: MemoryInjectedInfo): void;
   onStatus(line: string): void;
+  /** Steer messages queued while the turn ran but never consumed (turn ended first). */
+  onSteerLeftover?(texts: string[]): void;
   /** Pre-formatted notice line (replaces scattered stdout writes). */
   onNotice(text: string): void;
   confirm(
@@ -307,6 +309,28 @@ export class SessionRuntime {
       aborted = true;
     }
     return aborted;
+  }
+
+  /**
+   * Per-topic steer inboxes: user messages sent while a turn is running.
+   * Drained by the agent loop at the next step boundary (consumeNotifications)
+   * and injected as a user message; leftovers surface via onSteerLeftover.
+   */
+  private readonly steerInboxes = new Map<string, string[]>();
+
+  queueSteer(topicId: string, text: string): void {
+    const list = this.steerInboxes.get(topicId) ?? [];
+    list.push(text);
+    this.steerInboxes.set(topicId, list);
+  }
+
+  private drainSteer(topicId: string): string[] {
+    const list = this.steerInboxes.get(topicId);
+    if (!list || list.length === 0) {
+      return [];
+    }
+    this.steerInboxes.delete(topicId);
+    return list;
   }
 
   async handleUserMessage(
@@ -644,7 +668,36 @@ export class SessionRuntime {
             });
             await events.onToolEvent?.(event);
           },
-          consumeNotifications: async () => taskService.consumeTopicInbox(topic.id),
+          consumeNotifications: async () => {
+            // Steer messages (user typed while the turn runs) join the loop at
+            // this step boundary; persist them so history keeps the interjection.
+            const steers = this.drainSteer(topic.id);
+            const parts: string[] = [];
+            if (steers.length > 0) {
+              for (const text of steers) {
+                store.addMessage({
+                  sessionId: session.id,
+                  topicId: topic.id,
+                  role: "user",
+                  content: text,
+                  tokenEstimate: estimateTokens(text),
+                });
+              }
+              await logger.log("steer_injected", {
+                session_id: session.id,
+                topic_id: topic.id,
+                count: steers.length,
+              });
+              parts.push(
+                `[User interjection — the user sent this while you were working; take it into account immediately]\n${steers.join("\n")}`,
+              );
+            }
+            const inbox = await taskService.consumeTopicInbox(topic.id);
+            if (inbox.trim()) {
+              parts.push(inbox);
+            }
+            return parts.join("\n\n");
+          },
           enrichToolError: async ({ toolName, result }) => {
             if (!config.search.onToolError || toolName !== "shell") {
               return null;
@@ -696,6 +749,12 @@ export class SessionRuntime {
           this.turnEvents = null;
         }
         registry.setTurnContext(null);
+        // Steer messages that arrived too late to be consumed become normal
+        // follow-up input (the server re-queues them as a fresh turn).
+        const steerLeftover = this.drainSteer(topic.id);
+        if (steerLeftover.length > 0) {
+          events.onSteerLeftover?.(steerLeftover);
+        }
       }
       events.onContent("\n");
 

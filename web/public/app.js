@@ -191,6 +191,7 @@ function dispatch(msg) {
         updateComposerState();
       }
       return;
+    case 'turn.steer': return onTurnSteer(msg);
     case 'turn.queue':
       state.queueCount[msg.sessionId] = msg.count;
       if (msg.sessionId === state.currentSessionId) updateComposerState();
@@ -686,6 +687,19 @@ function onTurnStart(msg) {
 }
 function turnOf(msg) { return state.turns[msg.turnId]; }
 
+/* Steer: a user message injected into a running turn (sent while busy). */
+function onTurnSteer(msg) {
+  const ts = state.turns[msg.turnId];
+  if (!ts || ts.done || msg.sessionId !== state.currentSessionId) return;
+  const u = document.createElement('div');
+  u.className = 'msg user';
+  u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(msg.text)}</div></div><div class="steer-tag">${t('turn.steerBadge')}</div></div>`;
+  ts.root.appendChild(u);
+  /* keep chronology: the assistant stream continues BELOW the interjection */
+  if (ts.assistantEl) ts.root.appendChild(ts.assistantEl);
+  if (ts.root.isConnected) $('stream').scrollTop = $('stream').scrollHeight;
+}
+
 function onRouteDecided(msg) {
   const ts = turnOf(msg);
   state.lastRouteDecision[msg.sessionId] = { routeDecisionId: msg.routeDecisionId, topicId: msg.topicId };
@@ -922,7 +936,7 @@ function updateComposerState() {
   $('composerStatus').innerHTML = busy
     ? (pendingAps
       ? `<span style="color:var(--amber)">⚠ ${t('composer.waitingApproval', { n: pendingAps })}</span> <button class="cbtn" style="color:var(--amber)" onclick="jumpToApprovals()">${t('composer.review')}</button> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`
-      : `<span style="color:var(--route)">● ${t('composer.busy')}</span>${queueN > 0 ? ` <span style="color:var(--t-3)">${t('composer.queued', { n: queueN })}</span>` : ''} <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`)
+      : `<span style="color:var(--route)">● ${t('composer.busy')}</span> <span style="color:var(--t-3)">${t('composer.steerHint')}</span>${queueN > 0 ? ` <span style="color:var(--t-3)">${t('composer.queued', { n: queueN })}</span>` : ''} <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`)
     : `<span data-i18n="composer.router">${t('composer.router')}</span> <b style="color:${state.routerMode === 'auto' ? 'var(--route)' : 'var(--t-3)'}">${state.routerMode === 'auto' ? t('composer.auto') : t('topbar.manual')}</b>`;
 }
 function jumpToApprovals() {
@@ -940,18 +954,23 @@ function abortTurn() {
   const turnId = ts?.turnId ?? state.busy[state.currentSessionId];
   if (turnId) wsSend({ type: 'message.abort', sessionId: state.currentSessionId, turnId });
 }
-function sendMessage() {
+function sendMessage(mode) {
   const input = $('composerInput');
   const text = input.value.trim();
   if (!text) return;
   if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
-  // Busy is fine: the server queues the message per session (turn.queued).
-  pendingUserText = text;
+  // Busy + Enter = steer into the running turn; busy + Alt+Enter = queue for
+  // after the turn; idle = normal send. Server falls back to queue/start when
+  // no turn is active on the topic.
+  const busy = hasActiveTurn(state.currentSessionId);
+  const steer = busy && mode !== 'queue';
+  pendingUserText = steer ? null : text;
   const ok = wsSend({
     type: 'message.send',
     sessionId: state.currentSessionId,
     topicId: state.overrideTopicId || curTopicId() || null,
     text,
+    ...(steer ? { mode: 'steer' } : {}),
   });
   if (!ok) { toast(t('app.sendFailed', { msg: 'ws disconnected' }), 'error'); pendingUserText = null; return; }
   input.value = '';
@@ -2038,10 +2057,10 @@ function bind() {
   $('wsBtn').addEventListener('click', toggleWsPop);
   $('newTopicBtn').addEventListener('click', createTopic);
   $('topicFilter').addEventListener('input', renderTopics);
-  $('sendBtn').addEventListener('click', sendMessage);
+  $('sendBtn').addEventListener('click', () => sendMessage());
   $('composerInput').addEventListener('input', onComposerInput);
   $('composerInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(e.altKey ? 'queue' : undefined); }
   });
   $('compactBtn').addEventListener('click', compactTopic);
   $('modelPill').addEventListener('click', openModelPicker);

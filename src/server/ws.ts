@@ -235,6 +235,24 @@ async function handleMessageSend(
     return;
   }
   const sendTopicId = typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null;
+  // Steer: inject into the running turn on this topic at its next step
+  // boundary (opencode-style mid-turn input). Falls through to the normal
+  // start/queue flow when no turn is active on that exact topic.
+  if (msg.mode === "steer" && sendTopicId) {
+    const lock = activeTurns.get(`${sessionId}:${sendTopicId}`);
+    const runtime = ctx.runtimes.get(sessionId);
+    if (lock && runtime) {
+      runtime.queueSteer(sendTopicId, text);
+      hub.broadcast({
+        type: "turn.steer",
+        sessionId,
+        topicId: sendTopicId,
+        turnId: lock.turnId,
+        text: redactSecrets(text),
+      });
+      return;
+    }
+  }
   if (!canStartTurn(sessionId, sendTopicId)) {
     // Busy (same topic or an implicit session turn): queue; the queue drains
     // as turns finish. Explicit topics otherwise run in parallel.
@@ -353,6 +371,17 @@ async function runTurn(
     },
     onStatus: (line) => {
       statusLine = line;
+    },
+    onSteerLeftover: (texts) => {
+      // Steer messages that arrived after the loop's last step become normal
+      // queued input; the finally-drain below starts them as a fresh turn.
+      const topicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      const queue = pendingSends.get(sessionId) ?? [];
+      for (const leftover of texts) {
+        queue.push({ text: leftover, topicId });
+      }
+      pendingSends.set(sessionId, queue);
+      broadcastQueueState(hub, sessionId);
     },
     onNotice: (notice) => {
       const trimmed = notice.trim();
