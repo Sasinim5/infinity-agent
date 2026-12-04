@@ -20,6 +20,16 @@ Most agents forget between sessions and only know what the model was trained on.
 
 ## Quickstart
 
+**For users (Windows)** — the only prerequisite is [Bun](https://bun.sh):
+
+```
+web.bat
+```
+
+It auto-creates `config.json` from the example, frees the port, starts the server and opens the browser at `http://127.0.0.1:3000`. Then in the UI: **Settings → Providers & API Keys** → paste an API key (or use *Login with GitHub / ChatGPT / Google*) → pick a model in the top bar → chat. No CLI, no manual config editing, no `bun install` (zero runtime dependencies).
+
+**For developers**:
+
 ```bash
 bun install
 cp config.example.json config.json   # edit if needed
