@@ -118,6 +118,10 @@ export function getDefaultCredentialsPath(): string {
 
 export function maskApiKey(apiKey: string): string {
   const value = apiKey.trim();
+  // OAuth credential JSON is stored as key material — never show fragments.
+  if (value.startsWith('{"type":"oauth"') || value.startsWith('{ "type": "oauth"')) {
+    return "oauth token";
+  }
   if (value.length <= 6) {
     return "***";
   }
@@ -199,6 +203,25 @@ export class CredentialStore {
   getKeyLastModel(providerId: string, keyId: string): string | null {
     const key = this.entries[providerId]?.keys.find((k) => k.id === keyId);
     return key?.lastModel ?? null;
+  }
+
+  /**
+   * Replace a key's material in-place (matched by current material). Used by
+   * OAuth adapters to persist refreshed tokens. Returns true when updated.
+   */
+  async updateKeyByMaterial(
+    providerId: string,
+    oldMaterial: string,
+    newMaterial: string,
+  ): Promise<boolean> {
+    const pool = this.entries[providerId];
+    const key = pool?.keys.find((k) => k.key === oldMaterial);
+    if (!key) {
+      return false;
+    }
+    key.key = newMaterial;
+    await this.persist();
+    return true;
   }
 
   async addKey(providerId: string, apiKey: string, label?: string): Promise<string> {

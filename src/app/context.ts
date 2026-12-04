@@ -294,6 +294,9 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         provider.catalogApiKeyEnvs ?? [],
       ).apiKey,
     proxyURL: config.search.proxyURL,
+    persistApiKey: (providerName, oldMaterial, newMaterial) => {
+      void credentials.updateKeyByMaterial(providerName, oldMaterial, newMaterial);
+    },
   };
 
   const mainProviderMeta = providerState[config.models.main.provider]?.models?.[config.models.main.model];

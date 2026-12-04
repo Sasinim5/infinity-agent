@@ -7,6 +7,13 @@ import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
+import {
+  getOAuthFlowStatus,
+  serializeOAuthCredential,
+  startOAuthFlow,
+} from "../model/oauth";
+import { CHATGPT_OAUTH_FLOW } from "../model/chatgpt";
+import { GOOGLE_OAUTH_FLOW } from "../model/gemini";
 import { getPresetModelSuggestions } from "../model/presets";
 import type { Hub } from "./hub";
 
@@ -15,6 +22,9 @@ const copilotFlows = new Map<
   string,
   { deviceCode: string; interval: number; expiresAt: number; status: "pending" | "done" | "expired" | "denied" | "error" }
 >();
+
+/** In-flight OAuth PKCE flows (flowId -> provider metadata). */
+const oauthFlowMeta = new Map<string, { providerId: string; label: string }>();
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -523,6 +533,45 @@ export async function handleRest(
       if (result.status !== "pending") {
         copilotFlows.delete(flowId);
         return json({ status: result.status, ...(result.status === "error" ? { message: result.message } : {}) });
+      }
+      return json({ status: "pending" });
+    }
+    // ---- OAuth PKCE browser flows (ChatGPT / Google Gemini) ----
+    const oauthStart = path.match(/^\/api\/providers\/(chatgpt|google)\/oauth-flow$/);
+    if (oauthStart && method === "POST") {
+      const providerId = oauthStart[1];
+      const base = providerId === "chatgpt" ? CHATGPT_OAUTH_FLOW : GOOGLE_OAUTH_FLOW;
+      const label = providerId === "chatgpt" ? "ChatGPT OAuth" : "Google OAuth";
+      try {
+        const { flowId, authUrl } = await startOAuthFlow({
+          ...base,
+          proxyURL: ctx.config.search.proxyURL,
+        });
+        oauthFlowMeta.set(flowId, { providerId, label });
+        return json({ flowId, authUrl });
+      } catch (error) {
+        return jsonError(`oauth flow failed: ${error instanceof Error ? error.message : String(error)}`, 502);
+      }
+    }
+    const oauthPoll = path.match(/^\/api\/providers\/(chatgpt|google)\/oauth-flow\/([a-f0-9]+)$/);
+    if (oauthPoll && method === "GET") {
+      const providerId = oauthPoll[1];
+      const flowId = oauthPoll[2];
+      const status = getOAuthFlowStatus(flowId);
+      if (status.status === "done") {
+        const meta = oauthFlowMeta.get(flowId);
+        oauthFlowMeta.delete(flowId);
+        await ctx.credentials.addKey(
+          providerId,
+          serializeOAuthCredential(status.credential),
+          meta?.label ?? "OAuth",
+        );
+        hub.broadcast({ type: "config.changed", keys: ["keys"] });
+        return json({ status: "done", keys: ctx.credentials.listKeys(providerId) });
+      }
+      if (status.status === "error") {
+        oauthFlowMeta.delete(flowId);
+        return json({ status: "error", message: status.message });
       }
       return json({ status: "pending" });
     }

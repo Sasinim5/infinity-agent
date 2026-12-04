@@ -1478,6 +1478,8 @@ function renderProviders() {
     let acts = '';
     if (p.provider === 'github-copilot') {
       acts = `<button class="mini-btn primary" onclick="copilotLogin()">${t('copilot.login')}</button>`;
+    } else if (p.provider === 'chatgpt' || p.provider === 'google') {
+      acts = `<button class="mini-btn primary" onclick="oauthLogin('${p.provider}')">${t(p.provider === 'chatgpt' ? 'oauth.loginChatgpt' : 'oauth.loginGoogle')}</button>`;
     } else if (p.source === 'missing') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.setKey')}</button>`;
     else if (p.source === 'saved') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('keys.add')}</button>`;
     else if (p.source === 'env') acts = `<span class="pvd-env-note">${t('settings.envNote', { env: esc(p.envName || '') })}</span>`;
@@ -1486,6 +1488,10 @@ function renderProviders() {
       <div class="pvd-form" style="display:flex;flex-direction:column;gap:6px">
         <div style="font-size:12px">${t('copilot.enterCode')} <b class="mono" style="font-size:16px;letter-spacing:2px">${esc(copilotFlow.userCode)}</b></div>
         <div style="font-size:11px;color:var(--t-3)">${t('copilot.at')} <a href="${esc(copilotFlow.verificationUri)}" target="_blank" style="color:var(--route)">${esc(copilotFlow.verificationUri)}</a> · ${t('copilot.waiting')}</div>
+      </div>` : '';
+    const oauthFlowHtml = ((p.provider === 'chatgpt' || p.provider === 'google') && oauthFlows[p.provider]) ? `
+      <div class="pvd-form" style="display:flex">
+        <div style="font-size:11px;color:var(--t-3)">${t('oauth.waiting')}</div>
       </div>` : '';
     const form = (p.source === 'missing' || p.source === 'saved') ? `
       <div class="pvd-form" id="pvf-${p.provider}" style="display:${pvFormFor === p.provider ? 'flex' : 'none'}">
@@ -1505,7 +1511,7 @@ function renderProviders() {
       </div>`).join('')}</div>` : '';
     return `<div class="pvd">
       <div class="pvd-row"><div class="pvd-main"><span class="pvd-name">${esc(p.provider)}</span>${badge}</div><div class="pvd-acts">${acts}</div></div>
-      <div class="pvd-sub">${sub}</div>${copilotFlowHtml}${keyPool}${form}</div>`;
+      <div class="pvd-sub">${sub}</div>${copilotFlowHtml}${oauthFlowHtml}${keyPool}${form}</div>`;
   }).join('') + (!q && list.length > 40 ? `<div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono);padding:4px">${t('settings.moreProviders', { n: list.length - 40 })}</div>` : '')
     || `<div class="empty" style="padding:14px">${t('settings.noMatch')}</div>`;
 }
@@ -1548,6 +1554,46 @@ async function pollCopilotFlow() {
   };
   setTimeout(tick, interval);
 }
+/* OAuth PKCE browser flows (ChatGPT / Google Gemini) */
+const oauthFlows = {};
+async function oauthLogin(providerId) {
+  try {
+    const r = await api(`/api/providers/${providerId}/oauth-flow`, { method: 'POST' });
+    oauthFlows[providerId] = { flowId: r.flowId };
+    renderProviders();
+    window.open(r.authUrl, '_blank');
+    pollOAuthFlow(providerId);
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function pollOAuthFlow(providerId) {
+  const flow = oauthFlows[providerId];
+  if (!flow) return;
+  const tick = async () => {
+    if (!oauthFlows[providerId]) return;
+    try {
+      const r = await api(`/api/providers/${providerId}/oauth-flow/${flow.flowId}`);
+      if (r.status === 'done') {
+        delete oauthFlows[providerId];
+        await loadKeys();
+        renderProviders();
+        toast(t('oauth.loginDone'));
+        return;
+      }
+      if (r.status !== 'pending') {
+        delete oauthFlows[providerId];
+        renderProviders();
+        toast(t('oauth.loginFailed', { status: esc(r.message || r.status) }), 'warn');
+        return;
+      }
+      setTimeout(tick, 2000);
+    } catch {
+      setTimeout(tick, 2500);
+    }
+  };
+  setTimeout(tick, 1500);
+}
+window.oauthLogin = oauthLogin;
+
 window.copilotLogin = copilotLogin;
 
 function pvKeyForm(id) { pvFormFor = id; renderProviders(); setTimeout(() => $(`pvk-${id}`)?.focus(), 30); }

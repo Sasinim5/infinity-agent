@@ -1,6 +1,8 @@
 import type { AgentConfig } from "../config";
 import { AnthropicModel } from "./anthropic";
+import { ChatGPTModel } from "./chatgpt";
 import { CopilotModel } from "./copilot";
+import { GeminiModel } from "./gemini";
 import { OpenAICompatModel } from "./openai-compat";
 import type { ModelPort } from "./port";
 import { getProviderPreset, type ModelCapabilityConfig, type ProviderType } from "./presets";
@@ -37,6 +39,8 @@ export interface ModelRuntimeContext {
   ) => string | null;
   /** Proxy for providers that need it (e.g. GitHub Copilot in CN networks). */
   proxyURL?: string | null;
+  /** Persist refreshed OAuth key material back into the credential pool. */
+  persistApiKey?: (providerName: string, oldMaterial: string, newMaterial: string) => void;
 }
 
 export function createModel(
@@ -67,12 +71,17 @@ export function createModel(
     throw new Error(`Unknown provider "${providerName}" for ${role} model.`);
   }
   const modelMeta = provider.models?.[selected.model];
-  const apiKey =
-    provider.apiKeyEnv === ""
-      ? null
-      : (runtime?.resolveApiKey?.(providerName, provider) ??
-        process.env[provider.apiKeyEnv] ??
-        null);
+  // OAuth providers (copilot/chatgpt/google) have no env var but still draw
+  // their credential from the saved key pool, so they need resolution too.
+  const needsKey =
+    provider.apiKeyEnv !== "" ||
+    provider.type === "copilot" ||
+    provider.type === "openai-oauth" ||
+    provider.type === "google-oauth";
+  const apiKey = !needsKey
+    ? null
+    : (runtime?.resolveApiKey?.(providerName, provider) ??
+      (provider.apiKeyEnv !== "" ? (process.env[provider.apiKeyEnv] ?? null) : null));
   if (provider.type === "anthropic") {
     return {
       model: new AnthropicModel({
@@ -97,6 +106,36 @@ export function createModel(
         model: selected.model,
         proxyURL: runtime?.proxyURL ?? null,
         temperature: selected.temperature,
+      }),
+      providerName,
+      modelId: selected.model,
+      contextWindow: modelMeta?.contextWindow,
+      maxOutput: modelMeta?.maxOutput,
+    };
+  }
+  if (provider.type === "openai-oauth") {
+    return {
+      model: new ChatGPTModel({
+        credential: apiKey ?? "",
+        model: selected.model,
+        proxyURL: runtime?.proxyURL ?? null,
+        onUpdate: (material) =>
+          runtime?.persistApiKey?.(providerName, apiKey ?? "", material),
+      }),
+      providerName,
+      modelId: selected.model,
+      contextWindow: modelMeta?.contextWindow,
+      maxOutput: modelMeta?.maxOutput,
+    };
+  }
+  if (provider.type === "google-oauth") {
+    return {
+      model: new GeminiModel({
+        credential: apiKey ?? "",
+        model: selected.model,
+        proxyURL: runtime?.proxyURL ?? null,
+        onUpdate: (material) =>
+          runtime?.persistApiKey?.(providerName, apiKey ?? "", material),
       }),
       providerName,
       modelId: selected.model,

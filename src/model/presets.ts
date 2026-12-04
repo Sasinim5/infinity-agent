@@ -1,4 +1,9 @@
-export type ProviderType = "openai-compatible" | "anthropic" | "copilot";
+export type ProviderType =
+  | "openai-compatible"
+  | "anthropic"
+  | "copilot"
+  | "openai-oauth"
+  | "google-oauth";
 
 export interface ModelCapabilityConfig {
   name?: string;
@@ -72,6 +77,16 @@ export const PROVIDER_PRESETS: Record<string, ProviderDefinition> = {
     baseURL: "https://api.githubcopilot.com",
     apiKeyEnv: "",
   },
+  chatgpt: {
+    type: "openai-oauth",
+    baseURL: "https://chatgpt.com/backend-api/codex",
+    apiKeyEnv: "",
+  },
+  google: {
+    type: "google-oauth",
+    baseURL: "https://cloudcode-pa.googleapis.com",
+    apiKeyEnv: "",
+  },
 };
 
 export const PROVIDER_PRESET_NAMES = Object.keys(PROVIDER_PRESETS);
@@ -96,6 +111,8 @@ export const PRESET_MODEL_SUGGESTIONS: Record<string, string[]> = {
   deepseek: ["deepseek-chat", "deepseek-reasoner"],
   anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5"],
   "github-copilot": ["gpt-4o", "gpt-4.1", "claude-3.7-sonnet", "claude-sonnet-4", "o3-mini"],
+  chatgpt: ["gpt-5.1-codex-max", "gpt-5.1-codex", "gpt-5.1", "gpt-5-codex", "gpt-5", "codex-mini-latest"],
+  google: ["gemini-3-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
   openrouter: [],
   "zai-coding": ["glm-4.6"],
   ollama: [],
