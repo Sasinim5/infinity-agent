@@ -978,6 +978,34 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 .tool-sum .ts.ok{color:var(--green)}
 .tool-sum .ts.err{color:var(--red)}
 
+/* interleaved stream text blocks */
+.stream-text{margin:2px 0}
+
+/* tool group: contiguous tool calls collapse into a one-line summary */
+.tool-group{
+  border:1px solid var(--line);border-radius:var(--r-md);margin:8px 0;
+  background:var(--bg-1);overflow:hidden;box-shadow:var(--sh-card);
+}
+.tg-head{
+  width:100%;display:flex;align-items:center;gap:8px;padding:7px 11px;
+  font-size:12px;text-align:left;transition:background .12s;
+}
+.tg-head:hover{background:var(--bg-2)}
+.tg-head .chev{font-size:9px;color:var(--t-3);transition:transform .15s;flex:none}
+.tool-group.open>.tg-head .chev{transform:rotate(90deg)}
+.tg-ico{font-size:12px;flex:none}
+.tg-label{font-family:var(--mono);font-size:11px;color:var(--t-2)}
+.tg-spin{margin-left:auto;color:var(--route);font-size:11px;flex:none}
+.tg-body{display:none;border-top:1px solid var(--line);padding:4px 8px 8px}
+.tool-group.open>.tg-body{display:block}
+.tg-body .tool{margin:6px 0}
+.tool-status{flex:none;font-size:11px;display:inline-flex;align-items:center;gap:4px;min-width:14px;justify-content:center}
+
+/* static (history) tool card: header only, not expandable */
+.tool.static{margin:6px 0;box-shadow:none}
+.tool.static .tool-head{cursor:default}
+.tool.static .tool-head:hover{background:transparent}
+
 /* error bubble */
 .err-bubble{
   border:1px solid rgba(229,83,75,.4);border-left:2px solid var(--red);

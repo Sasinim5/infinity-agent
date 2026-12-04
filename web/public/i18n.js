@@ -716,6 +716,11 @@ zh: {
 
 /* ---- Pass-1 patches: honest wording for real server behavior ---- */
 Object.assign(I18N.en, {
+  'tool.groupCount':'{n} tool calls',
+  'tool.groupDone':'{n} tool calls · {s}s',
+  'tool.groupRunning':'{n} tool calls…',
+  'tool.running':'running',
+  'tool.toggle':'Toggle output',
   'ws.browse':'Browse…',
   'dp.title':'Select a folder',
   'dp.up':'Up',
@@ -732,6 +737,11 @@ Object.assign(I18N.en, {
   'settings.modelsNote':'<b>main</b> switches globally at runtime (persisted to runtime-state.json); <b>aux</b> is written to <span class="mono">config.json</span> and takes effect after restart. <kbd>⌘P</kbd> switches the same global main model.',
 });
 Object.assign(I18N.zh, {
+  'tool.groupCount':'{n} 次工具调用',
+  'tool.groupDone':'{n} 次工具调用 · {s} 秒',
+  'tool.groupRunning':'{n} 次工具调用…',
+  'tool.running':'运行中',
+  'tool.toggle':'展开/折叠输出',
   'ws.browse':'浏览…',
   'dp.title':'选择文件夹',
   'dp.up':'上一级',

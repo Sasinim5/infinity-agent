@@ -81,6 +81,7 @@ const state = {
   previewReq: 0,
   lastPreview: null,
   lastRouteDecision: {}, // sessionId -> {routeDecisionId, topicId}
+  liveFinal: {},     // sessionId -> {topicId, root} — completed live turn owning the stream
   tasks: {},         // sessionId -> []
   modelsData: null,
   keysData: null,
@@ -525,6 +526,19 @@ async function createTopic() {
 }
 async function selectTopic(topicId, opts = {}) {
   if (!state.currentSessionId) return;
+  /* a completed live turn owns this topic's render while its DOM is attached;
+     only a real switch-back (detached) falls through to a fresh server pull */
+  const lf = state.liveFinal && state.liveFinal[state.currentSessionId];
+  if (topicId && lf && lf.topicId === topicId && !opts.forceHistory) {
+    if (lf.root && lf.root.isConnected) {
+      state.viewTopic[state.currentSessionId] = topicId;
+      renderTopics();
+      updateChatHead();
+      loadTodos();
+      return;
+    }
+    delete state.liveFinal[state.currentSessionId];
+  }
   state.viewTopic[state.currentSessionId] = topicId || null;
   renderTopics();
   updateChatHead();
@@ -603,8 +617,16 @@ function renderMessage(m) {
     </div></div>`;
   }
   if (m.role === 'assistant') {
+    /* history toolEvents carry {step, tool, ok} only — same collapsed group
+       visual as live turns, but cards are header-only (no output to expand) */
     const tools = (m.toolEvents && m.toolEvents.length)
-      ? `<div class="tool-sum">${m.toolEvents.map((te) => `<span class="ts ${te.ok ? 'ok' : 'err'}">${te.ok ? '✓' : '✗'} ${esc(te.tool)}</span>`).join('')}</div>` : '';
+      ? `<div class="tool-group"><button class="tg-head" onclick="tgToggle(this)" title="${t('tool.toggle')}">
+          <span class="chev">▶</span><span class="tg-ico">🔧</span><span class="tg-label">${t('tool.groupCount', { n: m.toolEvents.length })}</span>
+        </button><div class="tg-body">${m.toolEvents.map((te) => `<div class="tool static"><div class="tool-head">
+          <span class="tool-ico ${TOOL_CLASS[te.tool] || 'read'}">${TOOL_ICON[te.tool] || '⚙'}</span>
+          <span class="tool-name">${esc(te.tool)}</span>
+          <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
+        </div></div>`).join('')}</div></div>` : '';
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
@@ -636,15 +658,15 @@ function newTurnState(sessionId, turnId, topicId, userText) {
   a.innerHTML = `<div class="avatar">∞</div><div class="msg-body">
     <div class="msg-head"><span class="who">${esc(currentModelLabel())}</span><span class="thinking"><i></i><i></i><i></i></span></div>
     <div class="route-slot"></div><div class="inject-slot"></div><div class="reason-slot"></div>
-    <div class="md bubble-text"></div><div class="tools-slot"></div><div class="status-slot"></div>
+    <div class="blocks"></div><div class="status-slot"></div>
   </div>`;
   root.appendChild(a);
   ts.assistantEl = a;
   ts.routeSlot = root.querySelector('.route-slot');
   ts.injectSlot = a.querySelector('.inject-slot');
   ts.reasonSlot = a.querySelector('.reason-slot');
-  ts.bubbleEl = a.querySelector('.bubble-text');
-  ts.toolsSlot = a.querySelector('.tools-slot');
+  ts.blocksEl = a.querySelector('.blocks');
+  ts.currentTextEl = null; /* interleaved rendering: text blocks and tool cards in event order */
   ts.statusSlot = a.querySelector('.status-slot');
   ts.headThinking = a.querySelector('.thinking');
   return ts;
@@ -730,8 +752,18 @@ function onMemoryInjected(msg) {
 }
 function onStreamDelta(msg) {
   const ts = turnOf(msg); if (!ts) return;
+  /* final-reply text starting after tools → collapse the contiguous tool group */
+  if (ts.currentGroup) collapseToolGroup(ts);
+  if (!ts.currentTextEl) {
+    const el = document.createElement('div');
+    el.className = 'md stream-text';
+    ts.blocksEl.appendChild(el);
+    ts.currentTextEl = el;
+    el._raw = '';
+  }
+  ts.currentTextEl._raw += msg.text;
   ts.content += msg.text;
-  ts.bubbleEl.innerHTML = md(ts.content) + '<span class="cursor"></span>';
+  ts.currentTextEl.innerHTML = md(ts.currentTextEl._raw) + '<span class="cursor"></span>';
   if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
   scrollStream();
 }
@@ -751,31 +783,80 @@ function scrollStream() {
 const TOOL_ICON = { read_file: 'R', list_dir: 'L', glob: 'G', grep: 'G', edit_file: 'E', write_file: 'W', shell: '$', memory_search: 'M', memory_save: 'M', memory_forget: 'M', todo_read: 'T', todo_write: 'T', web_search: 'W', web_fetch: 'W', kb_search: 'K', kb_read: 'K', kb_outline: 'K', kb_ingest: 'K' };
 const TOOL_CLASS = { edit_file: 'edit', write_file: 'edit', shell: 'shell', web_search: 'web', web_fetch: 'web', memory_search: 'mem', memory_save: 'mem', memory_forget: 'mem', kb_ingest: 'edit' };
 function argsSummary(tool, args) {
+  if (tool === 'shell' && typeof args.command === 'string') return args.command.split('\n')[0].slice(0, 90);
   const keys = ['path', 'file_path', 'command', 'pattern', 'query', 'url', 'content'];
   for (const k of keys) if (typeof args[k] === 'string') return args[k].slice(0, 90);
   const k = Object.keys(args || {})[0];
   return k ? String(args[k]).slice(0, 90) : '';
 }
 function badgeText(b) { return b === 'auto' ? t('tool.autoApproved') : b === 'always' ? t('tool.always') : t('tool.approvedOnce'); }
+
+/* --- tool groups: contiguous calls render as cards while running,
+       then collapse into a one-line "N tool calls · X.Xs" summary --- */
+function ensureToolGroup(ts) {
+  if (ts.currentGroup) return ts.currentGroup;
+  const g = document.createElement('div');
+  g.className = 'tool-group open';
+  g.innerHTML = `<button class="tg-head" onclick="tgToggle(this)" title="${t('tool.toggle')}">
+    <span class="chev">▶</span><span class="tg-ico">🔧</span><span class="tg-label"></span><span class="tg-spin dp-spin">◌</span></button>
+    <div class="tg-body"></div>`;
+  ts.blocksEl.appendChild(g);
+  ts.currentGroup = {
+    el: g,
+    labelEl: g.querySelector('.tg-label'),
+    spinEl: g.querySelector('.tg-spin'),
+    bodyEl: g.querySelector('.tg-body'),
+    count: 0, startTs: Date.now(), endTs: null,
+  };
+  return ts.currentGroup;
+}
+function collapseToolGroup(ts) {
+  const grp = ts.currentGroup;
+  if (!grp) return;
+  grp.el.classList.remove('open');
+  if (grp.spinEl) { grp.spinEl.remove(); grp.spinEl = null; }
+  const secs = grp.endTs != null ? ((grp.endTs - grp.startTs) / 1000).toFixed(1) : null;
+  grp.labelEl.textContent = secs != null
+    ? t('tool.groupDone', { n: grp.count, s: secs })
+    : t('tool.groupCount', { n: grp.count });
+  ts.currentGroup = null;
+}
+function tgToggle(btn) { btn.parentElement.classList.toggle('open'); }
+function toolCardToggle(btn) {
+  const card = btn.parentElement;
+  card._userTouched = true;
+  card.classList.toggle('open');
+}
+
 function onToolStart(msg) {
   const ts = turnOf(msg); if (!ts) return;
+  ts.currentTextEl = null; /* next delta opens a new text block after this group */
+  const cur = ts.root.querySelector('.cursor'); if (cur) cur.remove();
+  const grp = ensureToolGroup(ts);
+  grp.count++;
+  grp.labelEl.textContent = t('tool.groupRunning', { n: grp.count });
   const card = document.createElement('div');
-  card.className = 'tool';
-  card.innerHTML = `<button class="tool-head" onclick="this.parentElement.classList.toggle('open')">
+  card.className = 'tool running';
+  card.innerHTML = `<button class="tool-head" onclick="toolCardToggle(this)" title="${t('tool.toggle')}">
     <span class="chev">▶</span>
     <span class="tool-ico ${TOOL_CLASS[msg.tool] || 'read'}">${TOOL_ICON[msg.tool] || '⚙'}</span>
     <span class="tool-name">${esc(msg.tool)}</span>
     <span class="tool-arg">${esc(argsSummary(msg.tool, msg.args || {}))}</span>
     <span class="tool-badge ${msg.badge === 'auto' ? 'auto' : msg.badge === 'always' ? 'always' : 'approved'}">${badgeText(msg.badge)}</span>
+    <span class="tool-status" title="${t('tool.running')}"><span class="dp-spin" style="color:var(--route)">◌</span></span>
     <span class="tool-dur"></span></button>
     <div class="tool-body"><pre class="args-view">${esc(JSON.stringify(msg.args || {}, null, 2))}</pre><div class="out-slot"></div></div>`;
-  ts.toolsSlot.appendChild(card);
+  grp.bodyEl.appendChild(card);
   ts.toolEls.set(msg.callId, card);
   scrollStream();
 }
 function onToolEnd(msg) {
   const ts = turnOf(msg); if (!ts) return;
   const card = ts.toolEls.get(msg.callId); if (!card) return;
+  card.classList.remove('running');
+  if (ts.currentGroup) ts.currentGroup.endTs = Date.now();
+  card.querySelector('.tool-status').innerHTML = msg.ok
+    ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>';
   card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
   const out = card.querySelector('.out-slot');
   out.innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>${msg.truncated ? `<div class="trunc">${t('tool.trunc2')}</div>` : ''}`;
@@ -786,7 +867,8 @@ function onTurnEnd(msg) {
   if (state.busy[msg.sessionId] === msg.turnId) delete state.busy[msg.sessionId];
   if (ts) {
     ts.done = true;
-    const cur = ts.bubbleEl.querySelector('.cursor'); if (cur) cur.remove();
+    collapseToolGroup(ts); /* trailing tool segment collapses at turn end too */
+    const cur = ts.root.querySelector('.cursor'); if (cur) cur.remove();
     if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
     const st = msg.status || {};
     // known server behavior: status.compacted is always null → read statusLine text
@@ -798,6 +880,14 @@ function onTurnEnd(msg) {
       ${compacted ? `<span class="sep">·</span><span class="sl compacted">${t('status.compacted')}</span>` : ''}
     </div>`;
     if (msg.sessionId === state.currentSessionId) refreshTopbarChips(st);
+    /* keep the live DOM as this topic's final render; invalidate the history
+       cache so the next visit pulls fresh messages from the server */
+    const finalTopic = msg.topicId || ts.topicId;
+    if (finalTopic) {
+      if (!state.liveFinal) state.liveFinal = {};
+      state.liveFinal[msg.sessionId] = { topicId: finalTopic, root: ts.root };
+      delete state.msgCache[finalTopic];
+    }
     delete state.turns[msg.turnId];
   }
   if (msg.sessionId === state.currentSessionId) updateComposerState();
@@ -831,8 +921,9 @@ function onTurnError(msg) {
     toast(t('turn.errorBubble', { msg: esc(msg.error || 'unknown error') }), 'error');
   } else {
     ts.done = true;
+    collapseToolGroup(ts);
     if (ts.headThinking) { ts.headThinking.remove(); ts.headThinking = null; }
-    const cur = ts.bubbleEl.querySelector('.cursor'); if (cur) cur.remove();
+    const cur = ts.root.querySelector('.cursor'); if (cur) cur.remove();
     ts.statusSlot.innerHTML = `<div class="err-bubble"><b>✕</b> ${esc(msg.error)}</div>`;
     delete state.turns[msg.turnId];
   }
@@ -855,7 +946,14 @@ function onTopicsChanged(sessionId) {
     clearTimeout(topicsChangedTimer);
     topicsChangedTimer = setTimeout(() => {
       const tp = curTopicId();
-      if (tp) loadMessages(tp);
+      if (!tp) return;
+      /* skip topics currently rendered by a completed live turn */
+      const lf = state.liveFinal && state.liveFinal[sessionId];
+      if (lf && lf.topicId === tp) {
+        if (lf.root && lf.root.isConnected) return;
+        delete state.liveFinal[sessionId];
+      }
+      loadMessages(tp);
     }, 400);
   }
   renderWsSwitcher();
@@ -926,7 +1024,8 @@ function resolveApproval(approvalId, decision, btn) {
 /* ---------------- composer / send ---------------- */
 let pendingUserText = null;
 function updateComposerState() {
-  const busy = hasActiveTurn(state.currentSessionId);
+  // hello-restored turns exist only in state.busy (no local turn object) — count both
+  const busy = hasActiveTurn(state.currentSessionId) || !!state.busy[state.currentSessionId];
   const noSession = !state.currentSessionId;
   // Busy never blocks input: messages queue server-side per session.
   $('composerBox').classList.toggle('disabled', noSession);
@@ -1399,7 +1498,9 @@ function onTaskEvent(msg) {
         }
       }
       loadTopics(msg.sessionId);
-      if (!hasActiveTurn(msg.sessionId) && curTopicId()) loadMessages(curTopicId());
+      const lf = state.liveFinal && state.liveFinal[msg.sessionId];
+      const lfHolds = lf && lf.topicId === curTopicId() && lf.root && lf.root.isConnected;
+      if (!hasActiveTurn(msg.sessionId) && curTopicId() && !lfHolds) loadMessages(curTopicId());
     }
   }
   if (msg.summary) toast(esc(msg.summary), msg.state === 'failed' ? 'error' : undefined);
