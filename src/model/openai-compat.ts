@@ -17,6 +17,7 @@ interface OpenAICompatOptions {
   temperature?: number;
   reasoningEffort?: string;
   maxOutput?: number;
+  proxyURL?: string | null;
 }
 
 interface ChatChoiceDeltaToolCall {
@@ -274,6 +275,7 @@ export class OpenAICompatModel implements ModelPort {
         },
         body: JSON.stringify(body),
         signal: opts?.signal,
+        ...(this.options.proxyURL ? { proxy: this.options.proxyURL } : {}),
       }),
     );
 
@@ -433,6 +435,7 @@ export class OpenAICompatModel implements ModelPort {
         },
         body: JSON.stringify(body),
         signal: opts?.signal,
+        ...(this.options.proxyURL ? { proxy: this.options.proxyURL } : {}),
       }),
     );
     if (!response.ok) {

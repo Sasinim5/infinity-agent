@@ -143,7 +143,7 @@ function buildProviderState(
       models: mergedModels,
       catalogApiKeyEnvs,
       configured: Boolean(configured),
-      local: id === "ollama" || base.apiKeyEnv === "",
+      local: id === "ollama",
       configuredModelIds: Object.keys(configured?.models ?? {}),
       catalogModelIds: Object.keys(catalogProvider?.models ?? {}),
     };
@@ -293,6 +293,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         provider.apiKeyEnv,
         provider.catalogApiKeyEnvs ?? [],
       ).apiKey,
+    proxyURL: config.search.proxyURL,
   };
 
   const mainProviderMeta = providerState[config.models.main.provider]?.models?.[config.models.main.model];

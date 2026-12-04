@@ -1,5 +1,6 @@
 import type { AgentConfig } from "../config";
 import { AnthropicModel } from "./anthropic";
+import { CopilotModel } from "./copilot";
 import { OpenAICompatModel } from "./openai-compat";
 import type { ModelPort } from "./port";
 import { getProviderPreset, type ModelCapabilityConfig, type ProviderType } from "./presets";
@@ -34,6 +35,8 @@ export interface ModelRuntimeContext {
     providerName: string,
     provider: RuntimeProviderConfig,
   ) => string | null;
+  /** Proxy for providers that need it (e.g. GitHub Copilot in CN networks). */
+  proxyURL?: string | null;
 }
 
 export function createModel(
@@ -80,6 +83,20 @@ export function createModel(
         headers: provider.headers,
         temperature: selected.temperature,
         maxOutput: modelMeta?.maxOutput,
+      }),
+      providerName,
+      modelId: selected.model,
+      contextWindow: modelMeta?.contextWindow,
+      maxOutput: modelMeta?.maxOutput,
+    };
+  }
+  if (provider.type === "copilot") {
+    return {
+      model: new CopilotModel({
+        oauthToken: apiKey ?? "",
+        model: selected.model,
+        proxyURL: runtime?.proxyURL ?? null,
+        temperature: selected.temperature,
       }),
       providerName,
       modelId: selected.model,

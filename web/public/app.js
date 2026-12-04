@@ -1465,10 +1465,17 @@ function renderProviders() {
       ? `<span class="pvd-lbl">base URL</span><input class="pvd-url-input" id="pvurl-${p.provider}" value="${esc(p.baseURL || '')}" autocomplete="off"><button class="mini-btn" onclick="pvSaveUrl('${p.provider}')">${t('ws.save')}</button>`
       : `<span class="pvd-url">${esc(p.baseURL || '')}</span>`;
     let acts = '';
-    if (p.source === 'missing') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.setKey')}</button>`;
-    if (p.source === 'saved') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('keys.add')}</button>`;
-    if (p.source === 'env') acts = `<span class="pvd-env-note">${t('settings.envNote', { env: esc(p.envName || '') })}</span>`;
-    if (p.source === 'local') acts = `<span class="pvd-env-note">${t('settings.localNote')}</span>`;
+    if (p.provider === 'github-copilot') {
+      acts = `<button class="mini-btn primary" onclick="copilotLogin()">${t('copilot.login')}</button>`;
+    } else if (p.source === 'missing') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.setKey')}</button>`;
+    else if (p.source === 'saved') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('keys.add')}</button>`;
+    else if (p.source === 'env') acts = `<span class="pvd-env-note">${t('settings.envNote', { env: esc(p.envName || '') })}</span>`;
+    else if (p.source === 'local') acts = `<span class="pvd-env-note">${t('settings.localNote')}</span>`;
+    const copilotFlowHtml = (p.provider === 'github-copilot' && copilotFlow) ? `
+      <div class="pvd-form" style="display:flex;flex-direction:column;gap:6px">
+        <div style="font-size:12px">${t('copilot.enterCode')} <b class="mono" style="font-size:16px;letter-spacing:2px">${esc(copilotFlow.userCode)}</b></div>
+        <div style="font-size:11px;color:var(--t-3)">${t('copilot.at')} <a href="${esc(copilotFlow.verificationUri)}" target="_blank" style="color:var(--route)">${esc(copilotFlow.verificationUri)}</a> · ${t('copilot.waiting')}</div>
+      </div>` : '';
     const form = (p.source === 'missing' || p.source === 'saved') ? `
       <div class="pvd-form" id="pvf-${p.provider}" style="display:${pvFormFor === p.provider ? 'flex' : 'none'}">
         <input id="pvk-${p.provider}" placeholder="${t('settings.pasteKeyPh')}" autocomplete="off">
@@ -1487,10 +1494,51 @@ function renderProviders() {
       </div>`).join('')}</div>` : '';
     return `<div class="pvd">
       <div class="pvd-row"><div class="pvd-main"><span class="pvd-name">${esc(p.provider)}</span>${badge}</div><div class="pvd-acts">${acts}</div></div>
-      <div class="pvd-sub">${sub}</div>${keyPool}${form}</div>`;
+      <div class="pvd-sub">${sub}</div>${copilotFlowHtml}${keyPool}${form}</div>`;
   }).join('') + (!q && list.length > 40 ? `<div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono);padding:4px">${t('settings.moreProviders', { n: list.length - 40 })}</div>` : '')
     || `<div class="empty" style="padding:14px">${t('settings.noMatch')}</div>`;
 }
+/* GitHub Copilot OAuth device flow */
+let copilotFlow = null;
+async function copilotLogin() {
+  try {
+    const r = await api('/api/providers/github-copilot/device-flow', { method: 'POST' });
+    copilotFlow = { ...r, status: 'pending' };
+    renderProviders();
+    window.open(r.verificationUri, '_blank');
+    pollCopilotFlow();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function pollCopilotFlow() {
+  if (!copilotFlow) return;
+  const interval = Math.max(3, copilotFlow.interval || 5) * 1000;
+  const tick = async () => {
+    if (!copilotFlow) return;
+    try {
+      const r = await api(`/api/providers/github-copilot/device-flow/${copilotFlow.flowId}`);
+      if (r.status === 'done') {
+        copilotFlow = null;
+        await loadKeys();
+        renderProviders();
+        toast(t('copilot.loginDone'));
+        return;
+      }
+      if (r.status !== 'pending') {
+        const st = r.status;
+        copilotFlow = null;
+        renderProviders();
+        toast(t('copilot.loginFailed', { status: st }), 'warn');
+        return;
+      }
+      setTimeout(tick, interval);
+    } catch {
+      setTimeout(tick, interval);
+    }
+  };
+  setTimeout(tick, interval);
+}
+window.copilotLogin = copilotLogin;
+
 function pvKeyForm(id) { pvFormFor = id; renderProviders(); setTimeout(() => $(`pvk-${id}`)?.focus(), 30); }
 function pvHideForm() { pvFormFor = null; renderProviders(); }
 async function pvSaveKey(id) {

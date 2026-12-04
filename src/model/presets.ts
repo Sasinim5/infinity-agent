@@ -1,4 +1,4 @@
-export type ProviderType = "openai-compatible" | "anthropic";
+export type ProviderType = "openai-compatible" | "anthropic" | "copilot";
 
 export interface ModelCapabilityConfig {
   name?: string;
@@ -67,6 +67,11 @@ export const PROVIDER_PRESETS: Record<string, ProviderDefinition> = {
     baseURL: "https://api.anthropic.com/v1",
     apiKeyEnv: "ANTHROPIC_API_KEY",
   },
+  "github-copilot": {
+    type: "copilot",
+    baseURL: "https://api.githubcopilot.com",
+    apiKeyEnv: "",
+  },
 };
 
 export const PROVIDER_PRESET_NAMES = Object.keys(PROVIDER_PRESETS);
@@ -90,6 +95,7 @@ export const PRESET_MODEL_SUGGESTIONS: Record<string, string[]> = {
   openai: ["gpt-4.1", "gpt-4o-mini"],
   deepseek: ["deepseek-chat", "deepseek-reasoner"],
   anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5"],
+  "github-copilot": ["gpt-4o", "gpt-4.1", "claude-3.7-sonnet", "claude-sonnet-4", "o3-mini"],
   openrouter: [],
   "zai-coding": ["glm-4.6"],
   ollama: [],

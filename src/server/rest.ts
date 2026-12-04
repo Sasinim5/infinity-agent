@@ -2,10 +2,18 @@ import { readFile, readdir, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
+import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
 import type { Hub } from "./hub";
+
+/** In-flight GitHub Copilot device flows (flowId -> state). */
+const copilotFlows = new Map<
+  string,
+  { deviceCode: string; interval: number; expiresAt: number; status: "pending" | "done" | "expired" | "denied" | "error" }
+>();
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -467,6 +475,55 @@ export async function handleRest(
           };
         }),
       );
+    }
+    // ---- GitHub Copilot OAuth Device Flow ----
+    if (path === "/api/providers/github-copilot/device-flow" && method === "POST") {
+      try {
+        const flow = await startDeviceFlow(ctx.config.search.proxyURL);
+        const flowId = randomBytes(6).toString("hex");
+        copilotFlows.set(flowId, {
+          deviceCode: flow.deviceCode,
+          interval: flow.interval,
+          expiresAt: Date.now() + flow.expiresIn * 1000,
+          status: "pending",
+        });
+        return json({
+          flowId,
+          userCode: flow.userCode,
+          verificationUri: flow.verificationUri,
+          expiresIn: flow.expiresIn,
+          interval: flow.interval,
+        });
+      } catch (error) {
+        return jsonError(`device flow failed: ${error instanceof Error ? error.message : String(error)}`, 502);
+      }
+    }
+    const copilotFlow = path.match(/^\/api\/providers\/github-copilot\/device-flow\/([a-f0-9]+)$/);
+    if (copilotFlow && method === "GET") {
+      const flowId = copilotFlow[1];
+      const flow = copilotFlows.get(flowId);
+      if (!flow) {
+        return jsonError("flow not found", 404);
+      }
+      if (Date.now() > flow.expiresAt) {
+        copilotFlows.delete(flowId);
+        return json({ status: "expired" });
+      }
+      if (flow.status !== "pending") {
+        return json({ status: flow.status });
+      }
+      const result = await pollDeviceFlowOnce(flow.deviceCode, ctx.config.search.proxyURL);
+      if (result.status === "done") {
+        await ctx.credentials.addKey("github-copilot", result.oauthToken, "GitHub OAuth");
+        copilotFlows.delete(flowId);
+        hub.broadcast({ type: "config.changed", keys: ["keys"] });
+        return json({ status: "done", keys: ctx.credentials.listKeys("github-copilot") });
+      }
+      if (result.status !== "pending") {
+        copilotFlows.delete(flowId);
+        return json({ status: result.status, ...(result.status === "error" ? { message: result.message } : {}) });
+      }
+      return json({ status: "pending" });
     }
     // ---- Multi-key pool management ----
     const keysAdd = path.match(/^\/api\/providers\/([^/]+)\/keys$/);
