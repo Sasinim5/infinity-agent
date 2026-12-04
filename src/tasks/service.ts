@@ -540,6 +540,9 @@ export class TaskService {
       content: resultText,
       reasoning: finalReasoning || null,
       tokenEstimate: estimateTokens(resultText),
+      // Persist the actual per-task model so the topic view shows it instead of
+      // falling back to the current main model label.
+      meta: { model: taskModel.name, mem: 0, conflictCheck: 0 },
     });
     this.memoryService.insertExchangeChunk({
       sessionId: task.session_id,
