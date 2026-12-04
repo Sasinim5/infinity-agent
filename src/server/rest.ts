@@ -463,9 +463,94 @@ export async function handleRest(
             ...(status.savedMasked ? { masked: status.savedMasked } : {}),
             baseURL: providers[id]?.baseURL ?? null,
             ...(status.envName ? { envName: status.envName } : {}),
+            keys: ctx.credentials.listKeys(id),
           };
         }),
       );
+    }
+    // ---- Multi-key pool management ----
+    const keysAdd = path.match(/^\/api\/providers\/([^/]+)\/keys$/);
+    if (keysAdd && method === "POST") {
+      const providerId = keysAdd[1];
+      if (!ctx.getProviderState()[providerId]) {
+        return jsonError("unknown provider", 404);
+      }
+      const body = await readJsonBody(req);
+      const key = typeof body?.key === "string" ? body.key.trim() : "";
+      if (!key) {
+        return jsonError("key is required", 400);
+      }
+      const label = typeof body?.label === "string" ? body.label.trim() : undefined;
+      const id = await ctx.credentials.addKey(providerId, key, label);
+      if (ctx.mainSelection.provider === providerId) {
+        ctx.rebuildMainModel();
+      }
+      hub.broadcast({ type: "config.changed", keys: ["keys"] });
+      return json({ id, keys: ctx.credentials.listKeys(providerId) });
+    }
+    const keysRotate = path.match(/^\/api\/providers\/([^/]+)\/keys\/rotate$/);
+    if (keysRotate && method === "POST") {
+      const providerId = keysRotate[1];
+      const next = await ctx.credentials.rotateActiveKey(providerId);
+      if (!next) {
+        return jsonError("no keys for provider", 404);
+      }
+      let rebuildError: string | null = null;
+      if (ctx.mainSelection.provider === providerId) {
+        rebuildError = ctx.rebuildMainModel();
+      }
+      // Key = subscription: switching keys also restores the model last used
+      // with that key (recorded on every model switch).
+      let modelSwitched: string | null = null;
+      if (next.lastModel && next.lastModel !== ctx.currentMainModel) {
+        const result = ctx.switchMainModel(next.lastModel);
+        if (!result.startsWith("Model switch failed")) {
+          modelSwitched = ctx.currentMainModel;
+        }
+      }
+      hub.broadcast({ type: "config.changed", keys: ["keys", "mainModel"] });
+      return json({
+        active: next,
+        keys: ctx.credentials.listKeys(providerId),
+        ...(modelSwitched ? { model: modelSwitched } : {}),
+        ...(rebuildError ? { rebuildError } : {}),
+      });
+    }
+    const keyActivate = path.match(/^\/api\/providers\/([^/]+)\/keys\/([^/]+)\/activate$/);
+    if (keyActivate && method === "POST") {
+      const providerId = keyActivate[1];
+      const keyId = keyActivate[2];
+      const ok = await ctx.credentials.setActiveKey(providerId, keyId);
+      if (!ok) {
+        return jsonError("key not found", 404);
+      }
+      if (ctx.mainSelection.provider === providerId) {
+        ctx.rebuildMainModel();
+      }
+      let modelSwitched: string | null = null;
+      const lastModel = ctx.credentials.getKeyLastModel(providerId, keyId);
+      if (lastModel && lastModel !== ctx.currentMainModel) {
+        const result = ctx.switchMainModel(lastModel);
+        if (!result.startsWith("Model switch failed")) {
+          modelSwitched = ctx.currentMainModel;
+        }
+      }
+      hub.broadcast({ type: "config.changed", keys: ["keys", "mainModel"] });
+      return json({ ok: true, keys: ctx.credentials.listKeys(providerId), ...(modelSwitched ? { model: modelSwitched } : {}) });
+    }
+    const keyDelete = path.match(/^\/api\/providers\/([^/]+)\/keys\/([^/]+)$/);
+    if (keyDelete && method === "DELETE") {
+      const providerId = keyDelete[1];
+      const keyId = keyDelete[2];
+      const removed = await ctx.credentials.removeKey(providerId, keyId);
+      if (!removed) {
+        return jsonError("key not found", 404);
+      }
+      if (ctx.mainSelection.provider === providerId) {
+        ctx.rebuildMainModel();
+      }
+      hub.broadcast({ type: "config.changed", keys: ["keys"] });
+      return json({ removed: true, keys: ctx.credentials.listKeys(providerId) });
     }
     const providerKey = path.match(/^\/api\/providers\/([^/]+)\/key$/);
     if (providerKey && method === "PUT") {

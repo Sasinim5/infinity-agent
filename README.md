@@ -24,7 +24,7 @@ Most agents forget between sessions and only know what the model was trained on.
 bun install
 cp config.example.json config.json   # edit if needed
 bun run start                        # CLI
-bun run web                          # Web UI → http://127.0.0.1:8788
+bun run web                          # Web UI → http://127.0.0.1:3000
 ```
 
 - Windows: `setup.bat` (install + typecheck + launch) or `start.bat` / `web.bat`.

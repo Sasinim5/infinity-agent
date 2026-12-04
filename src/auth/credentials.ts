@@ -2,31 +2,73 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
 
-interface StoredCredential {
-  apiKey: string;
+export interface StoredKey {
+  id: string;
+  key: string;
+  label: string | null;
+  addedAt: string;
+  /** Last main model used with this key ("provider/modelId") — switching keys restores it. */
+  lastModel?: string | null;
 }
 
-type StoredCredentials = Record<string, StoredCredential>;
+interface ProviderKeys {
+  keys: StoredKey[];
+  activeId: string | null;
+}
+
+type StoredCredentialsV2 = Record<string, ProviderKeys>;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function normalizeCredentials(raw: unknown): StoredCredentials {
+function newKeyId(): string {
+  return `k_${randomBytes(6).toString("hex")}`;
+}
+
+function normalizeCredentials(raw: unknown): StoredCredentialsV2 {
   if (!isObject(raw)) {
     return {};
   }
-  const out: StoredCredentials = {};
+  const out: StoredCredentialsV2 = {};
   for (const [providerId, value] of Object.entries(raw)) {
-    if (!isObject(value) || typeof value.apiKey !== "string") {
+    if (!isObject(value)) {
       continue;
     }
-    const apiKey = value.apiKey.trim();
-    if (!apiKey) {
+    // v2 shape: { keys: [...], activeId }
+    if (Array.isArray(value.keys)) {
+      const keys: StoredKey[] = [];
+      for (const item of value.keys) {
+        if (!isObject(item) || typeof item.key !== "string" || !item.key.trim()) {
+          continue;
+        }
+        keys.push({
+          id: typeof item.id === "string" && item.id ? item.id : newKeyId(),
+          key: item.key.trim(),
+          label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : null,
+          addedAt: typeof item.addedAt === "string" ? item.addedAt : new Date().toISOString(),
+          lastModel: typeof item.lastModel === "string" && item.lastModel ? item.lastModel : null,
+        });
+      }
+      const activeId =
+        typeof value.activeId === "string" && keys.some((k) => k.id === value.activeId)
+          ? value.activeId
+          : (keys[0]?.id ?? null);
+      if (keys.length > 0) {
+        out[providerId] = { keys, activeId };
+      }
       continue;
     }
-    out[providerId] = { apiKey };
+    // v1 shape: { apiKey: "..." } -> migrate to a one-key pool.
+    if (typeof value.apiKey === "string" && value.apiKey.trim()) {
+      const id = newKeyId();
+      out[providerId] = {
+        keys: [{ id, key: value.apiKey.trim(), label: null, addedAt: new Date().toISOString() }],
+        activeId: id,
+      };
+    }
   }
   return out;
 }
@@ -82,17 +124,26 @@ export function maskApiKey(apiKey: string): string {
   return `${value.slice(0, 5)}...${value.slice(-2)}`;
 }
 
+export interface KeyInfo {
+  id: string;
+  label: string;
+  masked: string;
+  active: boolean;
+  addedAt: string;
+  lastModel: string | null;
+}
+
 export class CredentialStore {
   private readonly path: string;
-  private entries: StoredCredentials;
+  private entries: StoredCredentialsV2;
 
-  private constructor(path: string, entries: StoredCredentials) {
+  private constructor(path: string, entries: StoredCredentialsV2) {
     this.path = path;
     this.entries = entries;
   }
 
   static async load(path = getDefaultCredentialsPath()): Promise<CredentialStore> {
-    let entries: StoredCredentials = {};
+    let entries: StoredCredentialsV2 = {};
     try {
       const raw = await readFile(path, "utf8");
       entries = normalizeCredentials(JSON.parse(raw));
@@ -107,11 +158,132 @@ export class CredentialStore {
   }
 
   hasSaved(providerId: string): boolean {
-    return Boolean(this.entries[providerId]?.apiKey);
+    return (this.entries[providerId]?.keys.length ?? 0) > 0;
   }
 
+  /** Active saved key (backward-compatible single-key getter). */
   getSaved(providerId: string): string | null {
-    return this.entries[providerId]?.apiKey ?? null;
+    const pool = this.entries[providerId];
+    if (!pool) {
+      return null;
+    }
+    const active = pool.keys.find((k) => k.id === pool.activeId) ?? pool.keys[0];
+    return active?.key ?? null;
+  }
+
+  listKeys(providerId: string): KeyInfo[] {
+    const pool = this.entries[providerId];
+    if (!pool) {
+      return [];
+    }
+    return pool.keys.map((k) => ({
+      id: k.id,
+      label: k.label ?? maskApiKey(k.key),
+      masked: maskApiKey(k.key),
+      active: k.id === pool.activeId,
+      addedAt: k.addedAt,
+      lastModel: k.lastModel ?? null,
+    }));
+  }
+
+  async setKeyLastModel(providerId: string, keyId: string, model: string): Promise<void> {
+    const pool = this.entries[providerId];
+    const key = pool?.keys.find((k) => k.id === keyId);
+    if (!key) {
+      return;
+    }
+    key.lastModel = model;
+    await this.persist();
+  }
+
+  getKeyLastModel(providerId: string, keyId: string): string | null {
+    const key = this.entries[providerId]?.keys.find((k) => k.id === keyId);
+    return key?.lastModel ?? null;
+  }
+
+  async addKey(providerId: string, apiKey: string, label?: string): Promise<string> {
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      throw new Error("API key cannot be empty.");
+    }
+    const pool = (this.entries[providerId] ??= { keys: [], activeId: null });
+    // De-duplicate by key material.
+    const existing = pool.keys.find((k) => k.key === trimmed);
+    if (existing) {
+      pool.activeId = existing.id;
+      await this.persist();
+      return existing.id;
+    }
+    const id = newKeyId();
+    pool.keys.push({
+      id,
+      key: trimmed,
+      label: label?.trim() ? label.trim() : null,
+      addedAt: new Date().toISOString(),
+    });
+    if (!pool.activeId) {
+      pool.activeId = id;
+    }
+    await this.persist();
+    return id;
+  }
+
+  async removeKey(providerId: string, keyId: string): Promise<boolean> {
+    const pool = this.entries[providerId];
+    if (!pool) {
+      return false;
+    }
+    const index = pool.keys.findIndex((k) => k.id === keyId);
+    if (index < 0) {
+      return false;
+    }
+    pool.keys.splice(index, 1);
+    if (pool.keys.length === 0) {
+      delete this.entries[providerId];
+    } else if (pool.activeId === keyId) {
+      pool.activeId = pool.keys[0].id;
+    }
+    await this.persist();
+    return true;
+  }
+
+  async setActiveKey(providerId: string, keyId: string): Promise<boolean> {
+    const pool = this.entries[providerId];
+    if (!pool || !pool.keys.some((k) => k.id === keyId)) {
+      return false;
+    }
+    pool.activeId = keyId;
+    await this.persist();
+    return true;
+  }
+
+  /** Cycle the active key to the next one (quick switch on quota errors). */
+  async rotateActiveKey(providerId: string): Promise<KeyInfo | null> {
+    const pool = this.entries[providerId];
+    if (!pool || pool.keys.length === 0) {
+      return null;
+    }
+    const index = pool.keys.findIndex((k) => k.id === pool.activeId);
+    const next = pool.keys[(index + 1) % pool.keys.length];
+    pool.activeId = next.id;
+    await this.persist();
+    return {
+      id: next.id,
+      label: next.label ?? maskApiKey(next.key),
+      masked: maskApiKey(next.key),
+      active: true,
+      addedAt: next.addedAt,
+      lastModel: next.lastModel ?? null,
+    };
+  }
+
+  async remove(providerId: string): Promise<boolean> {
+    if (!this.entries[providerId]) {
+      return false;
+    }
+    delete this.entries[providerId];
+    await this.persist();
+    return true;
   }
 
   resolveApiKey(
@@ -126,7 +298,7 @@ export class CredentialStore {
         return { apiKey: value, source: "env", envName };
       }
     }
-    const saved = this.entries[providerId]?.apiKey ?? null;
+    const saved = this.getSaved(providerId);
     if (saved) {
       return { apiKey: saved, source: "saved" };
     }
@@ -141,22 +313,9 @@ export class CredentialStore {
     });
   }
 
+  /** Backward-compatible single-key save: adds (or activates) a key. */
   async save(providerId: string, apiKey: string): Promise<void> {
-    const trimmed = apiKey.trim();
-    if (!trimmed) {
-      throw new Error("API key cannot be empty.");
-    }
-    this.entries[providerId] = { apiKey: trimmed };
-    await this.persist();
-  }
-
-  async remove(providerId: string): Promise<boolean> {
-    if (!this.entries[providerId]) {
-      return false;
-    }
-    delete this.entries[providerId];
-    await this.persist();
-    return true;
+    await this.addKey(providerId, apiKey);
   }
 
   private async persist(): Promise<void> {

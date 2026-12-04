@@ -608,6 +608,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
           runtime.state.coreMemoryTopicId = null;
         }
         void saveRuntimeState(dataDirAbs, { mainModel: ctx.currentMainModel });
+        // Remember this model on the active key of the provider: switching
+        // keys later restores "the model last used with that key".
+        const activeKey = credentials.listKeys(provider).find((k) => k.active);
+        if (activeKey) {
+          void credentials.setKeyLastModel(provider, activeKey.id, ctx.currentMainModel);
+        }
         return `Switched main model to ${ctx.currentMainModel} (saved).`;
       } catch (error) {
         return `Model switch failed: ${error instanceof Error ? error.message : String(error)}`;

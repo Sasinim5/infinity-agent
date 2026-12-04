@@ -31,6 +31,16 @@ function toast(html, level) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
 }
+let toastActionTimer = null;
+function toastAction(html, actionLabel, onAction) {
+  const el = $('toast');
+  el.innerHTML = `<span class="ok" style="color:var(--amber)">●</span><span>${html}</span><button class="mini-btn primary" style="margin-left:8px" id="toastActionBtn">${esc(actionLabel)}</button>`;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  clearTimeout(toastActionTimer);
+  $('toastActionBtn').onclick = () => { el.classList.remove('show'); onAction(); };
+  toastActionTimer = setTimeout(() => el.classList.remove('show'), 8000);
+}
 
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET' };
@@ -784,6 +794,16 @@ function onTurnEnd(msg) {
 function onTurnError(msg) {
   const ts = turnOf(msg);
   if (state.busy[msg.sessionId] === msg.turnId) delete state.busy[msg.sessionId];
+  // Quota/rate-limit failure with a key pool available → one-click key switch.
+  if (msg.sessionId === state.currentSessionId && /402|429|insufficient|quota|余额|超限|rate.?limit/i.test(msg.error || '')) {
+    const keys = currentProviderKeys();
+    if (keys.length > 1) {
+      toastAction(t('keys.quotaToast'), t('keys.switchKey'), async () => {
+        const r = await rotateKey();
+        if (r) toast(r.model ? t('keys.switchedWithModel', { key: esc(r.active?.label ?? ''), model: esc(r.model) }) : t('keys.switched', { key: esc(r.active?.label ?? '') }));
+      });
+    }
+  }
   /* errors are not persisted to history — keep an ephemeral notice per topic
      so the bubble survives topics.changed-triggered history reloads */
   const ephTopic = (ts && ts.topicId) || state.viewTopic[msg.sessionId];
@@ -1017,7 +1037,73 @@ function renderModelPill() {
   const modelId = main.split('/').slice(1).join('/');
   $('modelPillName').textContent = (state.modelDisplay && state.modelDisplay[main]) || modelId || '—';
   $('modelPill').title = main ? `${t('topbar.switchModel')} — ${main}` : t('topbar.switchModel');
+  renderKeyPill();
 }
+
+/* ---------------- API key pool (key = subscription; switch restores last model) ---------------- */
+function currentProviderId() {
+  const main = state.modelsData?.main || state.configModels?.main || '';
+  return main.split('/')[0] || '';
+}
+function currentProviderKeys() {
+  const pid = currentProviderId();
+  const entry = (state.keysData || []).find((p) => p.provider === pid);
+  return entry?.keys || [];
+}
+function renderKeyPill() {
+  const pill = $('keyPill');
+  if (!pill) return;
+  const keys = currentProviderKeys();
+  if (keys.length === 0) {
+    pill.style.display = 'none';
+    return;
+  }
+  const active = keys.find((k) => k.active) ?? keys[0];
+  pill.style.display = '';
+  $('keyPillName').textContent = active.label;
+  pill.title = `${t('topbar.switchKey')} — ${active.label}${active.lastModel ? ` (${active.lastModel})` : ''}`;
+}
+function toggleKeySel() {
+  const pop = $('keySelPop');
+  const willOpen = pop.style.display === 'none';
+  document.querySelectorAll('.msel-pop').forEach((p) => { p.style.display = 'none'; p.classList.remove('open'); });
+  if (willOpen) {
+    renderKeySelList();
+    pop.style.display = 'block';
+  }
+}
+function renderKeySelList() {
+  const keys = currentProviderKeys();
+  $('keySelList').innerHTML = keys.map((k) => `<div class="mp-model ${k.active ? 'current' : ''}" onclick="pickKey('${k.id}')">
+    <span class="check">${k.active ? '✓' : ''}</span>
+    <span class="m-id">${esc(k.label)}<span class="m-spec">${esc(k.lastModel || t('keys.noModel'))}</span></span>
+    <span class="m-info">${esc(k.masked)}</span>
+  </div>`).join('') || `<div style="padding:14px;text-align:center;color:var(--t-3);font-size:11px">${t('keys.empty')}</div>`;
+}
+async function pickKey(keyId) {
+  $('keySelPop').style.display = 'none';
+  const pid = currentProviderId();
+  try {
+    const r = await api(`/api/providers/${pid}/keys/${keyId}/activate`, { method: 'POST' });
+    await loadKeys();
+    await loadModelsData();
+    await loadConfigModels();
+    renderKeyPill();
+    toast(r.model ? t('keys.switchedWithModel', { key: esc(r.active?.label ?? ''), model: esc(r.model) }) : t('keys.switched', { key: esc(r.active?.label ?? '') }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function rotateKey() {
+  const pid = currentProviderId();
+  try {
+    const r = await api(`/api/providers/${pid}/keys/rotate`, { method: 'POST' });
+    await loadKeys();
+    await loadModelsData();
+    await loadConfigModels();
+    renderKeyPill();
+    return r;
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); return null; }
+}
+window.pickKey = pickKey;
 function renderRouterSeg() {
   document.querySelectorAll('#routerSeg button').forEach((b) => {
     const on = b.dataset.mode === state.routerMode;
@@ -1363,7 +1449,7 @@ function closeSettings() {
 /* providers & keys */
 let pvFormFor = null;
 async function loadKeys() {
-  try { state.keysData = await api('/api/keys'); renderProviders(); }
+  try { state.keysData = await api('/api/keys'); renderProviders(); renderKeyPill(); }
   catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
 function renderProviders() {
@@ -1380,19 +1466,28 @@ function renderProviders() {
       : `<span class="pvd-url">${esc(p.baseURL || '')}</span>`;
     let acts = '';
     if (p.source === 'missing') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.setKey')}</button>`;
-    if (p.source === 'saved') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('settings.replace')}</button><button class="mini-btn warn" onclick="pvRemoveKey('${p.provider}')">${t('settings.remove')}</button>`;
+    if (p.source === 'saved') acts = `<button class="mini-btn" onclick="pvKeyForm('${p.provider}')">${t('keys.add')}</button>`;
     if (p.source === 'env') acts = `<span class="pvd-env-note">${t('settings.envNote', { env: esc(p.envName || '') })}</span>`;
     if (p.source === 'local') acts = `<span class="pvd-env-note">${t('settings.localNote')}</span>`;
     const form = (p.source === 'missing' || p.source === 'saved') ? `
       <div class="pvd-form" id="pvf-${p.provider}" style="display:${pvFormFor === p.provider ? 'flex' : 'none'}">
         <input id="pvk-${p.provider}" placeholder="${t('settings.pasteKeyPh')}" autocomplete="off">
+        <input id="pvl-${p.provider}" placeholder="${t('keys.labelPh')}" autocomplete="off" style="max-width:110px">
         <button class="mini-btn primary" onclick="pvSaveKey('${p.provider}')">${t('ws.save')}</button>
         <button class="mini-btn" onclick="pvHideForm()">${t('ws.cancel')}</button>
         <div class="pvd-form-note">${t('settings.formNote', { id: esc(p.provider) })}</div>
       </div>` : '';
+    const keyPool = (p.keys && p.keys.length > 0) ? `<div class="key-pool">${p.keys.map((k) => `
+      <div class="key-row${k.active ? ' active' : ''}">
+        <span class="key-radio" onclick="pvActivateKey('${p.provider}','${k.id}')" title="${t('keys.setActive')}">${k.active ? '●' : '○'}</span>
+        <span class="key-label">${esc(k.label)}</span>
+        <span class="key-model">${esc(k.lastModel || t('keys.noModel'))}</span>
+        <span class="key-masked">${esc(k.masked)}</span>
+        <button class="mini-btn warn" style="height:18px;font-size:9px;padding:0 6px" onclick="pvDeleteKey('${p.provider}','${k.id}')">✕</button>
+      </div>`).join('')}</div>` : '';
     return `<div class="pvd">
       <div class="pvd-row"><div class="pvd-main"><span class="pvd-name">${esc(p.provider)}</span>${badge}</div><div class="pvd-acts">${acts}</div></div>
-      <div class="pvd-sub">${sub}</div>${form}</div>`;
+      <div class="pvd-sub">${sub}</div>${keyPool}${form}</div>`;
   }).join('') + (!q && list.length > 40 ? `<div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono);padding:4px">${t('settings.moreProviders', { n: list.length - 40 })}</div>` : '')
     || `<div class="empty" style="padding:14px">${t('settings.noMatch')}</div>`;
 }
@@ -1401,13 +1496,31 @@ function pvHideForm() { pvFormFor = null; renderProviders(); }
 async function pvSaveKey(id) {
   const key = $(`pvk-${id}`).value.trim();
   if (!key) { toast(t('toast.pasteKeyFirst', { id: esc(id) }), 'warn'); return; }
+  const label = $(`pvl-${id}`)?.value.trim() || undefined;
   try {
-    const r = await api(`/api/providers/${id}/key`, { method: 'PUT', body: { key } });
+    await api(`/api/providers/${id}/keys`, { method: 'POST', body: { key, label } });
     pvFormFor = null;
     await loadKeys();
-    toast(t('toast.keySaved', { id: esc(id), mask: esc(r.masked || '') }));
+    toast(t('toast.keySaved', { id: esc(id), mask: '' }));
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
+async function pvActivateKey(providerId, keyId) {
+  try {
+    const r = await api(`/api/providers/${providerId}/keys/${keyId}/activate`, { method: 'POST' });
+    await loadKeys();
+    await loadModelsData();
+    await loadConfigModels();
+    if (r.model) toast(t('keys.switchedWithModel', { key: '', model: esc(r.model) }));
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function pvDeleteKey(providerId, keyId) {
+  try {
+    await api(`/api/providers/${providerId}/keys/${keyId}`, { method: 'DELETE' });
+    await loadKeys();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.pvActivateKey = pvActivateKey;
+window.pvDeleteKey = pvDeleteKey;
 async function pvRemoveKey(id) {
   try {
     await api(`/api/providers/${id}/key`, { method: 'DELETE' });
@@ -1772,6 +1885,7 @@ function bind() {
   });
   $('compactBtn').addEventListener('click', compactTopic);
   $('modelPill').addEventListener('click', openModelPicker);
+  $('keyPill')?.addEventListener('click', (e) => { e.stopPropagation(); toggleKeySel(); });
   $('paletteBtn').addEventListener('click', openPalette);
   $('composerPaletteBtn').addEventListener('click', openPalette);
   $('settingsBtn').addEventListener('click', () => openSettings());
