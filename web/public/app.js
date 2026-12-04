@@ -380,7 +380,8 @@ function dpSelectCurrent() {
     $('wsNewTitle').value = segs.length ? segs[segs.length - 1].replace(/[\\/]+$/, '') : dp.path;
   }
   closeDirPicker();
-  $('wsNewTitle').focus();
+  // picking a folder IS the create action — no second "Create workspace" click
+  wsCreate();
 }
 
 /* keyboard navigation inside the picker */
