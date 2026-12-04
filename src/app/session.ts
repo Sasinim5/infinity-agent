@@ -108,6 +108,8 @@ export class SessionRuntime {
   loadedRules: LoadedRules;
   private activeTurn: AbortController | null = null;
   private turnEvents: TurnEvents | null = null;
+  /** Abort controllers of parallel (explicit-topic) turns, keyed by topicId. */
+  private readonly parallelAborts = new Map<string, AbortController>();
 
   private constructor(
     private readonly ctx: AppContext,
@@ -168,7 +170,27 @@ export class SessionRuntime {
       state,
       await loadRulesForSession(session.cwd, config.rules),
     );
-    const toolRegistry = new ToolRegistry({
+    runtime.toolRegistry = runtime.buildToolRegistryForTurn(
+      () => runtime.state.currentTopic,
+      () => runtime.turnEvents,
+    );
+    return runtime;
+  }
+
+  /**
+   * Build a ToolRegistry whose callbacks resolve the given topic/events
+   * getters. The session-shared registry uses runtime-level getters; parallel
+   * (explicit-topic) turns build one per turn so concurrent turns on different
+   * topics never race on shared currentTopic/turnEvents.
+   */
+  private buildToolRegistryForTurn(
+    getTopic: () => TopicRow | null,
+    getEvents: () => TurnEvents | null,
+  ): ToolRegistry {
+    const { config, store, logger, memoryService, topicService, taskService } = this.ctx;
+    const session = this.session;
+    const kbService = this.kbService;
+    return new ToolRegistry({
       cwd: session.cwd,
       maxOutputChars: config.tools.maxOutputChars,
       allowOutsideCwd: config.tools.allowOutsideCwd,
@@ -183,22 +205,23 @@ export class SessionRuntime {
         void logger.log("warning", { source: "web", message });
       },
       onSpawnTask: async (prompt) => {
-        if (!runtime.state.currentTopic) {
+        const topic = getTopic();
+        if (!topic) {
           return "cannot spawn task without active topic";
         }
-        const taskId = taskService.createTask(runtime.session.id, runtime.state.currentTopic.id, prompt);
+        const taskId = taskService.createTask(session.id, topic.id, prompt);
         return `queued task #${taskId}`;
       },
-      onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, runtime.session.id, verdict, feedback),
-      onSendTo: async ({ target, content, session, priority }) => {
-        let targetSession = runtime.session;
-        if (session) {
+      onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, session.id, verdict, feedback),
+      onSendTo: async ({ target, content, session: sessionNeedle, priority }) => {
+        let targetSession = session;
+        if (sessionNeedle) {
           const found =
-            store.findSessionByIdPrefix(session) ??
-            store.listSessions().find((s) => s.title.toLowerCase().includes(session.toLowerCase())) ??
+            store.findSessionByIdPrefix(sessionNeedle) ??
+            store.listSessions().find((s) => s.title.toLowerCase().includes(sessionNeedle.toLowerCase())) ??
             null;
           if (!found) {
-            return `session not found: ${session}`;
+            return `session not found: ${sessionNeedle}`;
           }
           targetSession = found;
         }
@@ -208,26 +231,28 @@ export class SessionRuntime {
         }
         store.addInboxMessage({
           targetTopicId: topic.id,
-          sender: `session:${runtime.session.title || runtime.session.id}`,
+          sender: `session:${session.title || session.id}`,
           priority: priority === "steer" ? "steer" : "info",
           content,
         });
         return `delivered to topic "${topic.title}" (${topic.id}) in session ${targetSession.title || targetSession.id}; injected on that topic's next turn/step`;
       },
       onTodoRead: () => {
-        if (!runtime.state.currentTopic) {
+        const topic = getTopic();
+        if (!topic) {
           return [];
         }
-        return topicService.getTopicTodos(runtime.state.currentTopic.id);
+        return topicService.getTopicTodos(topic.id);
       },
       onTodoWrite: (todos) => {
-        if (!runtime.state.currentTopic) {
+        const topic = getTopic();
+        if (!topic) {
           return;
         }
-        topicService.setTopicTodos(runtime.state.currentTopic.id, todos);
-        const refreshed = store.getTopic(runtime.state.currentTopic.id);
-        if (refreshed) {
-          runtime.state.currentTopic = refreshed;
+        topicService.setTopicTodos(topic.id, todos);
+        const refreshed = store.getTopic(topic.id);
+        if (refreshed && this.state.currentTopic?.id === topic.id) {
+          this.state.currentTopic = refreshed;
         }
       },
       onSnapshotFile: (snap) => {
@@ -241,15 +266,13 @@ export class SessionRuntime {
         });
       },
       confirm: async (tool, summary, args): Promise<ConfirmDecision> => {
-        const events = runtime.turnEvents;
+        const events = getEvents();
         if (!events) {
           return "no";
         }
         return events.confirm(tool, summary, args);
       },
     });
-    runtime.toolRegistry = toolRegistry;
-    return runtime;
   }
 
   /** Re-activation steps previously done by switchSession (touch/refresh/reset/reload rules). */
@@ -271,13 +294,22 @@ export class SessionRuntime {
     this.loadedRules = await loadRulesForSession(this.session.cwd, this.ctx.config.rules);
   }
 
-  /** Abort the in-flight turn, if any. Returns true when a turn was aborted. */
-  abortActiveTurn(): boolean {
-    if (!this.activeTurn) {
-      return false;
+  /** Abort the in-flight turn(s); pass a topicId to abort only that topic's parallel turn. */
+  abortActiveTurn(topicId?: string): boolean {
+    let aborted = false;
+    if (topicId) {
+      const ctrl = this.parallelAborts.get(topicId);
+      if (ctrl) {
+        ctrl.abort();
+        this.parallelAborts.delete(topicId);
+        aborted = true;
+      }
     }
-    this.activeTurn.abort();
-    return true;
+    if (this.activeTurn) {
+      this.activeTurn.abort();
+      aborted = true;
+    }
+    return aborted;
   }
 
   async handleUserMessage(
@@ -307,13 +339,25 @@ export class SessionRuntime {
       let score: number | null = null;
 
       const forceTopic = options?.forceTopic ?? null;
+      // Explicit-topic turns are parallelizable: they get their own registry
+      // and never mutate the session-shared currentTopic/coreMemory/turnEvents.
+      const parallel = forceTopic !== null;
+      let turnTopic: TopicRow | null = forceTopic;
+      const registry = parallel
+        ? this.buildToolRegistryForTurn(
+            () => turnTopic,
+            () => events,
+          )
+        : toolRegistry;
       if (forceTopic) {
         // Explicit topic target (Web message.send with topicId): bypass routing.
         action = state.currentTopic?.id === forceTopic.id ? "stay" : "switch";
         topicId = forceTopic.id;
         method = "manual";
         routeReason = "explicit_topic";
-        state.currentTopic = forceTopic;
+        if (!parallel) {
+          state.currentTopic = forceTopic;
+        }
       } else if (state.pendingForcedNewTitle !== null) {
         action = "create";
         method = "manual";
@@ -356,12 +400,13 @@ export class SessionRuntime {
         score = decision.score;
       }
 
-      let topic: TopicRow | null = state.currentTopic;
+      let topic: TopicRow | null = parallel ? forceTopic : state.currentTopic;
       let routeEvent: { action: "create" | "switch"; title: string; topicId: string } | null = null;
       if (action === "create" || !topic || !topicId) {
         const forcedTitle = normalizeForcedTitle(state.pendingForcedNewTitle);
         topic = topicService.createTopic(session.id, input, forcedTitle);
         state.currentTopic = topic;
+        turnTopic = topic;
         topicId = topic.id;
         if (state.pendingForcedNewTitle !== null) {
           method = "manual";
@@ -371,7 +416,10 @@ export class SessionRuntime {
         const nextTopic = store.getTopic(topicId);
         if (nextTopic) {
           topic = nextTopic;
-          state.currentTopic = nextTopic;
+          turnTopic = nextTopic;
+          if (!parallel) {
+            state.currentTopic = nextTopic;
+          }
           routeEvent = { action: "switch", title: nextTopic.title, topicId: nextTopic.id };
         }
       }
@@ -398,9 +446,15 @@ export class SessionRuntime {
           routeDecisionId: decisionId,
         });
       }
-      if (state.coreMemoryTopicId !== topic.id) {
-        state.coreMemoryPrefix = memoryService.buildCoreMemorySystemPrefix(topic, 1000);
-        state.coreMemoryTopicId = topic.id;
+      let coreMemoryPrefix: string;
+      if (state.coreMemoryTopicId === topic.id) {
+        coreMemoryPrefix = state.coreMemoryPrefix;
+      } else {
+        coreMemoryPrefix = memoryService.buildCoreMemorySystemPrefix(topic, 1000);
+        if (!parallel) {
+          state.coreMemoryPrefix = coreMemoryPrefix;
+          state.coreMemoryTopicId = topic.id;
+        }
       }
       const previousUser = store.getLastNUserMessages(topic.id, 1)[0] ?? null;
       const excludedChunkIds = store.getRecentChunkIdsForTopic(topic.id, 6);
@@ -455,11 +509,11 @@ export class SessionRuntime {
         topic,
         userMessage: turnUserMessage,
         config: config.context,
-        tools: toolRegistry.getSchemas(),
+        tools: registry.getSchemas(),
         cwd: session.cwd,
         os: process.platform,
         now: new Date(),
-        coreMemoryPrefix: state.coreMemoryPrefix,
+        coreMemoryPrefix,
         rulesBlock: this.loadedRules.block,
         webResultsBlock: webPreRetrieve.block,
         injectedMemoryBlock: [kbInjection.block, memoryInjection.injectedBlock]
@@ -526,7 +580,7 @@ export class SessionRuntime {
       });
       store.attachMessageToRouteDecision(decisionId, userMessageId);
       const userRememberIntent = memoryService.hasRememberPhrase(input);
-      toolRegistry.setTurnContext({
+      registry.setTurnContext({
         sessionId: session.id,
         topicId: topic.id,
         userMessageId,
@@ -536,8 +590,12 @@ export class SessionRuntime {
       });
 
       const streamingAbort = new AbortController();
-      this.activeTurn = streamingAbort;
-      this.turnEvents = events;
+      if (parallel) {
+        this.parallelAborts.set(topic.id, streamingAbort);
+      } else {
+        this.activeTurn = streamingAbort;
+        this.turnEvents = events;
+      }
       let answer = "";
       let reasoning = "";
       let usage: Usage | undefined;
@@ -547,7 +605,7 @@ export class SessionRuntime {
       try {
         const loopResult = await runAgentLoop({
           model: this.ctx.getModel(),
-          tools: toolRegistry,
+          tools: registry,
           baseMessages: context.messages,
           maxSteps: config.agent.maxSteps,
           signal: streamingAbort.signal,
@@ -632,9 +690,15 @@ export class SessionRuntime {
           });
         }
       } finally {
-        this.activeTurn = null;
-        this.turnEvents = null;
-        toolRegistry.setTurnContext(null);
+        if (parallel) {
+          if (this.parallelAborts.get(topic.id) === streamingAbort) {
+            this.parallelAborts.delete(topic.id);
+          }
+        } else {
+          this.activeTurn = null;
+          this.turnEvents = null;
+        }
+        registry.setTurnContext(null);
       }
       events.onContent("\n");
 
@@ -670,11 +734,11 @@ export class SessionRuntime {
       topicService.maybeStartBackgroundCompaction(topic.id);
 
       const latestTopic = store.getTopic(topic.id);
-      if (latestTopic) {
+      if (latestTopic && !parallel) {
         state.currentTopic = latestTopic;
       }
       const compactedFacts = topicService.consumeCompactionNotice(topic.id);
-      if (compactedFacts > 0) {
+      if (compactedFacts > 0 && !parallel) {
         state.coreMemoryTopicId = null;
       }
 

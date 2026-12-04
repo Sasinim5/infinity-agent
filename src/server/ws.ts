@@ -1,7 +1,7 @@
 import type { ServerWebSocket } from "bun";
 import type { AppContext } from "../app/context";
 import type { SessionRuntime, TurnEvents } from "../app/session";
-import type { TopicRow } from "../store/db";
+import type { TopicRow, SessionRow } from "../store/db";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
@@ -11,20 +11,44 @@ type Socket = ServerWebSocket<WsData>;
 
 interface ActiveTurn {
   turnId: string;
+  sessionId: string;
   topicId: string | null;
 }
 
-/** Per-session turn locks (PROTOCOL: one in-flight turn per session; cross-session parallel). */
+/**
+ * Turn locks (PROTOCOL: cross-session parallel; within a session, explicit
+ * topics run in parallel — locks are per sessionId:topicId; implicit sends
+ * hold the whole-session lock and exclude all other turns in that session).
+ */
 const activeTurns = new Map<string, ActiveTurn>();
 let turnCounter = 0;
+
+function lockKey(sessionId: string, topicId: string | null): string {
+  return topicId ? `${sessionId}:${topicId}` : sessionId;
+}
+
+function canStartTurn(sessionId: string, topicId: string | null): boolean {
+  if (activeTurns.has(sessionId)) {
+    return false; // an implicit (whole-session) turn excludes everything else
+  }
+  if (topicId) {
+    return !activeTurns.has(lockKey(sessionId, topicId));
+  }
+  for (const key of activeTurns.keys()) {
+    if (key === sessionId || key.startsWith(`${sessionId}:`)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function activeTurnSnapshot(): Array<{
   sessionId: string;
   turnId: string;
   topicId: string | null;
 }> {
-  return [...activeTurns.entries()].map(([sessionId, turn]) => ({
-    sessionId,
+  return [...activeTurns.values()].map((turn) => ({
+    sessionId: turn.sessionId,
     turnId: turn.turnId,
     topicId: turn.topicId,
   }));
@@ -113,7 +137,7 @@ export async function tryAutoTaskVerifyTurn(
   topicId: string,
   text: string,
 ): Promise<boolean> {
-  if (activeTurns.has(sessionId)) {
+  if (!canStartTurn(sessionId, topicId)) {
     return false;
   }
   const session = ctx.store.getSession(sessionId);
@@ -125,16 +149,71 @@ export async function tryAutoTaskVerifyTurn(
     return false;
   }
   const turnId = `t_${++turnCounter}`;
-  activeTurns.set(sessionId, { turnId, topicId });
+  activeTurns.set(lockKey(sessionId, topicId), { turnId, sessionId, topicId });
   let runtime: SessionRuntime;
   try {
     runtime = await ctx.getOrCreateRuntime(session);
   } catch {
-    activeTurns.delete(sessionId);
+    activeTurns.delete(lockKey(sessionId, topicId));
     return false;
   }
-  hub.broadcast({ type: "turn.start", sessionId, turnId, topicId });
+  hub.broadcast({
+    type: "turn.start",
+    sessionId,
+    turnId,
+    topicId,
+    text: redactSecrets(text.slice(0, 500)),
+    queueRemaining: pendingSends.get(sessionId)?.length ?? 0,
+  });
   void runTurn(ctx, hub, approvals, runtime, turnId, text, topic);
+  return true;
+}
+
+/** Per-session FIFO of messages sent while a turn is running (busy no longer rejects). */
+const pendingSends = new Map<string, Array<{ text: string; topicId: string | null }>>();
+
+function broadcastQueueState(hub: Hub, sessionId: string): void {
+  hub.broadcast({ type: "turn.queue", sessionId, count: pendingSends.get(sessionId)?.length ?? 0 });
+}
+
+/** Acquire the turn lock and run one turn. Assumes no active lock. */
+async function startTurn(
+  ctx: AppContext,
+  hub: Hub,
+  approvals: ApprovalRegistry,
+  session: SessionRow,
+  text: string,
+  topicIdRaw: string | null,
+): Promise<boolean> {
+  let forceTopic: TopicRow | null = null;
+  if (topicIdRaw) {
+    forceTopic = ctx.store.getTopic(topicIdRaw);
+    if (!forceTopic || forceTopic.session_id !== session.id) {
+      return false;
+    }
+  }
+  const sessionId = session.id;
+  const key = lockKey(sessionId, forceTopic?.id ?? null);
+  const turnId = `t_${++turnCounter}`;
+  activeTurns.set(key, { turnId, sessionId, topicId: forceTopic?.id ?? null });
+  let runtime: SessionRuntime;
+  try {
+    runtime = await ctx.getOrCreateRuntime(session);
+  } catch {
+    activeTurns.delete(key);
+    return false;
+  }
+  const turn = activeTurns.get(key)!;
+  turn.topicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+  hub.broadcast({
+    type: "turn.start",
+    sessionId,
+    turnId,
+    topicId: turn.topicId,
+    text: redactSecrets(text.slice(0, 500)),
+    queueRemaining: pendingSends.get(sessionId)?.length ?? 0,
+  });
+  void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic);
   return true;
 }
 
@@ -155,49 +234,28 @@ async function handleMessageSend(
     hub.send(ws, errorEnvelope(`unknown session ${sessionId}`, "message.send", sessionId));
     return;
   }
-  const lock = activeTurns.get(sessionId);
-  if (lock) {
-    hub.send(ws, {
-      type: "turn.rejected",
-      sessionId,
-      reason: "busy",
-      activeTurnId: lock.turnId,
-    });
+  const sendTopicId = typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null;
+  if (!canStartTurn(sessionId, sendTopicId)) {
+    // Busy (same topic or an implicit session turn): queue; the queue drains
+    // as turns finish. Explicit topics otherwise run in parallel.
+    const queue = pendingSends.get(sessionId) ?? [];
+    queue.push({ text, topicId: sendTopicId });
+    pendingSends.set(sessionId, queue);
+    hub.send(ws, { type: "turn.queued", sessionId, position: queue.length });
+    broadcastQueueState(hub, sessionId);
     return;
   }
-  let forceTopic: TopicRow | null = null;
   if (typeof msg.topicId === "string" && msg.topicId) {
-    forceTopic = ctx.store.getTopic(msg.topicId);
-    if (!forceTopic || forceTopic.session_id !== sessionId) {
+    const topic = ctx.store.getTopic(msg.topicId);
+    if (!topic || topic.session_id !== sessionId) {
       hub.send(ws, errorEnvelope(`unknown topic ${msg.topicId}`, "message.send", msg.topicId));
       return;
     }
   }
-  // Acquire the per-session turn lock SYNCHRONOUSLY (before any await) so two
-  // near-simultaneous sends cannot both pass the busy check.
-  const turnId = `t_${++turnCounter}`;
-  activeTurns.set(sessionId, {
-    turnId,
-    topicId: forceTopic?.id ?? null,
-  });
-  let runtime: SessionRuntime;
-  try {
-    runtime = await ctx.getOrCreateRuntime(session);
-  } catch (error) {
-    activeTurns.delete(sessionId);
-    hub.send(
-      ws,
-      errorEnvelope(
-        `failed to create session runtime: ${error instanceof Error ? error.message : String(error)}`,
-        "message.send",
-      ),
-    );
-    return;
+  const ok = await startTurn(ctx, hub, approvals, session, text, typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null);
+  if (!ok) {
+    hub.send(ws, errorEnvelope("failed to start turn", "message.send", sessionId));
   }
-  const turn = activeTurns.get(sessionId)!;
-  turn.topicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
-  hub.broadcast({ type: "turn.start", sessionId, turnId, topicId: turn.topicId });
-  void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic);
 }
 
 async function runTurn(
@@ -324,15 +382,39 @@ async function runTurn(
   } catch (error) {
     errorText = error instanceof Error ? error.message : String(error);
   } finally {
-    activeTurns.delete(sessionId);
+    for (const [key, turn] of activeTurns) {
+      if (turn.turnId === turnId) {
+        activeTurns.delete(key);
+        break;
+      }
+    }
     // Any approval still pending for this turn can no longer be answered.
     approvals.resolveAllForTurn(sessionId, turnId);
+    // Drain the queue: start every waiting message whose lock is now free
+    // (per-topic order preserved; cross-topic messages may run in parallel).
+    const queue = pendingSends.get(sessionId);
+    if (queue && queue.length > 0) {
+      const remaining: typeof queue = [];
+      for (const item of queue) {
+        if (canStartTurn(sessionId, item.topicId)) {
+          void startTurn(ctx, hub, approvals, runtime.session, item.text, item.topicId);
+        } else {
+          remaining.push(item);
+        }
+      }
+      if (remaining.length > 0) {
+        pendingSends.set(sessionId, remaining);
+      } else {
+        pendingSends.delete(sessionId);
+      }
+      broadcastQueueState(hub, sessionId);
+    }
   }
 
   if (errorText) {
     hub.broadcast({ type: "turn.error", sessionId, turnId, error: redactSecrets(errorText) });
   } else {
-    const topic = runtime.state.currentTopic;
+    const topic = forceTopic ?? runtime.state.currentTopic;
     const lastAssistant = topic ? ctx.store.getLastAssistantMessage(topic.id) : null;
     hub.broadcast({
       type: "turn.end",
@@ -360,8 +442,14 @@ function handleMessageAbort(
 ): void {
   const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
   const turnId = typeof msg.turnId === "string" ? msg.turnId : "";
-  const lock = activeTurns.get(sessionId);
-  if (!lock || lock.turnId !== turnId) {
+  // Aborting also clears the queued messages for this session: stop means stop.
+  if (pendingSends.delete(sessionId)) {
+    broadcastQueueState(hub, sessionId);
+  }
+  const lock = [...activeTurns.values()].find(
+    (turn) => turn.sessionId === sessionId && turn.turnId === turnId,
+  );
+  if (!lock) {
     hub.send(
       ws,
       errorEnvelope(`no active turn ${turnId} in session ${sessionId}`, "message.abort", turnId),
@@ -369,7 +457,7 @@ function handleMessageAbort(
     return;
   }
   const runtime = ctx.runtimes.get(sessionId);
-  runtime?.abortActiveTurn();
+  runtime?.abortActiveTurn(lock.topicId ?? undefined);
   // Pending approvals of the aborted turn resolve "no" (PROTOCOL §3).
   // Approvals are keyed per turn; the registry resolves via the run's finally,
   // but abort should release them immediately:

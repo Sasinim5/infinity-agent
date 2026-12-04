@@ -57,6 +57,7 @@ const apiQ = (path, params) => {
 /* ---------------- state ---------------- */
 const state = {
   sessions: [],
+  queueCount: {},
   currentSessionId: null,
   topics: {},        // sessionId -> [{id,title,messageCount,updatedAt,isTaskTopic}]
   viewTopic: {},     // sessionId -> topicId | null
@@ -169,8 +170,19 @@ function dispatch(msg) {
     case 'error': return onWsError(msg);
     case 'turn.start': return onTurnStart(msg);
     case 'turn.rejected':
-      // The running turn still holds the session lock server-side — keep busy.
+      // Busy no longer rejects (messages queue server-side); kept for protocol compat.
       toast(t('turn.rejectedBusy'), 'warn');
+      return;
+    case 'turn.queued':
+      state.queueCount[msg.sessionId] = msg.position;
+      if (msg.sessionId === state.currentSessionId) {
+        toast(t('turn.queuedToast', { n: msg.position }));
+        updateComposerState();
+      }
+      return;
+    case 'turn.queue':
+      state.queueCount[msg.sessionId] = msg.count;
+      if (msg.sessionId === state.currentSessionId) updateComposerState();
       return;
     case 'route.decided': return onRouteDecided(msg);
     case 'memory.injected': return onMemoryInjected(msg);
@@ -448,7 +460,7 @@ function renderTopics() {
   $('topicCount').textContent = t('sidebar.active', { n: curTopics().length });
   $('topicList').innerHTML = tps.map((tp) => {
     const active = tp.id === curTopicId();
-    const running = state.busy[state.currentSessionId] && state.turns[state.busy[state.currentSessionId]]?.topicId === tp.id;
+    const running = Object.values(state.turns).some((ts) => ts.sessionId === state.currentSessionId && !ts.done && ts.topicId === tp.id);
     return `<div class="topic${active ? ' active' : ''}" data-topic="${tp.id}" onclick="selectTopic('${tp.id}')">
       <div class="t-top"><span class="t-title">${esc(tp.title)}</span>${tp.isTaskTopic ? '<span class="t-badge task">task</span>' : ''}</div>
       <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${running ? `<span class="t-run">● ${t('turn.inProgress')}</span>` : ''}</div>
@@ -590,16 +602,20 @@ function newTurnState(sessionId, turnId, topicId, userText) {
   ts.headThinking = a.querySelector('.thinking');
   return ts;
 }
+function hasActiveTurn(sessionId) {
+  return Object.values(state.turns).some((ts) => ts.sessionId === sessionId && !ts.done);
+}
 function mountLiveTurn() {
-  // attach live turn root for the current view if any
-  const turnId = state.busy[state.currentSessionId];
-  if (!turnId) return;
-  const ts = state.turns[turnId];
-  if (!ts || ts.done) return;
-  if (ts.topicId && curTopicId() && ts.topicId !== curTopicId()) return;
-  if (!ts.root.isConnected) {
-    $('streamInner').appendChild(ts.root);
-    $('stream').scrollTop = $('stream').scrollHeight;
+  // Mount every unfinished turn belonging to the viewed topic (parallel turns
+  // on different topics each own a root; only the viewed one is attached).
+  const tp = curTopicId();
+  for (const ts of Object.values(state.turns)) {
+    if (ts.done || ts.sessionId !== state.currentSessionId) continue;
+    if (!ts.topicId || (tp && ts.topicId !== tp)) continue;
+    if (!ts.root.isConnected) {
+      $('streamInner').appendChild(ts.root);
+      $('stream').scrollTop = $('stream').scrollHeight;
+    }
   }
 }
 function mountBusyPlaceholders() {
@@ -612,7 +628,9 @@ function mountBusyPlaceholders() {
 function onTurnStart(msg) {
   state.busy[msg.sessionId] = msg.turnId;
   if (state.ephemeral && msg.topicId) delete state.ephemeral[msg.topicId];
-  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, msg.sessionId === state.currentSessionId ? pendingUserText : null);
+  if (typeof msg.queueRemaining === 'number') state.queueCount[msg.sessionId] = msg.queueRemaining;
+  const userText = msg.sessionId === state.currentSessionId ? (pendingUserText ?? msg.text ?? null) : (msg.text ?? null);
+  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, userText);
   state.turns[msg.turnId] = ts;
   if (msg.sessionId === state.currentSessionId) {
     if (!ts.topicId || ts.topicId === curTopicId()) mountLiveTurn();
@@ -705,7 +723,7 @@ function onToolEnd(msg) {
 }
 function onTurnEnd(msg) {
   const ts = turnOf(msg);
-  delete state.busy[msg.sessionId];
+  if (state.busy[msg.sessionId] === msg.turnId) delete state.busy[msg.sessionId];
   if (ts) {
     ts.done = true;
     const cur = ts.bubbleEl.querySelector('.cursor'); if (cur) cur.remove();
@@ -729,7 +747,7 @@ function onTurnEnd(msg) {
 }
 function onTurnError(msg) {
   const ts = turnOf(msg);
-  delete state.busy[msg.sessionId];
+  if (state.busy[msg.sessionId] === msg.turnId) delete state.busy[msg.sessionId];
   /* errors are not persisted to history — keep an ephemeral notice per topic
      so the bubble survives topics.changed-triggered history reloads */
   const ephTopic = (ts && ts.topicId) || state.viewTopic[msg.sessionId];
@@ -763,7 +781,7 @@ let topicsChangedTimer = null;
 function onTopicsChanged(sessionId) {
   loadTopics(sessionId);
   // history reload only when idle (live turns own the stream) and view needs it
-  if (sessionId === state.currentSessionId && !state.busy[sessionId]) {
+  if (sessionId === state.currentSessionId && !hasActiveTurn(sessionId)) {
     clearTimeout(topicsChangedTimer);
     topicsChangedTimer = setTimeout(() => {
       const tp = curTopicId();
@@ -838,15 +856,17 @@ function resolveApproval(approvalId, decision, btn) {
 /* ---------------- composer / send ---------------- */
 let pendingUserText = null;
 function updateComposerState() {
-  const busy = !!state.busy[state.currentSessionId];
+  const busy = hasActiveTurn(state.currentSessionId);
   const noSession = !state.currentSessionId;
-  $('composerBox').classList.toggle('disabled', busy || noSession);
-  $('sendBtn').style.display = busy ? 'none' : '';
+  // Busy never blocks input: messages queue server-side per session.
+  $('composerBox').classList.toggle('disabled', noSession);
+  $('sendBtn').style.display = '';
+  const queueN = state.queueCount[state.currentSessionId] || 0;
   const pendingAps = [...state.approvals.values()].filter((a) => a.sessionId === state.currentSessionId).length;
   $('composerStatus').innerHTML = busy
     ? (pendingAps
       ? `<span style="color:var(--amber)">⚠ ${t('composer.waitingApproval', { n: pendingAps })}</span> <button class="cbtn" style="color:var(--amber)" onclick="jumpToApprovals()">${t('composer.review')}</button> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`
-      : `<span style="color:var(--route)">● ${t('composer.busy')}</span> <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`)
+      : `<span style="color:var(--route)">● ${t('composer.busy')}</span>${queueN > 0 ? ` <span style="color:var(--t-3)">${t('composer.queued', { n: queueN })}</span>` : ''} <button class="cbtn" style="color:var(--red)" onclick="abortTurn()">${t('turn.stop')}</button>`)
     : `<span data-i18n="composer.router">${t('composer.router')}</span> <b style="color:${state.routerMode === 'auto' ? 'var(--route)' : 'var(--t-3)'}">${state.routerMode === 'auto' ? t('composer.auto') : t('topbar.manual')}</b>`;
 }
 function jumpToApprovals() {
@@ -857,7 +877,11 @@ function jumpToApprovals() {
   dock.classList.add('flash');
 }
 function abortTurn() {
-  const turnId = state.busy[state.currentSessionId];
+  const tp = curTopicId();
+  const ts = Object.values(state.turns).find(
+    (x) => x.sessionId === state.currentSessionId && !x.done && (!tp || x.topicId === tp),
+  );
+  const turnId = ts?.turnId ?? state.busy[state.currentSessionId];
   if (turnId) wsSend({ type: 'message.abort', sessionId: state.currentSessionId, turnId });
 }
 function sendMessage() {
@@ -865,7 +889,7 @@ function sendMessage() {
   const text = input.value.trim();
   if (!text) return;
   if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
-  if (state.busy[state.currentSessionId]) { toast(t('turn.rejectedBusy'), 'warn'); return; }
+  // Busy is fine: the server queues the message per session (turn.queued).
   pendingUserText = text;
   const ok = wsSend({
     type: 'message.send',
@@ -1203,7 +1227,7 @@ function onTaskEvent(msg) {
         }
       }
       loadTopics(msg.sessionId);
-      if (!state.busy[msg.sessionId] && curTopicId()) loadMessages(curTopicId());
+      if (!hasActiveTurn(msg.sessionId) && curTopicId()) loadMessages(curTopicId());
     }
   }
   if (msg.summary) toast(esc(msg.summary), msg.state === 'failed' ? 'error' : undefined);
