@@ -1392,3 +1392,60 @@ for await (const ev of ai.loop({ model: kimi.model("kimi-for-coding"), messages,
 **无论哪条路线都要解决的点**：端口冲突策略（现启动器的杀端口逻辑不能直接进桌面端，需改为自动选空闲端口——服务只服务本机这一个壳）；自动更新通道；macOS 公证/签名与 Windows 代码签名（分发前置条件）。
 
 **定位约束**：桌面端是**同一 agent 的壳**，不是第二套实现——server/Web 协议（`docs/web/PROTOCOL.md`）保持唯一契约，壳只做进程管理与窗口承载。优先级排在当前订阅/keys/代理体系稳定之后。
+
+## 22. 主循环自收敛机制：检索连败熔断 + 独立验证转向（2026-12-04 立项，plan-feature-v3 FEATURE_DESIGN，待拍板）
+
+> 来源：LCB 基准（docs/LCB_BENCHMARK_2026-12-04.md）两个失败模式——#03 外寻沉迷烧光预算、#25 自查共享假设盲区。SYSTEM TYPE: TOOLING_SYSTEM；GLOBAL PAUSE: NOT JUSTIFIED（无引擎暂停概念，全部本地状态门控）。
+
+### SYSTEM CONTRACT
+
+单轮内，当 agent 连续进行外部检索（web_search/web_fetch）而未产生任何本地新证据时，运行时**先注入一次收敛转向提示**（transcript 可见），连败继续则**本轮内摘除检索工具**，强制基于现有信息收敛出最优答案。当单轮同时出现"代码工件 + 自测运行"模式时，运行时**注入一次独立验证转向**，要求从题面独立重写暴力对拍（禁止复用解法逻辑）。两种机制均为程序确定性触发、每轮有界、transcript 与日志可见；不改变的既有行为：error-driven search、web 预检索、maxSteps 强制收尾。
+
+### STATE MODEL
+
+| 状态 | 含义 | 转移触发 |
+|---|---|---|
+| `SEARCH_STREAK`（int，每轮） | 连续外寻未产本地证据的次数 | web_search/web_fetch 完成 → +1；本地证据事件（shell 退出码 0 且有输出 / write_file / edit_file 成功）→ 清零；轮结束 → 销毁 |
+| `b_STEER_SEARCH_INJECTED`（bool，每轮） | 本轮是否已注入检索收敛转向 | `SEARCH_STREAK ≥ searchStreakLimit` 且未注入 → 注入并置真；轮内不复位 |
+| `b_WEB_TOOLS_GATED`（bool，每轮） | 本轮检索工具是否已摘除 | `SEARCH_STREAK ≥ 2 × searchStreakLimit` → 置真；轮内不可逆，下轮自动恢复 |
+| `b_VERIFY_STEER_INJECTED`（bool，每轮） | 本轮是否已注入独立验证转向 | 首次同时检测到"代码工件写入 + 该工件被 shell 运行" → 注入并置真；轮内不复位 |
+
+### RULES
+
+- `SEARCH_STREAK` 仅因 web_search/web_fetch 完成而 +1；仅因本地证据事件清零；其他工具不影响。
+- 检索收敛转向每轮**至多注入一次**，文案含当前连败数与"停止外寻、基于现有信息给出最优解并本地验证"的指令。
+- 硬熔断后 web_search/web_fetch 从本轮剩余步骤的工具 schema 中移除，模型调用即报"本回合不可用"；下轮自动恢复，无需人工干预。
+- 独立验证转向每轮**至多一次**，指令要点：暴力解必须从题面独立重写、不得 import/复用解法的任何函数与不变量、随机小数据对拍。
+- `searchStreakLimit = 0` 时机制 A 整体关闭（不跟踪、不注入、不熔断）；默认 4。
+- 所有转向注入与熔断事件写入 JSONL 日志（含 streak 计数），并在 Web UI transcript 可见。
+- 机制不得影响并行轮次：状态严格按轮隔离（per-turn ToolRegistry 现成）。
+
+### EXECUTION PLAN
+
+1. 在主循环建立按轮隔离的"外寻连败 / 本地证据"事件跟踪。
+2. 达到配置阈值时注入一次性检索收敛转向（transcript + 日志可见）。
+3. 达到硬阈值时本轮摘除检索工具并保证下轮自动恢复。
+4. 检测"代码工件 + 自测"模式并注入一次性独立验证转向。
+5. 暴露机制可观测性：streak 计数、注入事件、熔断事件进 JSONL 日志与 debug 输出。
+
+### ACCEPTANCE CRITERIA
+
+- 给一个必然搜不到答案的检索任务：连败达到默认阈值时 transcript 出现收敛转向提示；继续连败到 2× 阈值后，agent 无法再调用 web 检索（调用即报不可用）并转而产出最终答案。
+- `searchStreakLimit = 0` 时：同样任务全程无转向提示、检索工具全程可用。
+- 给一个写代码并自测的任务：transcript 恰好出现一次独立验证转向；随后产出的对拍代码不复用解法文件中的函数（从产出物可直接观察到独立的暴力实现）。
+- 普通对话轮（无检索连败、无代码工件）：无任何转向注入；error-driven search 与 web 预检索行为不变；并行多轮各自的状态互不串扰（一个轮熔断不影响其他轮检索）。
+- 机制触发后，JSONL 日志含对应 streak/注入/熔断记录。
+
+### NON-GOALS
+
+- #25b 跨轮/跨模型对抗验证（fresh-context 对抗 verify 轮 + aux 异构模型验证）——独立设计，复用 task verify 机制，另行立项。
+- 时间预算/截止感知注入（LCB runner 侧关注点，不进核心）。
+- maxSteps 语义变更；web_search/web_fetch 工具实现本身的任何修改；LCB runner 修改。
+- 转向文案的多语言化（先中文单语，与现有注入一致）。
+
+### MODIFICATION SURFACE DECLARATION（执行前声明）
+
+- **文件面**：主循环 session 执行器、配置定义（一个 `agent.searchStreakLimit` 键）、docs（FUNCTION_INDEX / 测试日志）。工具门控复用 per-turn ToolRegistry 既有机制，不改 registry 本身。
+- **系统面**：仅主 agent 轮循环；不动任务系统、KB、记忆注入、路由。
+- **状态面**：仅 STATE MODEL 四个状态。
+- **不变量**：error-driven search、web 预检索、maxSteps 强制收尾、并行轮隔离、既有注入顺序全部不变。
