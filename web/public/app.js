@@ -597,16 +597,30 @@ function renderHistory(topicId) {
   let html = '';
   if (cache.hasMore) html += `<button class="load-more" onclick="loadMessages('${topicId}', ${cache.messages[0].id})">${t('turn.loadMore')}</button>`;
   let lastDay = '';
+  let pendingToolEvents = null; // tool events live on the user row; render them inside the assistant reply (live-view position)
+  const flushPendingTools = () => {
+    if (pendingToolEvents) {
+      html += `<div class="tool-group-row">${histToolGroupHtml(pendingToolEvents)}</div>`;
+      pendingToolEvents = null;
+    }
+  };
   for (const m of cache.messages) {
     const day = String(m.createdAt || '').slice(0, 10);
-    if (day && day !== lastDay) { lastDay = day; html += `<div class="day">${esc(day)}</div>`; }
-    html += renderMessage(m);
-    // tool events are stored on the turn's user message — render the collapsed
-    // group between the user bubble and the assistant reply (chronological spot)
+    if (day && day !== lastDay) { lastDay = day; flushPendingTools(); html += `<div class="day">${esc(day)}</div>`; }
     if (m.role === 'user' && m.toolEvents && m.toolEvents.length) {
-      html += `<div class="tool-group-row">${histToolGroupHtml(m.toolEvents)}</div>`;
+      html += renderMessage(m);
+      pendingToolEvents = m.toolEvents;
+      continue;
     }
+    if (m.role === 'assistant' && pendingToolEvents) {
+      html += renderMessage(m, pendingToolEvents);
+      pendingToolEvents = null;
+      continue;
+    }
+    flushPendingTools();
+    html += renderMessage(m);
   }
+  flushPendingTools();
   html += eph.join('');
   inner.innerHTML = html;
   $('stream').scrollTop = $('stream').scrollHeight;
@@ -623,7 +637,7 @@ function histToolGroupHtml(toolEvents) {
       <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
     </div></div>`).join('')}</div></div>`;
 }
-function renderMessage(m) {
+function renderMessage(m, toolEventsOverride) {
   if (m.role === 'user') {
     let route = '';
     // routing is off (manual) by default — trivial manual/override "decisions"
@@ -655,7 +669,8 @@ function renderMessage(m) {
           <span>${t('inject.title')}</span><span class="n">${meta.injected.count} · ${meta.injected.tokens} tok</span></summary>
           <div class="inject-body">${(meta.injected.items || []).map((it) => `<div class="inj-item"><span class="kind ${esc(it.kind)}">${esc(it.kind)}</span><span class="lbl">${esc(it.label)}</span></div>`).join('')}</div>
         </details>` : '';
-    const tools = (m.toolEvents && m.toolEvents.length) ? histToolGroupHtml(m.toolEvents) : '';
+    const events = toolEventsOverride || m.toolEvents;
+    const tools = (events && events.length) ? histToolGroupHtml(events) : '';
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
     const statusLine = meta
@@ -665,7 +680,7 @@ function renderMessage(m) {
       : `<div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>`;
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
       <div class="msg-head"><span class="who">${esc(who)}</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
-      ${inject}${reasoning}<div class="md">${md(m.content)}</div>${tools}
+      ${inject}${reasoning}${tools}<div class="md">${md(m.content)}</div>
       ${statusLine}
     </div></div>`;
   }
