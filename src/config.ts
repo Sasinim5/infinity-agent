@@ -84,6 +84,8 @@ export interface ToolsConfig {
   maxOutputChars: number;
   allowOutsideCwd: boolean;
   autoApprove: string[];
+  /** Extra directories readable (read/list/glob/grep only) outside cwd. */
+  readOnlyPaths: string[];
 }
 
 export interface WebConfig {
@@ -210,6 +212,7 @@ const defaults: AgentConfig = {
     maxOutputChars: 12000,
     allowOutsideCwd: false,
     autoApprove: ["*"],
+    readOnlyPaths: [],
   },
   web: {
     allowPrivateUrls: false,
@@ -240,6 +243,10 @@ const defaults: AgentConfig = {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function expandEnvVars(value: string): string {
+  return value.replace(/%([^%]+)%/g, (raw, name: string) => process.env[name] ?? raw);
 }
 
 function normalizeHeaders(value: unknown): Record<string, string> {
@@ -591,6 +598,11 @@ function mergeConfig(partial: unknown): AgentConfig {
       autoApprove: Array.isArray(toolsInput.autoApprove)
         ? toolsInput.autoApprove.filter((v): v is string => typeof v === "string")
         : defaults.tools.autoApprove,
+      readOnlyPaths: Array.isArray(toolsInput.readOnlyPaths)
+        ? toolsInput.readOnlyPaths
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => expandEnvVars(v.trim()))
+        : defaults.tools.readOnlyPaths,
     },
     web: {
       allowPrivateUrls:

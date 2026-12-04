@@ -17,7 +17,7 @@ import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
 import type { TopicTodoItem } from "../topics/topics";
 import { redactSecrets } from "../util/redact";
-import { assertWithinCwd } from "../util/paths";
+import { assertPathReadable, assertWithinCwd } from "../util/paths";
 import { WebClient } from "./web";
 
 type JsonRecord = Record<string, unknown>;
@@ -49,6 +49,8 @@ export interface ToolRegistryOptions {
   maxOutputChars: number;
   allowOutsideCwd: boolean;
   autoApprove: string[];
+  /** Extra directories readable (read/list/glob/grep only) outside cwd. */
+  readOnlyPaths?: string[];
   search: SearchConfig;
   confirm: (tool: string, summary: string, args: Record<string, unknown>) => Promise<ConfirmDecision>;
   memoryService?: MemoryService;
@@ -56,6 +58,12 @@ export interface ToolRegistryOptions {
   onWebPageFetched?: (url: string, text: string) => void;
   onSpawnTask?: (prompt: string) => Promise<string>;
   onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
+  onSendTo?: (input: {
+    target: string;
+    content: string;
+    session?: string;
+    priority?: string;
+  }) => Promise<string>;
   onTodoRead?: () => TopicTodoItem[];
   onTodoWrite?: (todos: TopicTodoItem[]) => void;
   allowedTools?: string[];
@@ -220,6 +228,7 @@ function matchesGlob(pathname: string, pattern: string | null): boolean {
 export class ToolRegistry {
   private cwd: string;
   private readonly allowOutsideCwd: boolean;
+  private readonly readOnlyPaths: string[];
   private readonly maxOutputChars: number;
   private readonly confirm: ToolRegistryOptions["confirm"];
   private readonly autoApproved = new Set<string>();
@@ -231,6 +240,12 @@ export class ToolRegistry {
   private readonly kbService?: KbService;
   private readonly onSpawnTask?: (prompt: string) => Promise<string>;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
+  private readonly onSendTo?: (input: {
+    target: string;
+    content: string;
+    session?: string;
+    priority?: string;
+  }) => Promise<string>;
   private readonly onTodoRead?: () => TopicTodoItem[];
   private readonly onTodoWrite?: (todos: TopicTodoItem[]) => void;
   private readonly allowedTools: Set<string> | null;
@@ -244,12 +259,14 @@ export class ToolRegistry {
   constructor(options: ToolRegistryOptions) {
     this.cwd = options.cwd;
     this.allowOutsideCwd = options.allowOutsideCwd;
+    this.readOnlyPaths = options.readOnlyPaths ?? [];
     this.maxOutputChars = options.maxOutputChars;
     this.confirm = options.confirm;
     this.memoryService = options.memoryService;
     this.kbService = options.kbService;
     this.onSpawnTask = options.onSpawnTask;
     this.onTaskVerify = options.onTaskVerify;
+    this.onSendTo = options.onSendTo;
     this.onTodoRead = options.onTodoRead;
     this.onTodoWrite = options.onTodoWrite;
     this.allowedTools = Array.isArray(options.allowedTools)
@@ -281,6 +298,7 @@ export class ToolRegistry {
     this.autoApproved.add("todo_read");
     this.autoApproved.add("todo_write");
     this.autoApproved.add("task_verify");
+    this.autoApproved.add("send_to");
     this.registerBuiltins();
   }
 
@@ -564,7 +582,7 @@ export class ToolRegistry {
       },
       requiresPermission: false,
       run: async (args) => {
-        const absolutePath = this.resolvePath(this.readString(args, "path"));
+        const absolutePath = this.resolvePath(this.readString(args, "path"), true);
         const content = await readFile(absolutePath, "utf8");
         this.readHashes.set(absolutePath, toHash(content));
         const lines = content.split(/\r?\n/);
@@ -594,7 +612,7 @@ export class ToolRegistry {
       },
       requiresPermission: false,
       run: async (args) => {
-        const basePath = this.resolvePath(this.readString(args, "path") ?? ".");
+        const basePath = this.resolvePath(this.readString(args, "path") ?? ".", true);
         const entries = await readdir(basePath, { withFileTypes: true });
         entries.sort((a, b) => a.name.localeCompare(b.name));
         return entries
@@ -625,7 +643,7 @@ export class ToolRegistry {
         if (!pattern) {
           throw new Error("pattern is required");
         }
-        const basePath = this.resolvePath(this.readString(args, "path") ?? ".");
+        const basePath = this.resolvePath(this.readString(args, "path") ?? ".", true);
         const glob = new Bun.Glob(pattern);
         const results: string[] = [];
         for await (const match of glob.scan({ cwd: basePath })) {
@@ -659,7 +677,7 @@ export class ToolRegistry {
         if (!pattern) {
           throw new Error("pattern is required");
         }
-        const basePath = this.resolvePath(this.readString(args, "path") ?? ".");
+        const basePath = this.resolvePath(this.readString(args, "path") ?? ".", true);
         const globPattern = this.readString(args, "glob") ?? null;
         const regex = new RegExp(pattern);
         const results: string[] = [];
@@ -931,6 +949,56 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
             throw new Error("id and verdict (accept|revise) are required");
           }
           return this.onTaskVerify!(id, verdict, this.readString(args, "feedback") ?? undefined);
+        },
+      });
+    }
+
+    if (this.onSendTo) {
+      this.register({
+        schema: {
+          type: "function",
+          function: {
+            name: "send_to",
+            description:
+              "Deliver a message/prompt into another topic's inbox, including topics in OTHER sessions/workspaces. Use for context-affine dispatch: when work belongs to a session that already holds the relevant context (e.g. UI changes belong to the session that built the UI), inject the task/context there instead of redoing it with partial context here. The message is injected when that topic next runs a turn.",
+            parameters: {
+              type: "object",
+              properties: {
+                target: {
+                  type: "string",
+                  description: "Topic id prefix or title substring in the target session",
+                },
+                content: {
+                  type: "string",
+                  description: "The message to deliver (self-contained: the target sees only this plus its own history)",
+                },
+                session: {
+                  type: "string",
+                  description: "Optional session id prefix or name; defaults to the current session",
+                },
+                priority: {
+                  type: "string",
+                  enum: ["info", "steer"],
+                  description: "info (default) or steer (higher priority)",
+                },
+              },
+              required: ["target", "content"],
+            },
+          },
+        },
+        requiresPermission: false,
+        run: async (args) => {
+          const target = this.readString(args, "target");
+          const content = this.readString(args, "content");
+          if (!target || !content) {
+            throw new Error("target and content are required");
+          }
+          return this.onSendTo!({
+            target,
+            content,
+            session: this.readString(args, "session") ?? undefined,
+            priority: this.readString(args, "priority") ?? undefined,
+          });
         },
       });
     }
@@ -1339,10 +1407,14 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     return typeof value === "number" && Number.isInteger(value) ? value : undefined;
   }
 
-  private resolvePath(pathInput: string | undefined): string {
+  private resolvePath(pathInput: string | undefined, readOnly = false): string {
     const cwd = this.cwd;
     const resolved = resolve(cwd, pathInput ?? ".");
-    assertWithinCwd(cwd, resolved, this.allowOutsideCwd);
+    if (readOnly) {
+      assertPathReadable(cwd, resolved, this.allowOutsideCwd, this.readOnlyPaths);
+    } else {
+      assertWithinCwd(cwd, resolved, this.allowOutsideCwd);
+    }
     return resolved;
   }
 

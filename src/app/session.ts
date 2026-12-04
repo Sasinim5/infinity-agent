@@ -159,6 +159,7 @@ export class SessionRuntime {
       maxOutputChars: config.tools.maxOutputChars,
       allowOutsideCwd: config.tools.allowOutsideCwd,
       autoApprove: config.tools.autoApprove,
+      readOnlyPaths: config.tools.readOnlyPaths,
       search: config.search,
       memoryService,
       kbService,
@@ -175,6 +176,30 @@ export class SessionRuntime {
         return `queued task #${taskId}`;
       },
       onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, runtime.session.id, verdict, feedback),
+      onSendTo: async ({ target, content, session, priority }) => {
+        let targetSession = runtime.session;
+        if (session) {
+          const found =
+            store.findSessionByIdPrefix(session) ??
+            store.listSessions().find((s) => s.title.toLowerCase().includes(session.toLowerCase())) ??
+            null;
+          if (!found) {
+            return `session not found: ${session}`;
+          }
+          targetSession = found;
+        }
+        const topic = store.findTopic(targetSession.id, target);
+        if (!topic) {
+          return `topic not found in session ${targetSession.title || targetSession.id}: ${target}`;
+        }
+        store.addInboxMessage({
+          targetTopicId: topic.id,
+          sender: `session:${runtime.session.title || runtime.session.id}`,
+          priority: priority === "steer" ? "steer" : "info",
+          content,
+        });
+        return `delivered to topic "${topic.title}" (${topic.id}) in session ${targetSession.title || targetSession.id}; injected on that topic's next turn/step`;
+      },
       onTodoRead: () => {
         if (!runtime.state.currentTopic) {
           return [];

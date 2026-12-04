@@ -12,6 +12,8 @@ export interface AgentLoopResult {
   usage?: Usage;
   steps: number;
   toolCalls: number;
+  /** True when the loop stopped because maxSteps was exhausted (no natural final answer). */
+  exhausted: boolean;
 }
 
 export interface AgentLoopOptions {
@@ -27,6 +29,7 @@ export interface AgentLoopOptions {
   onToolStart?: (input: { callId: string; name: string; argumentsText: string }) => void;
   onToolEvent: (input: {
     step: number;
+    callId: string;
     name: string;
     argumentsText: string;
     result: string;
@@ -75,6 +78,13 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         });
       }
     }
+    if (step === options.maxSteps) {
+      messages.push({
+        role: "user",
+        content:
+          "[System] This is your FINAL step: the step budget is exhausted. Do NOT call any more tools. Write your final answer now, summarizing what you accomplished and what remains unfinished.",
+      });
+    }
 
     let assistantText = "";
     let assistantReasoning = "";
@@ -119,6 +129,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         usage,
         steps: step,
         toolCalls: toolCallCount,
+        exhausted: false,
       };
     }
 
@@ -170,6 +181,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       }
       await options.onToolEvent({
         step,
+        callId: call.id,
         name: call.function.name,
         argumentsText: call.function.arguments,
         result: output,
@@ -190,5 +202,6 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     usage,
     steps: finishedSteps,
     toolCalls: toolCallCount,
+    exhausted: true,
   };
 }

@@ -7,7 +7,7 @@ import { redactSecrets } from "../util/redact";
 import type { MemoryConfig } from "../config";
 
 export function topicTitleFromMessage(message: string): string {
-  const cleaned = normalizeText(message);
+  const cleaned = normalizeText(message).replace(/^[#>\-*\s]+/, "");
   if (!cleaned) {
     return "new topic";
   }

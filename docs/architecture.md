@@ -1324,3 +1324,22 @@ for await (const ev of ai.loop({ model: kimi.model("kimi-for-coding"), messages,
 **待拍板**：更新触发里 LLM 浓缩的时机（每事件即时 / 每轮末 / 压缩时顺带）；台账与 topic working_state 的边界（topic 级内容是否上卷到 project）。
 
 **实施时按 plan-feature-v3 出正式计划（FEATURE_DESIGN 级）。**
+
+---
+
+## 19. 上下文亲和派发（2026-12-04 定稿，send_to 已实现）
+
+**原则**：工作应路由给**拥有相关上下文的 session**，而不是在上下文残缺的当前 session 里重述需求。记忆共享解决"知道"，上下文亲和解决"做对"——隐含决策（为什么这样改、哪个方案被否了）只在原 session 的对话里。
+
+**串行模型（无并发危害）**：每 topic 同时最多一轮（turn 锁），inbox 按 FIFO 排队——相关工作经 send_to 汇入同一 session 后天然按序执行；注入在步骤边界（steer）或下轮开始（info）生效，不与进行中的工作并行。并发冲突的顾虑因此不成立：亲和派发恰恰是把相关工作**漏斗进同一上下文**的机制。
+
+**已实现（v1，send_to）**：
+- 工具 `send_to`（自动批准）：`{target, content, session?, priority?}` → 写入目标 topic 的 inbox；session 按 id 前缀/名称解析，topic 按 id 前缀/标题子串解析；sender 标记 `session:<名称>`。
+- 投递走既有 inbox 机制：目标 topic 下轮开始注入（`[Notifications]` 前缀）或运行中步骤边界消费。
+- 描述即派发指引：UI 改动归做 UI 的 session、文件相关工作归持有该文件上下文的 session。
+
+**待做（v2+）**：
+- `spawn_task` 支持 targetSession（任务直接落在上下文拥有者的 cwd/历史里执行）。
+- 与 §18 进度台账联动：自动回答"哪个 session 有这个上下文"（台账记录各 session 的活动面）。
+- 对偶规则："何时开新 session 而非注入旧 session"（防万能 session 膨胀）。
+- `ask_topic`（§6.1 只读提问）仍未实现。

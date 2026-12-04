@@ -26,6 +26,12 @@
   "search": {
     "fallbackBackend": "context7"
   },
+  "tools": {
+    "readOnlyPaths": ["D:\\herocompany", "%LOCALAPPDATA%\\Programs"]
+  },
+  "agent": {
+    "maxSteps": 40
+  },
   "showReasoning": false,
   "dataDir": "./data"
 }

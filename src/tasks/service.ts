@@ -67,6 +67,7 @@ export class TaskService {
   private readonly showReasoning: boolean;
   private readonly maxOutputChars: number;
   private readonly searchConfig: SearchConfig;
+  private readonly readOnlyPaths: string[];
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
   /** Optional host hook (Web): notified on task state transitions. */
   onTaskEvent?: (event: {
@@ -75,6 +76,20 @@ export class TaskService {
     state: "running" | "done" | "failed" | "canceled";
     inboxTopicId?: string;
     summary?: string;
+  }) => void;
+  /** Optional host hook (Web): live progress during task execution (not persisted). */
+  onTaskLive?: (event: {
+    sessionId: string;
+    taskId: number;
+    topicId: string;
+    kind: "tool.start" | "tool.end" | "content.delta";
+    callId?: string;
+    tool?: string;
+    argsSummary?: string;
+    ok?: boolean;
+    outputPreview?: string;
+    durationMs?: number;
+    text?: string;
   }) => void;
   private readonly running = new Map<number, AbortController>();
   private schedulerHandle: ReturnType<typeof setInterval> | null = null;
@@ -90,6 +105,7 @@ export class TaskService {
     showReasoning: boolean;
     maxOutputChars: number;
     searchConfig: SearchConfig;
+    readOnlyPaths?: string[];
     onTaskDoneNotice: (sessionId: string, line: string) => void;
   }) {
     this.store = input.store;
@@ -101,6 +117,7 @@ export class TaskService {
     this.showReasoning = input.showReasoning;
     this.maxOutputChars = input.maxOutputChars;
     this.searchConfig = input.searchConfig;
+    this.readOnlyPaths = input.readOnlyPaths ?? [];
     this.onTaskDoneNotice = input.onTaskDoneNotice;
   }
 
@@ -254,6 +271,24 @@ export class TaskService {
     }
   }
 
+  private emitLive(
+    task: TaskRow,
+    kind: "tool.start" | "tool.end" | "content.delta",
+    payload: Record<string, unknown>,
+  ): void {
+    try {
+      this.onTaskLive?.({
+        sessionId: task.session_id,
+        taskId: task.id,
+        topicId: task.topic_id,
+        kind,
+        ...payload,
+      });
+    } catch {
+      // live progress must never break task execution
+    }
+  }
+
   private async executeTask(task: TaskRow): Promise<void> {
     const sessionRow = this.store.getSession(task.session_id);
     if (!sessionRow) {
@@ -326,6 +361,7 @@ export class TaskService {
       maxOutputChars: this.maxOutputChars,
       allowOutsideCwd: false,
       autoApprove,
+      readOnlyPaths: this.readOnlyPaths,
       search: this.searchConfig,
       memoryService: this.memoryService,
       kbService: taskKbService,
@@ -370,9 +406,17 @@ export class TaskService {
         showReasoning: this.showReasoning,
         onContent: (text) => {
           resultText += text;
+          this.emitLive(task, "content.delta", { text });
         },
         onReasoning: (text) => {
           finalReasoning += text;
+        },
+        onToolStart: (info) => {
+          this.emitLive(task, "tool.start", {
+            callId: info.callId,
+            tool: info.name,
+            argsSummary: truncate(info.argumentsText.replace(/\s+/g, " ").trim(), 200),
+          });
         },
         onToolTrace: () => {},
         onToolEvent: async (event) => {
@@ -386,11 +430,22 @@ export class TaskService {
             result: truncate(event.result, 20000),
             isError: event.isError,
           });
+          this.emitLive(task, "tool.end", {
+            callId: event.callId,
+            ok: !event.isError,
+            outputPreview: truncate(event.result, 500),
+            durationMs: event.durationMs,
+          });
         },
         consumeNotifications: async () => this.consumeTopicInbox(topic.id),
       });
-      if (!resultText.trim()) {
+      // Prefer the final assistant message (the actual report) over the
+      // concatenation of all narration deltas across steps.
+      if (loopResult.finalText.trim()) {
         resultText = loopResult.finalText;
+      }
+      if (loopResult.exhausted) {
+        resultText = `${resultText.trim()}\n\n[INCOMPLETE: hit the ${this.agentMaxSteps}-step cap before producing a final report. Work so far is in this topic's history and tool events; consider revising with a narrower scope.]`;
       }
     } catch (error) {
       if ((error as { name?: string }).name === "AbortError") {

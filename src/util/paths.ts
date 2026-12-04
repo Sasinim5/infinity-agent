@@ -82,3 +82,35 @@ export function assertWithinCwd(
     throw new Error("path is outside cwd (via symlink/junction)");
   }
 }
+
+/**
+ * Read-only variant of assertWithinCwd: additionally allows targets under
+ * explicit read-only roots (e.g. configured shared directories). The same
+ * lexical + realpath checks apply per root so symlinks cannot escape a root.
+ * Never use for write operations.
+ */
+export function assertPathReadable(
+  cwd: string,
+  targetAbs: string,
+  allowOutside: boolean,
+  readOnlyRoots: string[],
+): void {
+  const resolved = resolve(cwd, targetAbs);
+  try {
+    assertWithinCwd(cwd, resolved, allowOutside);
+    return;
+  } catch {
+    // fall through to the read-only root check
+  }
+  for (const root of readOnlyRoots) {
+    if (!root || !isInside(root, resolved)) {
+      continue;
+    }
+    const realRoot = realpathCached(root);
+    const realTarget = realpathWithMissingTail(resolved);
+    if (isInside(realRoot, realTarget)) {
+      return;
+    }
+  }
+  throw new Error("path is outside cwd");
+}

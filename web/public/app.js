@@ -169,6 +169,9 @@ function dispatch(msg) {
       return;
     case 'config.changed': return onConfigChanged(msg.keys || []);
     case 'task.event': return onTaskEvent(msg);
+    case 'task.tool.start': return onTaskToolStart(msg);
+    case 'task.tool.end': return onTaskToolEnd(msg);
+    case 'task.stream.delta': return onTaskStreamDelta(msg);
     case 'toast': return toast(esc(msg.text), msg.level);
   }
 }
@@ -1135,11 +1138,72 @@ function onTaskEvent(msg) {
   if (msg.sessionId === state.currentSessionId) {
     loadTasks();
     if (msg.state === 'done' || msg.state === 'failed') {
+      // task finished: drop the live buffer and reload persisted history
+      if (state.taskLive) {
+        for (const key of Object.keys(state.taskLive)) {
+          if (state.taskLive[key].taskId === msg.taskId) delete state.taskLive[key];
+        }
+      }
       loadTopics(msg.sessionId);
       if (!state.busy[msg.sessionId] && curTopicId()) loadMessages(curTopicId());
     }
   }
   if (msg.summary) toast(esc(msg.summary), msg.state === 'failed' ? 'error' : undefined);
+}
+
+/* ---------------- live task progress (tool calls + streaming text) ---------------- */
+/* Events carry topicId; we render only when that topic is on screen. The buffer
+   is ephemeral: history reloads wipe it and the persisted result replaces it. */
+function taskLiveFor(msg) {
+  if (msg.topicId !== curTopicId()) return null;
+  if (!state.taskLive) state.taskLive = {};
+  let tl = state.taskLive[msg.topicId];
+  if (tl && !tl.wrap.isConnected) {
+    $('streamInner').appendChild(tl.wrap); // re-attach after a history reload
+  }
+  if (!tl) {
+    const inner = $('streamInner');
+    const empty = inner.querySelector('.empty');
+    if (empty) empty.remove();
+    const wrap = document.createElement('div');
+    wrap.className = 'task-live';
+    wrap.innerHTML = `<div class="task-live-head"><span class="pulse-dot"></span><span>task #${msg.taskId} live</span></div>
+      <div class="task-live-tools"></div>
+      <div class="task-live-stream md"></div>`;
+    inner.appendChild(wrap);
+    tl = { taskId: msg.taskId, wrap, toolsEl: wrap.querySelector('.task-live-tools'), streamEl: wrap.querySelector('.task-live-stream'), streamText: '', toolEls: new Map() };
+    state.taskLive[msg.topicId] = tl;
+  }
+  return tl;
+}
+function onTaskToolStart(msg) {
+  const tl = taskLiveFor(msg); if (!tl) return;
+  const card = document.createElement('div');
+  card.className = 'tool';
+  card.innerHTML = `<button class="tool-head" onclick="this.parentElement.classList.toggle('open')">
+    <span class="chev">▶</span>
+    <span class="tool-ico ${TOOL_CLASS[msg.tool] || 'read'}">${TOOL_ICON[msg.tool] || '⚙'}</span>
+    <span class="tool-name">${esc(msg.tool || '')}</span>
+    <span class="tool-arg">${esc((msg.argsSummary || '').slice(0, 90))}</span>
+    <span class="tool-dur"></span></button>
+    <div class="tool-body"><div class="out-slot"></div></div>`;
+  tl.toolsEl.appendChild(card);
+  tl.toolEls.set(msg.callId, card);
+  scrollStream();
+}
+function onTaskToolEnd(msg) {
+  const tl = taskLiveFor(msg); if (!tl) return;
+  const card = tl.toolEls.get(msg.callId); if (!card) return;
+  card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
+  card.querySelector('.out-slot').innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>`;
+  if (msg.ok === false) card.querySelector('.tool-name').style.color = 'var(--red)';
+  scrollStream();
+}
+function onTaskStreamDelta(msg) {
+  const tl = taskLiveFor(msg); if (!tl) return;
+  tl.streamText += msg.text || '';
+  tl.streamEl.innerHTML = md(tl.streamText) + '<span class="cursor"></span>';
+  scrollStream();
 }
 
 /* rules */

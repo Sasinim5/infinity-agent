@@ -381,6 +381,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     showReasoning: config.showReasoning,
     maxOutputChars: config.tools.maxOutputChars,
     searchConfig: config.search,
+    readOnlyPaths: config.tools.readOnlyPaths,
     onTaskDoneNotice: (_sessionId, line) => {
       process.stdout.write(`\n${line}\n`);
     },

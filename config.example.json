@@ -80,6 +80,7 @@
   "tools": {
     "maxOutputChars": 12000,
     "allowOutsideCwd": false,
+    "readOnlyPaths": [],
     "autoApprove": ["*"]
   },
   "web": { "allowPrivateUrls": false, "port": 8788 },

@@ -51,6 +51,18 @@ async function main(): Promise<void> {
     });
   };
 
+  // Live task progress (tool calls + streaming text) -> task.* broadcasts.
+  ctx.taskService.onTaskLive = (event) => {
+    const base = { sessionId: event.sessionId, taskId: event.taskId, topicId: event.topicId };
+    if (event.kind === "tool.start") {
+      hub.broadcast({ type: "task.tool.start", ...base, callId: event.callId, tool: event.tool, argsSummary: event.argsSummary });
+    } else if (event.kind === "tool.end") {
+      hub.broadcast({ type: "task.tool.end", ...base, callId: event.callId, ok: event.ok, outputPreview: event.outputPreview, durationMs: event.durationMs });
+    } else {
+      hub.broadcast({ type: "task.stream.delta", ...base, text: event.text });
+    }
+  };
+
   // Diagnostic: broadcasting turn/approval events into the void usually means
   // every client went silently half-open (the bug the 30s ping prevents).
   hub.onEmptyBroadcast = (event) => {
