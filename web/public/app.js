@@ -607,7 +607,7 @@ function renderMessage(m) {
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
-      <div class="msg-head"><span class="who">assistant</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
+      <div class="msg-head"><span class="who">${esc(currentModelLabel())}</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
       ${reasoning}<div class="md">${md(m.content)}</div>${tools}
       <div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>
     </div></div>`;
@@ -633,7 +633,7 @@ function newTurnState(sessionId, turnId, topicId, userText) {
   const a = document.createElement('div');
   a.className = 'msg assistant';
   a.innerHTML = `<div class="avatar">∞</div><div class="msg-body">
-    <div class="msg-head"><span class="who">assistant</span><span class="thinking"><i></i><i></i><i></i></span></div>
+    <div class="msg-head"><span class="who">${esc(currentModelLabel())}</span><span class="thinking"><i></i><i></i><i></i></span></div>
     <div class="route-slot"></div><div class="inject-slot"></div><div class="reason-slot"></div>
     <div class="md bubble-text"></div><div class="tools-slot"></div><div class="status-slot"></div>
   </div>`;
@@ -1032,11 +1032,23 @@ function pickRouteTarget(targetTopicId) {
 }
 
 /* ---------------- model pill / chips / topbar ---------------- */
+function currentModelLabel() {
+  const main = state.modelsData?.main || state.configModels?.main || '';
+  const modelId = main.split('/').slice(1).join('/');
+  return (state.modelDisplay && state.modelDisplay[main]) || modelId || 'assistant';
+}
 function renderModelPill() {
   const main = state.modelsData?.main || state.configModels?.main || '';
   const modelId = main.split('/').slice(1).join('/');
-  $('modelPillName').textContent = (state.modelDisplay && state.modelDisplay[main]) || modelId || '—';
+  const label = (state.modelDisplay && state.modelDisplay[main]) || modelId || '—';
+  $('modelPillName').textContent = label;
   $('modelPill').title = main ? `${t('topbar.switchModel')} — ${main}` : t('topbar.switchModel');
+  // assistant labels mirror the active model — refresh the visible history on switch
+  if (state._lastModelLabel !== undefined && state._lastModelLabel !== label
+      && curTopicId() && state.msgCache[curTopicId()]) {
+    renderHistory(curTopicId());
+  }
+  state._lastModelLabel = label;
   renderKeyPill();
 }
 
