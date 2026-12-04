@@ -434,6 +434,12 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "revision_count")) {
     db.exec("ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0");
   }
+  if (!hasColumn(db, "tasks", "model_spec")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN model_spec TEXT NULL");
+  }
+  if (!hasColumn(db, "tasks", "model_name")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN model_name TEXT NULL");
+  }
   if (!hasColumn(db, "kb_domains", "build_state")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
   }

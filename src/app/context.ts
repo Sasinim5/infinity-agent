@@ -35,6 +35,7 @@ import { TopicService } from "../topics/topics";
 import { MemoryService, type LastInjectionDebug } from "../memory/service";
 import { createVectorStore } from "../memory/vectors";
 import type { KbService } from "../kb/service";
+import type { ModelPort } from "../model/port";
 import { TaskService } from "../tasks/service";
 import { CredentialStore, maskApiKey } from "../auth/credentials";
 import { McpManager } from "../mcp/manager";
@@ -296,6 +297,8 @@ export interface AppContext {
   prompt: (text: string) => Promise<string>;
   getCatalogSnapshot(): CatalogSnapshot | null;
   getProviderState(): Record<string, ResolvedProviderState>;
+  /** Sub-agent model list with effective labels (user hint or auto-derived). */
+  getSubagentModels(): Array<{ spec: string; label: string }>;
   getModel(): MainModel;
   getOrCreateRuntime(session: SessionRow): Promise<SessionRuntime>;
   /** TaskService callback: resolve the KbService owning a session (runtime registry, ad-hoc fallback). */
@@ -437,6 +440,97 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
 
   const mcpManager = new McpManager(config.mcp.servers, config.search.proxyURL);
 
+  /** Auto-derived label for a sub-agent model entry when the user set no hint. */
+  const deriveModelHint = (
+    modelId: string,
+    meta?: { reasoning?: boolean; contextWindow?: number },
+  ): string => {
+    const parts: string[] = [];
+    if (/(flash|haiku|mini|highspeed|lite|air|nano)/i.test(modelId)) {
+      parts.push("fast/cheap");
+    }
+    if (meta?.reasoning) {
+      parts.push("reasoning");
+    }
+    if ((meta?.contextWindow ?? 0) >= 500000) {
+      parts.push("long-context");
+    }
+    return parts.length > 0 ? parts.join(", ") : "general";
+  };
+
+  const getSubagentModels = (): Array<{ spec: string; label: string }> =>
+    config.tasks.models.map((entry) => {
+      const meta = providerState[entry.provider]?.models?.[entry.model];
+      return {
+        spec: `${entry.provider}/${entry.model}`,
+        label: entry.hint ?? deriveModelHint(entry.model, meta),
+      };
+    });
+
+  const resolveTaskModel = (
+    spec: string | null,
+  ): { model: ModelPort; name: string; fallbackFrom: string | null } => {
+    const list = config.tasks.models;
+    // Only entries whose provider has a usable credential (saved key / OAuth
+    // subscription / env var / local) are eligible — mirroring /api/models.
+    const usable = (entry: { provider: string }): boolean => {
+      const provider = providerState[entry.provider];
+      if (!provider) {
+        return false;
+      }
+      if (provider.local) {
+        return true;
+      }
+      return (
+        credentials.resolveApiKey(
+          provider.id,
+          provider.apiKeyEnv,
+          provider.catalogApiKeyEnvs ?? [],
+        ).apiKey !== null
+      );
+    };
+    const pick = (entry: { provider: string; model: string }) => {
+      const created = createModel(
+        "aux",
+        config,
+        { provider: entry.provider, model: entry.model },
+        modelRuntime,
+      );
+      return {
+        model: created.model as ModelPort,
+        name: `${created.providerName}/${created.modelId}`,
+      };
+    };
+    if (spec) {
+      const entry = list.find((e) => `${e.provider}/${e.model}` === spec);
+      if (entry && usable(entry)) {
+        try {
+          return { ...pick(entry), fallbackFrom: null };
+        } catch {
+          // requested entry failed to build → main model fallback
+        }
+      }
+      return {
+        model,
+        name: `${mainSelection.provider}/${mainSelection.model}`,
+        fallbackFrom: spec,
+      };
+    }
+    const firstUsable = list.find((entry) => usable(entry));
+    if (firstUsable) {
+      try {
+        return { ...pick(firstUsable), fallbackFrom: null };
+      } catch {
+        // fall through to main model
+      }
+    }
+    return {
+      model,
+      name: `${mainSelection.provider}/${mainSelection.model}`,
+      fallbackFrom: null,
+    };
+  };
+
   const taskService = new TaskService({
     store,
     model,
@@ -449,6 +543,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     searchConfig: config.search,
     readOnlyPaths: config.tools.readOnlyPaths,
     mcpManager,
+    resolveTaskModel,
     onTaskDoneNotice: (_sessionId, line) => {
       process.stdout.write(`\n${line}\n`);
     },
@@ -609,6 +704,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     },
     getCatalogSnapshot: () => catalogSnapshot,
     getProviderState: () => providerState,
+    getSubagentModels,
     getModel: () => model,
     getOrCreateRuntime: async (session) => {
       const existing = runtimes.get(session.id);

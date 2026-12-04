@@ -67,11 +67,22 @@ export interface KbConfig {
   autoBuild: boolean;
 }
 
+export interface TaskModelEntry {
+  provider: string;
+  model: string;
+  /** Optional user label ("fast/cheap, use for bulk edits"); auto-derived from
+      model metadata when empty. Shown to the main agent at dispatch time. */
+  hint?: string;
+}
+
 export interface TasksConfig {
   maxConcurrent: number;
   allowWrite: boolean;
   /** Auto-start a main-agent verification turn when a task finishes (Web). */
   autoVerify: boolean;
+  /** Sub-agent model list. Empty = tasks follow the main model. The main agent
+      picks one per task via spawn_task's `model` arg; no pick = first entry. */
+  models: TaskModelEntry[];
 }
 
 export interface SearchConfig {
@@ -229,6 +240,7 @@ const defaults: AgentConfig = {
     maxConcurrent: 1,
     allowWrite: false,
     autoVerify: true,
+    models: [],
   },
   search: {
     backend: "duckduckgo",
@@ -591,6 +603,14 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof tasksInput.autoVerify === "boolean"
           ? tasksInput.autoVerify
           : defaults.tasks.autoVerify,
+      models: (Array.isArray(tasksInput.models) ? tasksInput.models : [])
+        .filter(isObject)
+        .map((raw) => ({
+          provider: typeof raw.provider === "string" ? raw.provider : "",
+          model: typeof raw.model === "string" ? raw.model : "",
+          hint: typeof raw.hint === "string" && raw.hint.trim() ? raw.hint.trim() : undefined,
+        }))
+        .filter((entry) => entry.provider.length > 0 && entry.model.length > 0),
     },
     search: {
       backend:

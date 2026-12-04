@@ -929,10 +929,39 @@ export async function handleRest(
           parentTopicId: task.parent_topic_id,
           prompt: redactSecrets(task.prompt.slice(0, 300)),
           result: task.result ? redactSecrets(task.result.slice(0, 500)) : null,
+          modelSpec: task.model_spec,
+          modelName: task.model_name,
           createdAt: task.created_at,
           updatedAt: task.updated_at,
         })),
       });
+    }
+    if (path === "/api/config/tasks-models" && method === "GET") {
+      return json({
+        models: ctx.config.tasks.models,
+        resolved: ctx.getSubagentModels(),
+      });
+    }
+    if (path === "/api/config/tasks-models" && method === "PUT") {
+      const body = await readJsonBody(req);
+      if (!Array.isArray(body?.models)) {
+        return jsonError("models must be an array of {provider, model, hint?}", 400);
+      }
+      const models = (body.models as unknown[])
+        .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
+        .map((e) => ({
+          provider: typeof e.provider === "string" ? e.provider : "",
+          model: typeof e.model === "string" ? e.model : "",
+          hint: typeof e.hint === "string" && e.hint.trim() ? e.hint.trim() : undefined,
+        }))
+        .filter((e) => e.provider.length > 0 && e.model.length > 0);
+      ctx.config.tasks.models = models;
+      await patchConfigFile(ctx, (raw) => {
+        const tasks = ensureObject(raw, "tasks");
+        tasks.models = models;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["tasksModels"] });
+      return json({ models: ctx.config.tasks.models, resolved: ctx.getSubagentModels() });
     }
     if (path === "/api/rules" && method === "GET") {
       const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;

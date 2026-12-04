@@ -945,6 +945,12 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 #mcpList .mcp-err{color:var(--amber);font-size:11px;word-break:break-all;margin-top:2px}
 #mcpList .mcp-empty{padding:12px;color:var(--t-3);font-size:12px;text-align:center}
 
+/* sub-agent model list (settings → models) */
+.subm-row{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;font-size:12px}
+.subm-row .spec{font-family:var(--mono);font-size:11px}
+.subm-row .hint{flex:1;color:var(--t-3);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#subModelSelect,#subModelHint{background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:5px 8px;min-width:0}
+
 /* empty states */
 .empty{
   padding:34px 20px;text-align:center;color:var(--t-3);font-size:12.5px;line-height:1.8;
@@ -1492,6 +1498,15 @@ details.args-fold>summary:hover{color:var(--t-1)}
             <div class="msel-search"><input placeholder="Filter models…" data-i18n-ph="settings.filterModels" oninput="renderMselList('aux',this.value)" autocomplete="off"></div>
             <div class="msel-list" id="auxSelList"></div>
           </div>
+        </div>
+
+        <div class="st-label"><span data-i18n="settings.subModels">Sub-agent models</span> <span class="mono">tasks.models</span></div>
+        <p class="st-note" style="margin-top:-4px" data-i18n="settings.subModelsNote"></p>
+        <div id="subModelList" style="display:flex;flex-direction:column;gap:6px"></div>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <select id="subModelSelect" style="flex:1.4"></select>
+          <input id="subModelHint" data-i18n-ph="settings.subModelHint" placeholder="Label (optional)" autocomplete="off" style="flex:1">
+          <button class="mini-btn primary" id="subModelAddBtn" data-i18n="settings.subModelAdd">Add</button>
         </div>
 
         <div class="st-label" data-i18n="settings.catalogLabel">Catalog</div>

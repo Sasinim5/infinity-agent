@@ -134,6 +134,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 
 ### Background tasks (sub-agents)
 - `/task <prompt>` or the `spawn_task` tool queues an isolated background agent with its own topic.
+- **Sub-agent models** (`tasks.models`, Settings → Models): an optional list of `{provider, model, hint?}` entries — only providers with a key/connected subscription are offered. The main agent picks one per dispatch via `spawn_task`'s `model` arg (entries show a user hint or an auto-derived label like "fast/cheap, reasoning"); no pick = first usable entry; unusable/absent = the main model, with a visible fallback notice. Each entry uses its provider's active key, so tasks can spread across subscriptions. The verification turn always stays on the main model, and the task card shows which model ran.
 - Contract-based prompts (dispatch gate in the tool description): long/bulky/fresh-attention work only; quick lookups stay in the main loop.
 - Live progress (tool cards + streaming text) in the Web UI; no permission prompts inside tasks.
 - Completion lands in `pending_review` and **auto-starts a main-agent verification turn** (`tasks.autoVerify`, default on): accept closes it; revise sends feedback back for another run (max 3 revisions).
@@ -153,7 +154,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - `providers` + `models.main` / `models.aux` — provider-agnostic models.
 - `search.*` — backend, fallback, proxy (`proxyURL`, `proxyAutoDetect`), pre-retrieval, timeouts.
 - `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
-- `tasks.*` — `maxConcurrent`, `allowWrite` (Settings → General toggle; write-capable tasks also get MCP tools), `autoVerify`.
+- `tasks.*` — `maxConcurrent`, `allowWrite` (Settings → General toggle; write-capable tasks also get MCP tools), `autoVerify`, `models` (sub-agent model list, Settings → Models).
 - `mcp.servers` — MCP servers to connect (stdio `command` or HTTP `url`); their tools are exposed as `mcp__<server>__<tool>`. `enforceFor`/`enforceExtensions` claim workspaces so matching file writes must go through the server's tools while it is connected.
 - `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize).
 - `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), compaction controls.

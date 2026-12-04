@@ -58,7 +58,9 @@ export interface ToolRegistryOptions {
   memoryService?: MemoryService;
   kbService?: KbService;
   onWebPageFetched?: (url: string, text: string) => void;
-  onSpawnTask?: (prompt: string) => Promise<string>;
+  onSpawnTask?: (prompt: string, model?: string) => Promise<string>;
+  /** Sub-agent model list (spec + label) offered to spawn_task's `model` arg. */
+  subagentModels?: () => Array<{ spec: string; label: string }>;
   onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
   onSendTo?: (input: {
     target: string;
@@ -245,7 +247,8 @@ export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly memoryService?: MemoryService;
   private readonly kbService?: KbService;
-  private readonly onSpawnTask?: (prompt: string) => Promise<string>;
+  private readonly onSpawnTask?: (prompt: string, model?: string) => Promise<string>;
+  private readonly subagentModels?: () => Array<{ spec: string; label: string }>;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
   private readonly onSendTo?: (input: {
     target: string;
@@ -275,6 +278,7 @@ export class ToolRegistry {
     this.memoryService = options.memoryService;
     this.kbService = options.kbService;
     this.onSpawnTask = options.onSpawnTask;
+    this.subagentModels = options.subagentModels;
     this.onTaskVerify = options.onTaskVerify;
     this.onSendTo = options.onSendTo;
     this.onTodoRead = options.onTodoRead;
@@ -419,6 +423,19 @@ export class ToolRegistry {
             description: `${tool.schema.function.description ?? ""} [NOTE: shell commands that write ${enforcement.extensions.join("/")} files are blocked in this workspace while MCP server "${enforcement.server}" is connected — use ${mcpServerPrefix(enforcement.server)}* tools for those files]`,
           },
         };
+      }
+      if (name === "spawn_task" && this.subagentModels) {
+        const models = this.subagentModels();
+        if (models.length > 0) {
+          const list = models.map((m) => `- ${m.spec} — ${m.label}`).join("\n");
+          return {
+            ...tool.schema,
+            function: {
+              ...tool.schema.function,
+              description: `${tool.schema.function.description ?? ""}\n\nAvailable sub-agent models for the optional \`model\` arg (pick the one that fits the task; omit to use the first):\n${list}`,
+            },
+          };
+        }
       }
       return tool.schema;
     });
@@ -1092,6 +1109,11 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
               type: "object",
               properties: {
                 prompt: { type: "string" },
+                model: {
+                  type: "string",
+                  description:
+                    "Optional sub-agent model, one of the specs listed in the tool description. Omit to use the default.",
+                },
               },
               required: ["prompt"],
             },
@@ -1103,7 +1125,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           if (!prompt) {
             throw new Error("prompt is required");
           }
-          return this.onSpawnTask!(prompt);
+          const model = this.readString(args, "model");
+          return this.onSpawnTask!(prompt, model);
         },
       });
     }

@@ -19,6 +19,8 @@ interface TaskRow {
   status: "queued" | "running" | "pending_review" | "accepted" | "done" | "failed" | "cancelled";
   result: string | null;
   revision_count: number;
+  model_spec: string | null;
+  model_name: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -77,6 +79,11 @@ export class TaskService {
   private readonly readOnlyPaths: string[];
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
   private readonly mcpManager?: McpManager;
+  private readonly resolveTaskModel: (spec: string | null) => {
+    model: ModelPort;
+    name: string;
+    fallbackFrom: string | null;
+  };
   /** Optional host hook (Web): notified on task state transitions. */
   onTaskEvent?: (event: {
     sessionId: string;
@@ -117,6 +124,13 @@ export class TaskService {
     onTaskDoneNotice: (sessionId: string, line: string) => void;
     /** MCP tools join write-capable task registries (with enforcement gates). */
     mcpManager?: McpManager;
+    /** Resolve the model for a task run: honors the task's requested spec
+        against config.tasks.models, falls back to the main model. */
+    resolveTaskModel: (spec: string | null) => {
+      model: ModelPort;
+      name: string;
+      fallbackFrom: string | null;
+    };
   }) {
     this.store = input.store;
     this.model = input.model;
@@ -130,6 +144,7 @@ export class TaskService {
     this.readOnlyPaths = input.readOnlyPaths ?? [];
     this.onTaskDoneNotice = input.onTaskDoneNotice;
     this.mcpManager = input.mcpManager;
+    this.resolveTaskModel = input.resolveTaskModel;
   }
 
   setModel(model: ModelPort): void {
@@ -153,15 +168,15 @@ export class TaskService {
     this.schedulerHandle = null;
   }
 
-  createTask(sessionId: string, parentTopicId: string, prompt: string): number {
+  createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();
     this.store.db
       .query(
-        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, created_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6)`,
+        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7)`,
       )
-      .run(sessionId, parentTopicId, topic.id, prompt, ts, ts);
+      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, ts, ts);
     const row = this.store.db
       .query("SELECT last_insert_rowid() as id")
       .get() as { id: number };
@@ -343,6 +358,18 @@ export class TaskService {
       .query("UPDATE tasks SET status = 'running', updated_at = ?1 WHERE id = ?2")
       .run(nowIso(), task.id);
     this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "running" });
+    // Per-task model: requested spec (spawn_task `model` arg) against
+    // config.tasks.models; falls back to the first list entry / main model.
+    const taskModel = this.resolveTaskModel(task.model_spec);
+    this.store.db
+      .query("UPDATE tasks SET model_name = ?1 WHERE id = ?2")
+      .run(taskModel.name, task.id);
+    if (taskModel.fallbackFrom) {
+      this.onTaskDoneNotice(
+        task.session_id,
+        `[task #${task.id}] requested model "${taskModel.fallbackFrom}" unavailable — running on ${taskModel.name}`,
+      );
+    }
     const priorAssistant = this.store.db
       .query("SELECT COUNT(*) as n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
       .get(topic.id) as { n: number };
@@ -429,13 +456,13 @@ export class TaskService {
       cwd: taskCwd,
       os: process.platform,
       now: new Date(),
-      modelId: this.model.modelName,
+      modelId: taskModel.model.modelName,
     });
     let resultText = "";
     let finalReasoning = "";
     try {
       const loopResult = await runAgentLoop({
-        model: this.model,
+        model: taskModel.model,
         tools,
         baseMessages: context.messages,
         maxSteps: this.agentMaxSteps,

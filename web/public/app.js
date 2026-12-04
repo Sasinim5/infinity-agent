@@ -94,6 +94,8 @@ const state = {
   tasks: {},         // sessionId -> []
   modelsData: null,
   mcpServers: [],
+  subModels: [],
+  subModelsResolved: [],
   keysData: null,
   configModels: null,
   helloDone: false,
@@ -270,7 +272,7 @@ async function onHello(msg) {
   renderWsSwitcher();
   renderApprovalDock();
   await refreshSessions();           // also loads topics for current session
-  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus()]);
+  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels()]);
   if (state.currentSessionId) await selectTopic(state.viewTopic[state.currentSessionId] || mostRecentTopicId(), { forceHistory: true });
   else renderStreamEmpty(t('empty.noSessions'));
   updateComposerState();
@@ -1538,6 +1540,7 @@ function renderTasks() {
     <div class="tk-top"><span class="tk-id">#${tk.id}</span><span class="tk-title">${esc(tk.prompt)}</span>
       <span class="st ${esc(tk.status)}">${tk.status === 'running' ? '● ' : ''}${esc(tk.status)}</span></div>
     <div class="tk-meta"><span>${esc(dayOf(tk.createdAt))}</span>
+      ${tk.modelName ? `<span>·</span><span class="mono" style="font-size:10px;color:var(--t-3)">${esc(tk.modelName)}</span>` : ''}
       ${tk.result ? `<span>·</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px">${esc(tk.result.slice(0, 80))}</span>` : ''}
       <span style="margin-left:auto;display:flex;gap:6px">
         ${tk.topicId ? `<button class="mini-btn" style="height:20px;font-size:10px" onclick="openTaskTopic('${tk.topicId}')">${t('tasks.openTopic')}</button>` : ''}
@@ -1861,6 +1864,7 @@ async function loadModelsData() {
       }
     }
     renderModelPill();
+    fillSubModelSelect(); /* sub-agent model dropdown sources from /api/models (keyed providers only) */
   } catch { /* keep old */ }
 }
 function displayOf(m) { return m.displayName && m.displayName !== m.model ? m.displayName : m.model; }
@@ -2008,6 +2012,52 @@ async function mcpReconnect(name) {
 }
 window.mcpReconnect = mcpReconnect;
 
+/* ---------------- sub-agent model list (settings → models) ---------------- */
+async function loadSubModels() {
+  try {
+    const r = await api('/api/config/tasks-models');
+    state.subModels = r.models || [];
+    state.subModelsResolved = r.resolved || [];
+  } catch { state.subModels = []; state.subModelsResolved = []; }
+  renderSubModels();
+  fillSubModelSelect();
+}
+function renderSubModels() {
+  const list = $('subModelList');
+  if (!list) return;
+  const rows = (state.subModelsResolved || []).map((m, i) => `<div class="subm-row">
+    <span class="spec">${esc(m.spec)}</span><span class="hint" title="${esc(m.label)}">${esc(m.label)}</span>
+    <button class="mini-btn" style="height:20px;font-size:10px" onclick="subModelRemove(${i})">✕</button>
+  </div>`);
+  list.innerHTML = rows.join('') || `<div class="empty" style="padding:8px">${t('settings.subModelsEmpty')}</div>`;
+}
+function fillSubModelSelect() {
+  const sel = $('subModelSelect');
+  if (!sel) return;
+  const groups = state.modelsData?.groups || [];
+  const existing = new Set((state.subModels || []).map((m) => `${m.provider}/${m.model}`));
+  const opts = [];
+  for (const g of groups) {
+    for (const m of g.models) {
+      const spec = `${g.provider}/${m.model}`;
+      if (!existing.has(spec)) opts.push(`<option value="${esc(spec)}">${esc(spec)}</option>`);
+    }
+  }
+  sel.innerHTML = opts.join('') || `<option value="">${t('settings.subModelsNone')}</option>`;
+}
+async function saveSubModels(models) {
+  const r = await api('/api/config/tasks-models', { method: 'PUT', body: { models } });
+  state.subModels = r.models || [];
+  state.subModelsResolved = r.resolved || [];
+  renderSubModels();
+  fillSubModelSelect();
+}
+async function subModelRemove(i) {
+  const models = (state.subModels || []).filter((_, idx) => idx !== i);
+  try { await saveSubModels(models); } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.subModelRemove = subModelRemove;
+
 /* general: config readonly */
 async function loadConfig() {
   try {
@@ -2078,6 +2128,7 @@ function onConfigChanged(keys) {
     if (k === 'routerMode') { /* hello carries it; re-read via config */ api('/api/config').then((c) => { state.routerMode = c?.router?.mode || state.routerMode; renderRouterSeg(); }).catch(() => { }); }
     if (k === 'keys' || k === 'providers') { loadKeys(); loadModelsData(); }
     if (k === 'models' || k === 'mainModel') { loadConfigModels(); loadModelsData(); }
+    if (k === 'tasksModels') loadSubModels();
     if (k === 'catalog') loadCatalog();
     if (k === 'search') loadConfig();
   }
@@ -2374,6 +2425,19 @@ function bind() {
       e.target.checked = !allowWrite;
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
+  });
+  $('subModelAddBtn')?.addEventListener('click', async () => {
+    const spec = $('subModelSelect').value;
+    if (!spec) return;
+    const slash = spec.indexOf('/');
+    const provider = spec.slice(0, slash);
+    const model = spec.slice(slash + 1);
+    const hint = $('subModelHint').value.trim();
+    const models = [...(state.subModels || []), { provider, model, ...(hint ? { hint } : {}) }];
+    try {
+      await saveSubModels(models);
+      $('subModelHint').value = '';
+    } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
   });
   $('proxyTestBtn')?.addEventListener('click', testProxy);
   document.querySelectorAll('#langSeg button').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));

@@ -200,17 +200,18 @@ export class SessionRuntime {
       memoryService,
       kbService,
       mcpManager: this.ctx.mcpManager,
+      subagentModels: () => this.ctx.getSubagentModels(),
       onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
       webAllowPrivateUrls: config.web.allowPrivateUrls,
       onWebWarning: (message) => {
         void logger.log("warning", { source: "web", message });
       },
-      onSpawnTask: async (prompt) => {
+      onSpawnTask: async (prompt, model) => {
         const topic = getTopic();
         if (!topic) {
           return "cannot spawn task without active topic";
         }
-        const taskId = taskService.createTask(session.id, topic.id, prompt);
+        const taskId = taskService.createTask(session.id, topic.id, prompt, model ?? null);
         return `queued task #${taskId}`;
       },
       onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, session.id, verdict, feedback),
