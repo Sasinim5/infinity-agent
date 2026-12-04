@@ -506,6 +506,7 @@ function renderTopics() {
     return `<div class="topic${active ? ' active' : ''}" data-topic="${tp.id}" onclick="selectTopic('${tp.id}')">
       <div class="t-top"><span class="t-title">${esc(tp.title)}</span>${tp.isTaskTopic ? '<span class="t-badge task">task</span>' : ''}</div>
       <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${running ? `<span class="t-run">● ${t('turn.inProgress')}</span>` : ''}</div>
+      ${running ? '' : `<div class="t-del" onclick="deleteTopic(event, '${tp.id}')" title="${t('topics.delete')}">🗑 ${t('topics.delete')}</div>`}
     </div>`;
   };
   let html = tps.map(renderRow).join('') || `<div class="empty" style="padding:16px">${t('sidebar.noTopics')}</div>`;
@@ -528,6 +529,23 @@ function toggleSysTopics() {
   renderTopics();
 }
 window.toggleSysTopics = toggleSysTopics;
+async function deleteTopic(ev, topicId) {
+  ev.stopPropagation();
+  if (!confirm(t('topics.deleteConfirm'))) return;
+  try {
+    await api(`/api/topics/${topicId}`, { method: 'DELETE' });
+    toast(t('topics.deleted'));
+    delete state.msgCache[topicId];
+    const wasCurrent = topicId === curTopicId();
+    await loadTopics(state.currentSessionId);
+    if (wasCurrent) {
+      const next = mostRecentTopicId();
+      if (next) selectTopic(next, { forceHistory: true });
+      else { renderTopics(); updateChatHead(); }
+    }
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.deleteTopic = deleteTopic;
 async function createTopic() {
   if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
   try {

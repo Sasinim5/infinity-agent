@@ -281,6 +281,19 @@ export async function handleRest(
       return json(topicSummary(ctx, topic.id), 201);
     }
     const topicPatch = path.match(/^\/api\/topics\/([^/]+)$/);
+    if (topicPatch && method === "DELETE") {
+      const topicId = topicPatch[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      const result = ctx.store.deleteTopic(topicId);
+      if (!result.ok) {
+        return jsonError(result.error ?? "cannot delete topic", 409);
+      }
+      hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+      return json({ deleted: topicId });
+    }
     if (topicPatch && method === "PATCH") {
       const topicId = topicPatch[1];
       const topic = ctx.store.getTopic(topicId);

@@ -626,6 +626,29 @@ ORDER BY t.last_active_at DESC
       .run(title, nowIso(), topicId);
   }
 
+  /** Delete a topic and its conversation data. Memory chunks/facts are kept
+      deliberately (they belong to the workspace memory, not the topic view);
+      route_decisions stay as routing analytics. Refuses when tasks reference
+      the topic (their records would be orphaned). */
+  deleteTopic(topicId: string): { ok: boolean; error?: string } {
+    const taskRef = this.db
+      .query(
+        "SELECT COUNT(*) as n FROM tasks WHERE topic_id = ?1 OR parent_topic_id = ?1",
+      )
+      .get(topicId) as { n: number };
+    if (taskRef.n > 0) {
+      return { ok: false, error: "topic is referenced by background tasks" };
+    }
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM tool_events WHERE topic_id = ?1").run(topicId);
+      this.db.query("DELETE FROM messages WHERE topic_id = ?1").run(topicId);
+      this.db.query("DELETE FROM inbox WHERE target_topic_id = ?1").run(topicId);
+      this.db.query("DELETE FROM file_snapshots WHERE topic_id = ?1").run(topicId);
+      this.db.query("DELETE FROM topics WHERE id = ?1").run(topicId);
+    })();
+    return { ok: true };
+  }
+
   renameTopicByUser(topicId: string, title: string): void {
     const topic = this.getTopic(topicId);
     if (!topic) {

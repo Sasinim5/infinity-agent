@@ -964,6 +964,9 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
   box-shadow:0 0 6px var(--route);animation:pulse 1.4s infinite;
 }
 .topic .t-run{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--route)}
+.topic .t-del{display:none;margin-top:3px;font-size:10px;color:var(--t-3);cursor:pointer;align-self:flex-start}
+.topic:hover .t-del{display:inline-block}
+.topic .t-del:hover{color:var(--red)}
 
 /* message text (real content, plain-text + minimal formatting) */
 .md{white-space:pre-wrap;word-break:break-word;font-size:13.5px;line-height:1.6}
