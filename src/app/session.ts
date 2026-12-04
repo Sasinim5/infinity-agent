@@ -199,6 +199,7 @@ export class SessionRuntime {
       search: config.search,
       memoryService,
       kbService,
+      mcpManager: this.ctx.mcpManager,
       onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
       webAllowPrivateUrls: config.web.allowPrivateUrls,
       onWebWarning: (message) => {

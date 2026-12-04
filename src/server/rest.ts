@@ -38,6 +38,17 @@ function jsonError(message: string, status: number, code?: string): Response {
   return json({ error: message, ...(code ? { code } : {}) }, status);
 }
 
+function mcpServerSummaries(ctx: AppContext): Array<Record<string, unknown>> {
+  return ctx.mcpManager.listStates().map((s) => ({
+    name: s.name,
+    transport: s.transport,
+    status: s.status,
+    toolCount: s.toolCount,
+    tools: s.tools.map((t) => t.name),
+    error: s.error,
+  }));
+}
+
 export function parseMessageMeta(metaJson: string | null): Record<string, unknown> | null {
   if (!metaJson) {
     return null;
@@ -958,6 +969,20 @@ export async function handleRest(
       });
       hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
       return json({ routerMode: mode });
+    }
+    // ---- MCP servers ----
+    if (path === "/api/mcp" && method === "GET") {
+      return json({ servers: mcpServerSummaries(ctx) });
+    }
+    if (path === "/api/mcp/reconnect" && method === "POST") {
+      const body = await readJsonBody(req);
+      const name = typeof body?.name === "string" && body.name ? body.name : null;
+      if (name) {
+        await ctx.mcpManager.connect(name);
+      } else {
+        await ctx.mcpManager.start();
+      }
+      return json({ servers: mcpServerSummaries(ctx) });
     }
     if (path === "/api/config/memory" && method === "PUT") {
       const body = await readJsonBody(req);

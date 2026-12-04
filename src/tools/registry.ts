@@ -15,6 +15,7 @@ import type { ChatToolDefinition, JsonSchema } from "../model/port";
 import type { SearchConfig } from "../config";
 import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
+import type { McpManager } from "../mcp/manager";
 import type { TopicTodoItem } from "../topics/topics";
 import { redactSecrets } from "../util/redact";
 import { assertPathReadable, assertWithinCwd } from "../util/paths";
@@ -68,6 +69,8 @@ export interface ToolRegistryOptions {
   onTodoWrite?: (todos: TopicTodoItem[]) => void;
   allowedTools?: string[];
   denyPermissionPrompts?: boolean;
+  /** MCP servers: their tools are registered as mcp__<server>__<tool>. */
+  mcpManager?: McpManager;
   webAllowPrivateUrls?: boolean;
   onWebWarning?: (message: string) => void;
   onSnapshotFile?: (input: {
@@ -250,6 +253,8 @@ export class ToolRegistry {
   private readonly onTodoWrite?: (todos: TopicTodoItem[]) => void;
   private readonly allowedTools: Set<string> | null;
   private readonly denyPermissionPrompts: boolean;
+  private readonly mcpManager?: McpManager;
+  private readonly mcpToolNames = new Set<string>();
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
   private readonly webClient: WebClient;
   private turnContext: ToolTurnContext | null = null;
@@ -273,6 +278,7 @@ export class ToolRegistry {
       ? new Set(options.allowedTools)
       : null;
     this.denyPermissionPrompts = options.denyPermissionPrompts === true;
+    this.mcpManager = options.mcpManager;
     this.onSnapshotFile = options.onSnapshotFile;
     this.webClient = new WebClient({
       config: options.search,
@@ -303,6 +309,52 @@ export class ToolRegistry {
     this.autoApproved.add("task_verify");
     this.autoApproved.add("send_to");
     this.registerBuiltins();
+    this.syncMcpTools();
+  }
+
+  /**
+   * Mirror the MCP manager's currently-connected tools into the registry.
+   * Called lazily from getSchemas()/run() so servers that finish connecting
+   * after this registry was built still appear, and tools from servers that
+   * dropped into an error state disappear again.
+   */
+  private syncMcpTools(): void {
+    const manager = this.mcpManager;
+    if (!manager) {
+      return;
+    }
+    const defs = manager.toolDefinitions();
+    const wanted = new Set(defs.map((def) => def.namespacedName));
+    for (const name of [...this.mcpToolNames]) {
+      if (!wanted.has(name)) {
+        this.tools.delete(name);
+        this.mcpToolNames.delete(name);
+      }
+    }
+    for (const def of defs) {
+      if (this.mcpToolNames.has(def.namespacedName)) {
+        continue;
+      }
+      this.register({
+        schema: {
+          type: "function",
+          function: {
+            name: def.namespacedName,
+            description: def.description,
+            parameters: def.inputSchema as JsonSchema,
+          },
+        },
+        requiresPermission: true,
+        run: async (args) => {
+          const target = manager.resolveTarget(def.namespacedName);
+          if (!target) {
+            throw new Error(`MCP tool unavailable: ${def.namespacedName}`);
+          }
+          return manager.callTool(target, args);
+        },
+      });
+      this.mcpToolNames.add(def.namespacedName);
+    }
   }
 
   setTurnContext(context: ToolTurnContext | null): void {
@@ -332,6 +384,7 @@ export class ToolRegistry {
   }
 
   getSchemas(): ChatToolDefinition[] {
+    this.syncMcpTools();
     return [...this.tools.values()].map((tool) => tool.schema);
   }
 
@@ -340,6 +393,7 @@ export class ToolRegistry {
     onTrace?: (event: ToolTraceEvent) => void,
   ): Promise<ToolCallResult> {
     const started = Date.now();
+    this.syncMcpTools();
     const tool = this.tools.get(request.name);
     if (!tool) {
       const output = `unknown tool: ${request.name}`;

@@ -59,6 +59,21 @@
       "keepRecentExchanges": 6
     }
   },
+  "mcp": {
+    "servers": [
+      {
+        "name": "filesystem",
+        "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "C:\\path\\to\\dir"],
+        "enabled": false
+      },
+      {
+        "name": "remote-example",
+        "url": "https://example.com/mcp",
+        "headers": {},
+        "enabled": false
+      }
+    ]
+  },
   "kb": {
     "injectTokenBudget": 2500
   },

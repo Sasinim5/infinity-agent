@@ -93,6 +93,7 @@ const state = {
   liveFinal: {},     // sessionId -> {topicId, root} — completed live turn owning the stream
   tasks: {},         // sessionId -> []
   modelsData: null,
+  mcpServers: [],
   keysData: null,
   configModels: null,
   helloDone: false,
@@ -224,6 +225,7 @@ function dispatch(msg) {
       if (msg.sessionId === state.currentSessionId) loadMemory();
       return;
     case 'config.changed': return onConfigChanged(msg.keys || []);
+    case 'mcp.changed': return loadMcpStatus();
     case 'task.event': return onTaskEvent(msg);
     case 'kb.changed':
       if (msg.sessionId === state.currentSessionId) { loadKb(); }
@@ -268,7 +270,7 @@ async function onHello(msg) {
   renderWsSwitcher();
   renderApprovalDock();
   await refreshSessions();           // also loads topics for current session
-  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb()]);
+  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus()]);
   if (state.currentSessionId) await selectTopic(state.viewTopic[state.currentSessionId] || mostRecentTopicId(), { forceHistory: true });
   else renderStreamEmpty(t('empty.noSessions'));
   updateComposerState();
@@ -1933,6 +1935,64 @@ async function refreshCatalog() {
   btn.disabled = false; btn.textContent = t('settings.refresh');
 }
 
+/* ---------------- MCP servers status ---------------- */
+async function loadMcpStatus() {
+  try {
+    const r = await api('/api/mcp');
+    state.mcpServers = r.servers || [];
+  } catch { state.mcpServers = []; }
+  renderMcpPill();
+  const pop = $('mcpPop');
+  if (pop && pop.style.display !== 'none') renderMcpList();
+}
+function renderMcpPill() {
+  const servers = state.mcpServers || [];
+  const pill = $('mcpPill');
+  if (!pill) return;
+  if (!servers.length) { pill.style.display = 'none'; const pop = $('mcpPop'); if (pop) pop.style.display = 'none'; return; }
+  pill.style.display = 'inline-flex';
+  const okCount = servers.filter((s) => s.status === 'connected').length;
+  const anyConnecting = servers.some((s) => s.status === 'connecting');
+  const allOk = okCount === servers.length;
+  pill.className = 'conn-pill ' + (allOk ? 'ok' : 'warn');
+  const dot = $('mcpDot');
+  dot.className = 'dot ' + (allOk ? 'green' : 'amber');
+  dot.style.display = anyConnecting ? 'none' : 'inline-block';
+  $('mcpSpin').style.display = anyConnecting ? 'inline-block' : 'none';
+  $('mcpPillText').textContent = allOk ? `MCP ${servers.length}` : `MCP ${okCount}/${servers.length}`;
+}
+function renderMcpList() {
+  const servers = state.mcpServers || [];
+  const list = $('mcpList');
+  if (!servers.length) { list.innerHTML = `<div class="mcp-empty">${t('mcp.empty')}</div>`; return; }
+  list.innerHTML = servers.map((s) => {
+    const dot = s.status === 'connected'
+      ? '<span class="dot green"></span>'
+      : s.status === 'connecting'
+        ? '<span class="spin" style="animation:connspin 1s linear infinite;display:inline-block">◌</span>'
+        : '<span class="dot amber"></span>';
+    const meta = s.status === 'connected'
+      ? `${s.transport} · ${t('mcp.tools', { n: s.toolCount })}`
+      : s.status === 'connecting' ? t('mcp.connecting') : t('mcp.error');
+    return `<div class="mcp-row">${dot}
+      <div class="mcp-body">
+        <div><span class="mcp-name">${esc(s.name)}</span> <span class="mcp-meta">${esc(meta)}</span>
+        ${s.status === 'error' ? `<button class="mini-btn" style="float:right" onclick="mcpReconnect('${esc(s.name)}')">${t('mcp.reconnect')}</button>` : ''}</div>
+        ${s.error ? `<div class="mcp-err">${esc(s.error)}</div>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+async function mcpReconnect(name) {
+  try {
+    const r = await api('/api/mcp/reconnect', { method: 'POST', body: name ? { name } : {} });
+    state.mcpServers = r.servers || [];
+    renderMcpPill();
+    renderMcpList();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.mcpReconnect = mcpReconnect;
+
 /* general: config readonly */
 async function loadConfig() {
   try {
@@ -2266,6 +2326,18 @@ function bind() {
   document.querySelectorAll('#routerSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   document.querySelectorAll('#settingsRouterSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   $('proxySaveBtn')?.addEventListener('click', saveProxy);
+  $('mcpPill')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('mcpPop');
+    const opening = pop.style.display === 'none';
+    pop.style.display = opening ? 'block' : 'none';
+    if (opening) { renderMcpList(); void loadMcpStatus(); }
+  });
+  document.addEventListener('click', (e) => {
+    const wrap = $('mcpWrap');
+    const pop = $('mcpPop');
+    if (wrap && pop && !wrap.contains(e.target)) pop.style.display = 'none';
+  });
   $('crossWsChk')?.addEventListener('change', async (e) => {
     const crossWorkspace = e.target.checked;
     try {

@@ -935,6 +935,16 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 .conn-pill.warn .spin{display:inline-block;animation:connspin 1s linear infinite}
 @keyframes connspin{to{transform:rotate(360deg)}}
 
+/* MCP server list popover */
+#mcpList .mcp-row{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px}
+#mcpList .mcp-row:last-child{border-bottom:none}
+#mcpList .mcp-row .dot{margin-top:5px}
+#mcpList .mcp-body{flex:1;min-width:0}
+#mcpList .mcp-name{font-weight:600}
+#mcpList .mcp-meta{color:var(--t-3);font-size:11px;font-family:var(--mono)}
+#mcpList .mcp-err{color:var(--amber);font-size:11px;word-break:break-all;margin-top:2px}
+#mcpList .mcp-empty{padding:12px;color:var(--t-3);font-size:12px;text-align:center}
+
 /* empty states */
 .empty{
   padding:34px 20px;text-align:center;color:var(--t-3);font-size:12.5px;line-height:1.8;
@@ -1202,6 +1212,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
 
     <span class="chip mem" id="chipMem" title="Memory items injected this turn" data-i18n-title="topbar.memTitle"><span data-i18n="topbar.mem">mem</span> <b>–</b></span>
     <span class="chip conflict" id="chipConflict" title="Facts pending conflict check" data-i18n-title="topbar.conflictTitle"><span data-i18n="topbar.conflict">conflict-check</span> <b>–</b></span>
+    <span style="position:relative;display:inline-flex" id="mcpWrap">
+      <span class="conn-pill ok" id="mcpPill" style="display:none;cursor:pointer" title="MCP servers" data-i18n-title="topbar.mcpTitle"><span class="dot green" id="mcpDot"></span><span class="spin" id="mcpSpin">◌</span><span id="mcpPillText">MCP</span></span>
+      <div class="msel-pop" id="mcpPop" style="position:absolute;top:calc(100% + 6px);right:0;z-index:60;min-width:320px;display:none">
+        <div class="mp-list" id="mcpList" style="max-height:340px;overflow-y:auto"></div>
+      </div>
+    </span>
     <span class="chip compacted" id="chipCompacted" style="display:none" title="Background compaction swapped in" data-i18n-title="topbar.compactedTitle"><span data-i18n="topbar.compacted">↻ compacted</span></span>
 
     <button class="icon-btn" id="tasksBtn" title="Background tasks (/tasks)" data-i18n-title="topbar.tasksTitle">

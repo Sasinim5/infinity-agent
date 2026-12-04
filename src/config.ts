@@ -110,6 +110,22 @@ export interface CatalogConfig {
   ttlHours: number;
 }
 
+export interface McpServerEntry {
+  name: string;
+  /** stdio transport: command + args (e.g. ["npx", "-y", "some-mcp-server"]). */
+  command?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  /** streamable HTTP transport endpoint. */
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+}
+
+export interface McpConfig {
+  servers: McpServerEntry[];
+}
+
 export interface PersonaConfig {
   enabled: boolean;
   tone: string;
@@ -141,6 +157,7 @@ export interface AgentConfig {
   web: WebConfig;
   rules: RulesConfig;
   catalog: CatalogConfig;
+  mcp: McpConfig;
   persona: PersonaConfig;
   language: LanguageConfig;
   showReasoning: boolean;
@@ -235,6 +252,9 @@ const defaults: AgentConfig = {
   catalog: {
     enabled: true,
     ttlHours: 24,
+  },
+  mcp: {
+    servers: [],
   },
   persona: {
     enabled: false,
@@ -437,6 +457,7 @@ function mergeConfig(partial: unknown): AgentConfig {
   const personaInput = isObject(partial.persona) ? partial.persona : {};
   const languageInput = isObject(partial.language) ? partial.language : {};
   const catalogInput = isObject(partial.catalog) ? partial.catalog : {};
+  const mcpInput = isObject(partial.mcp) ? partial.mcp : {};
 
   const config: AgentConfig = {
     providers: providerMap,
@@ -658,6 +679,34 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof catalogInput.ttlHours === "number" && catalogInput.ttlHours > 0
           ? Math.floor(catalogInput.ttlHours)
           : defaults.catalog.ttlHours,
+    },
+    mcp: {
+      servers: (Array.isArray(mcpInput.servers) ? mcpInput.servers : [])
+        .filter(isObject)
+        .map((raw) => ({
+          name: typeof raw.name === "string" ? raw.name : "",
+          command: Array.isArray(raw.command)
+            ? raw.command.filter((c): c is string => typeof c === "string" && c.length > 0)
+            : undefined,
+          env: isObject(raw.env)
+            ? Object.fromEntries(
+                Object.entries(raw.env).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === "string",
+                ),
+              )
+            : undefined,
+          cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
+          url: typeof raw.url === "string" ? raw.url : undefined,
+          headers: isObject(raw.headers)
+            ? Object.fromEntries(
+                Object.entries(raw.headers).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === "string",
+                ),
+              )
+            : undefined,
+          enabled: typeof raw.enabled === "boolean" ? raw.enabled : undefined,
+        }))
+        .filter((entry) => entry.name.length > 0 && ((entry.command?.length ?? 0) > 0 || !!entry.url)),
     },
     persona: {
       enabled:

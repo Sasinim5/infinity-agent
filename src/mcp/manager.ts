@@ -1,0 +1,184 @@
+/**
+ * MCP server manager: owns one McpClient per configured server, tracks
+ * connection state for the UI, and routes namespaced tool calls
+ * (`mcp__<server>__<tool>`) to the right client.
+ */
+import { McpClient, type McpServerConfig, type McpToolInfo } from "./client";
+
+export type McpServerStatus = "connecting" | "connected" | "error";
+
+export interface McpServerState {
+  name: string;
+  transport: "stdio" | "http";
+  status: McpServerStatus;
+  toolCount: number;
+  tools: McpToolInfo[];
+  error: string | null;
+}
+
+const CONNECT_TIMEOUT_MS = 30000;
+const CALL_TIMEOUT_MS = 60000;
+
+/** Tool names must match [a-zA-Z0-9_-]+ for function-calling APIs. */
+export function mcpToolName(server: string, tool: string): string {
+  const clean = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `mcp__${clean(server)}__${clean(tool)}`;
+}
+
+interface McpCallTarget {
+  server: string;
+  tool: string;
+}
+
+export class McpManager {
+  private readonly servers = new Map<
+    string,
+    { config: McpServerConfig; client: McpClient; state: McpServerState }
+  >();
+  private onChange: (() => void) | null = null;
+
+  constructor(
+    configs: McpServerConfig[],
+    private readonly proxyURL: string | null,
+  ) {
+    for (const config of configs) {
+      if (config.enabled === false || !config.name || (!config.command?.length && !config.url)) {
+        continue;
+      }
+      const client = new McpClient(config, proxyURL);
+      this.servers.set(config.name, {
+        config,
+        client,
+        state: {
+          name: config.name,
+          transport: client.transportKind,
+          status: "connecting",
+          toolCount: 0,
+          tools: [],
+          error: null,
+        },
+      });
+    }
+  }
+
+  get serverCount(): number {
+    return this.servers.size;
+  }
+
+  setOnChange(listener: (() => void) | null): void {
+    this.onChange = listener;
+  }
+
+  private emitChange(): void {
+    this.onChange?.();
+  }
+
+  /** Connect all servers in parallel; individual failures never throw. */
+  async start(): Promise<void> {
+    await Promise.all([...this.servers.keys()].map((name) => this.connect(name)));
+  }
+
+  async connect(name: string): Promise<void> {
+    const entry = this.servers.get(name);
+    if (!entry) {
+      return;
+    }
+    entry.state.status = "connecting";
+    entry.state.error = null;
+    this.emitChange();
+    try {
+      await entry.client.reset();
+      const tools = await entry.client.listTools(CONNECT_TIMEOUT_MS);
+      entry.state.tools = tools;
+      entry.state.toolCount = tools.length;
+      entry.state.status = "connected";
+      entry.state.error = null;
+    } catch (error) {
+      entry.state.status = "error";
+      entry.state.tools = [];
+      entry.state.toolCount = 0;
+      const stderr = entry.client.stderrTail().trim();
+      entry.state.error =
+        `${error instanceof Error ? error.message : String(error)}${stderr ? ` | stderr: ${stderr.slice(-200)}` : ""}`.slice(0, 400);
+    }
+    this.emitChange();
+  }
+
+  listStates(): McpServerState[] {
+    return [...this.servers.values()].map((entry) => ({
+      ...entry.state,
+      tools: entry.state.tools.map((t) => ({ ...t })),
+    }));
+  }
+
+  /** All tools across connected servers, pre-namespaced for the registry. */
+  toolDefinitions(): Array<{
+    namespacedName: string;
+    server: string;
+    tool: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }> {
+    const out: Array<{
+      namespacedName: string;
+      server: string;
+      tool: string;
+      description: string;
+      inputSchema: Record<string, unknown>;
+    }> = [];
+    for (const entry of this.servers.values()) {
+      if (entry.state.status !== "connected") {
+        continue;
+      }
+      for (const tool of entry.state.tools) {
+        out.push({
+          namespacedName: mcpToolName(entry.config.name, tool.name),
+          server: entry.config.name,
+          tool: tool.name,
+          description: `[MCP:${entry.config.name}] ${tool.description ?? tool.name}`,
+          inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+        });
+      }
+    }
+    return out;
+  }
+
+  resolveTarget(namespacedName: string): McpCallTarget | null {
+    for (const entry of this.servers.values()) {
+      for (const tool of entry.state.tools) {
+        if (mcpToolName(entry.config.name, tool.name) === namespacedName) {
+          return { server: entry.config.name, tool: tool.name };
+        }
+      }
+    }
+    return null;
+  }
+
+  async callTool(target: McpCallTarget, args: Record<string, unknown>): Promise<string> {
+    const entry = this.servers.get(target.server);
+    if (!entry) {
+      throw new Error(`unknown MCP server "${target.server}"`);
+    }
+    try {
+      return await entry.client.callTool(target.tool, args, CALL_TIMEOUT_MS);
+    } catch (error) {
+      // Transport-level failure (process died / connection dropped): mark the
+      // server errored so the UI reflects it; next call or manual reconnect
+      // re-initializes from scratch.
+      const message = error instanceof Error ? error.message : String(error);
+      if (/not running|timed out|http \d|exited/i.test(message)) {
+        entry.state.status = "error";
+        entry.state.error = message.slice(0, 400);
+        await entry.client.reset().catch(() => null);
+        this.emitChange();
+      }
+      throw error;
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    await Promise.all(
+      [...this.servers.values()].map((entry) => entry.client.reset().catch(() => null)),
+    );
+  }
+}

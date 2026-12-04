@@ -37,6 +37,7 @@ import { createVectorStore } from "../memory/vectors";
 import type { KbService } from "../kb/service";
 import { TaskService } from "../tasks/service";
 import { CredentialStore, maskApiKey } from "../auth/credentials";
+import { McpManager } from "../mcp/manager";
 import { SessionRuntime, createKbServiceForCwd } from "./session";
 
 export interface RuntimeState {
@@ -285,6 +286,7 @@ export interface AppContext {
   readonly topicService: TopicService;
   readonly router: Router;
   readonly taskService: TaskService;
+  readonly mcpManager: McpManager;
   readonly initialSession: SessionRow;
   /** Per-session runtimes, keyed by session id. */
   readonly runtimes: Map<string, SessionRuntime>;
@@ -450,6 +452,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
   });
   taskService.start();
 
+  const mcpManager = new McpManager(config.mcp.servers, config.search.proxyURL);
+
   // Assigned before return; closures below only run after createAppContext resolves.
   let ctx!: AppContext;
 
@@ -571,6 +575,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     void refreshCopilotModels("startup");
   }
 
+  // Connect configured MCP servers in the background; per-server failures only
+  // flip that server's status to "error" (visible in the topbar MCP pill).
+  if (mcpManager.serverCount > 0) {
+    void mcpManager.start();
+  }
+
   ctx = {
     startupCwd,
     config,
@@ -589,6 +599,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     topicService,
     router,
     taskService,
+    mcpManager,
     initialSession,
     runtimes,
     currentMainModel: `${initialMainModelInfo.providerName}/${initialMainModelInfo.modelId}`,
@@ -712,6 +723,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     },
     shutdown: () => {
       taskService.stop();
+      void mcpManager.shutdown();
     },
   };
 
