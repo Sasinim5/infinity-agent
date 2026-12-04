@@ -12,11 +12,13 @@ Most agents forget between sessions and only know what the model was trained on.
 
 - **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools, and conversation memory is **isolated per workspace by default** (opt-in cross-workspace sharing in Settings → General; user-scope facts stay global). Concurrent turns across workspaces **and across topics within a workspace** (per-turn tool registries, per-topic locks); a per-session queue keeps the composer usable while any turn runs.
 - **Self-growing KB** — `web_search`/`web_fetch` auto-seed domains & outlines (no manual seeding, no router required); heat-based background expansion; freshness re-verification on hit; `kb_expand` for on-demand deepening; capacity-based shrinking.
-- **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory.
+- **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory. Sub-agents draw from a **model fleet you configure** (or auto-derived fast models) with **self-learning capability labels** — each model is researched once via web search, and the main agent picks the right model per task.
+- **MCP tools with program-driven routing** — plug in any MCP server (local stdio or remote HTTP); a server can **claim workspaces** so matching file writes are forced through its tools (direct edits become the automatic fallback only when the server is down). Status pill in the top bar, per-server health and reconnect.
 - **Subscriptions & keys done right** — use the subscriptions you already have (*Login with GitHub / ChatGPT / Google*) or paste API keys. Every provider holds a **pool of keys**, and each key remembers the model last used with it: switch subscriptions from the top bar and the model follows; when one key hits a quota limit, a toast offers one-click rotation to the next. Copilot's model picker shows exactly what your plan serves — fetched live, Responses-API-only models (GPT-5/6) included.
 - **Web search that works behind firewalls** — pluggable backends (DuckDuckGo/SearXNG/Brave/Tavily) with **Context7 MCP fallback**; one proxy setting (Settings → Network, with a connection test) covers search, OAuth logins and providers that need it, plus automatic Windows system-proxy detection.
 - **Coding tools done carefully** — edit/write with optimistic locks, per-turn file snapshots + `/undo`, path guard with read-only whitelists, approval flow with full args.
-- **Program-driven by design** — memory injection, web pre-retrieval, error-driven search, KB growth: all triggered by the runtime, not by asking the model nicely.
+- **Self-healing loops** — a per-tool failure-streak breaker warns, then blocks runaway retries and writes the failure pattern into memory so future turns avoid it; injected memories/KB pass a relevance floor so weak matches never burn context.
+- **Program-driven by design** — memory injection, web pre-retrieval, error-driven search, KB growth, MCP-first routing: all triggered by the runtime, not by asking the model nicely.
 
 ## Quickstart
 
@@ -46,7 +48,7 @@ bun run web                          # Web UI → http://127.0.0.1:8788
 - Windows: `setup.bat` (install + typecheck + launch) or `start.bat` / `web.bat`.
 - Keys: paste in Settings (or OAuth login), set a provider env var, or `/login <provider>`; stored in `%USERPROFILE%\.infinity-agent\auth.json` and masked in every UI.
 - Requires [Bun](https://bun.sh). Data lives in `./data/` (SQLite + JSONL logs) — delete it for a clean slate.
-- Web UI highlights: parallel turns across topics (plus a per-session queue when busy), live-refreshing memory/KB/todos/tasks panels (memory includes recent chunks), tool cards with full-args approval, model picker, **global subscription switcher** (key pill next to the model pill), persistent connection status pill in the top bar, Settings with providers/models/**network proxy (with test)**, Cmd/Ctrl+K palette, English/中文 UI. The sidebar lists your topics; system/task topics live in a collapsible group at the bottom.
+- Web UI highlights: parallel turns across topics (plus a per-session queue when busy), live-refreshing memory/KB/todos/tasks panels (memory includes recent chunks), tool cards with full-args approval, model picker, **global subscription switcher** (key pill next to the model pill), persistent connection + MCP status pills in the top bar, Settings with providers/models/**network proxy (with test)**, Cmd/Ctrl+K palette, English/中文 UI. The sidebar lists your topics; system/task topics live in a collapsible group at the bottom.
 
 ## How it works
 
@@ -54,9 +56,9 @@ bun run web                          # Web UI → http://127.0.0.1:8788
 you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any provider via ModelPort)
           │                                        │
           │   program-driven, every turn:          │   tools: files/shell/web/memory/kb/todo
-          │   memory retrieval ─┐                  │   background tasks (sub-agents)
-          │   KB retrieval ─────┼─► context        │     └─ auto verify → revise loop
-          │   web pre-retrieval ┘                  │
+          │   memory retrieval ─┐                  │   + mcp__<server>__<tool>
+          │   KB retrieval ─────┼─► context        │   background tasks (sub-agents)
+          │   web pre-retrieval ┘                  │     └─ auto verify → revise loop
           ▼                                        ▼
         SQLite: messages/chunks/facts/topics/tasks/kb_*  +  JSONL logs
 ```
@@ -118,6 +120,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 ### Memory behavior
 - One SQLite memory shared across topics/sessions. Conversation chunks are **isolated per workspace (cwd) by default** — `memory.crossWorkspace` (Settings → General) opts into a single cross-workspace pool; facts follow scope (`user` global / `project` per-cwd / `topic`).
 - **Relevance floor**: `memory.injectMinScoreRatio` / `kb.injectMinScoreRatio` (default 0.2) drop injected items scoring below 20% of the top hit — cuts weak-match tail noise (the top item always survives; 0 disables).
+- **Clean attribution**: injected context (memory/KB/web/todos) is delivered as a separate labeled message immediately before your text — never concatenated into it — so models know what you typed vs what the system retrieved.
 - Body = verbatim exchange chunks; plus light facts (`correction`/`preference`/`decision`/`fact`).
 - Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, or phrases like `就这样定了` / `decided`.
 - Conflict reminders appear at the end of answers only when real conflicts exist; secrets are redacted before persistence.
@@ -149,16 +152,16 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 ### Tool permissions
 - Default auto-approve: read/search/memory/todo tools; `tools.autoApprove` lists exceptions (`"*"` approves everything).
 - Others prompt with full args: `Allow <tool> <summary>? [y]es/[n]o/[a]lways this session`.
-- Tools: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`, `kb_*`, `spawn_task`, `task_verify`, `send_to`.
+- Tools: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`, `kb_*`, `spawn_task`, `task_verify`, `send_to`, `model_note_save`, plus dynamic `mcp__<server>__<tool>` for every connected MCP server.
 
 ### Key config
 - `providers` + `models.main` / `models.aux` — provider-agnostic models.
 - `search.*` — backend, fallback, proxy (`proxyURL`, `proxyAutoDetect`), pre-retrieval, timeouts.
-- `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
+- `kb.*` — `injectTokenBudget`, `injectMinScoreRatio`, `autoBuild` (proactive domain building).
 - `tasks.*` — `maxConcurrent`, `allowWrite` (Settings → General toggle; write-capable tasks also get MCP tools), `autoVerify`, `models` (sub-agent model list, Settings → Models).
 - `mcp.servers` — MCP servers to connect (stdio `command` or HTTP `url`); their tools are exposed as `mcp__<server>__<tool>`. `enforceFor`/`enforceExtensions` claim workspaces so matching file writes must go through the server's tools while it is connected.
 - `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize). `agent.streakWarn` / `agent.streakBlock` (Settings → General, default 3/5) — per-tool consecutive-failure breaker: a change-strategy warning is injected at the warn threshold, further calls to that tool are refused for the rest of the turn at the block threshold, and the failure pattern is auto-saved as a confirmed project-scope memory so future turns avoid the loop.
-- `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), compaction controls.
+- `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), `injectMinScoreRatio` (relevance floor), compaction controls.
 - `tools.*` — `maxOutputChars`, `allowOutsideCwd`, `readOnlyPaths` (read-only whitelist outside cwd), `autoApprove`.
 - `rules.*`, `catalog.*`, `persona.*`, `language.*`, `router.mode` (`"off"` default / `"auto"`).
 
