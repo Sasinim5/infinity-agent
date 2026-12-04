@@ -10,7 +10,7 @@ Most agents forget between sessions and only know what the model was trained on.
 
 ## Highlights
 
-- **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools but shares one global memory. Multi-workspace concurrent turns in the Web UI.
+- **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools but shares one global memory. Concurrent turns across workspaces **and across topics within a workspace** (per-turn tool registries, per-topic locks); a per-session queue keeps the composer usable while any turn runs.
 - **Self-growing KB** — `web_search`/`web_fetch` auto-seed domains & outlines (no manual seeding, no router required); heat-based background expansion; freshness re-verification on hit; `kb_expand` for on-demand deepening; capacity-based shrinking.
 - **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory.
 - **Multi-provider** — Kimi, DeepSeek, OpenAI, Anthropic, OpenRouter, Ollama… with a models.dev catalog, runtime `/model` switching (persisted), and `/login` key storage.
@@ -30,6 +30,7 @@ bun run web                          # Web UI → http://127.0.0.1:8788
 - Windows: `setup.bat` (install + typecheck + launch) or `start.bat` / `web.bat`.
 - API key: set provider env var (e.g. `KIMI_API_KEY`) or `/login <provider>` after launch (saved to `%USERPROFILE%\.infinity-agent\auth.json`).
 - Requires [Bun](https://bun.sh). Data lives in `./data/` (SQLite + JSONL logs) — delete it for a clean slate.
+- Web UI highlights: parallel turns across topics (plus a per-session queue when busy), live-refreshing memory/KB/todos/tasks panels (memory includes recent chunks), tool cards with full-args approval, model picker, Settings, Cmd/Ctrl+K palette, English/中文 UI. The sidebar lists your topics; system/task topics live in a collapsible group at the bottom.
 
 ## How it works
 
@@ -116,8 +117,10 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 ### Background tasks (sub-agents)
 - `/task <prompt>` or the `spawn_task` tool queues an isolated background agent with its own topic.
 - Contract-based prompts (dispatch gate in the tool description): long/bulky/fresh-attention work only; quick lookups stay in the main loop.
-- Live progress (tool cards + streaming text) in the Web UI; read-only toolset by default (`tasks.allowWrite=true` to allow writes); no permission prompts inside tasks.
+- Live progress (tool cards + streaming text) in the Web UI; no permission prompts inside tasks.
 - Completion lands in `pending_review` and **auto-starts a main-agent verification turn** (`tasks.autoVerify`, default on): accept closes it; revise sends feedback back for another run (max 3 revisions).
+- The default task toolset is read-only for the filesystem but includes the full KB chain (`kb_search`/`kb_read`/`kb_outline`/`kb_expand`/`kb_ingest`) so knowledge-build tasks can execute end to end; `tasks.allowWrite=true` adds write tools.
+- KB domain builds (accepted suggestions or high-interest auto-builds) run as **standalone tasks** — their topic is their own parent, so execution and verification never inject into your active conversation.
 - `send_to` tool delivers prompts into any topic's inbox — including other sessions (context-affine dispatch).
 
 ### File snapshots and undo
