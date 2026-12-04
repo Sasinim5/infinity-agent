@@ -591,10 +591,27 @@ function renderHistory(topicId) {
     const day = String(m.createdAt || '').slice(0, 10);
     if (day && day !== lastDay) { lastDay = day; html += `<div class="day">${esc(day)}</div>`; }
     html += renderMessage(m);
+    // tool events are stored on the turn's user message — render the collapsed
+    // group between the user bubble and the assistant reply (chronological spot)
+    if (m.role === 'user' && m.toolEvents && m.toolEvents.length) {
+      html += `<div class="tool-group-row">${histToolGroupHtml(m.toolEvents)}</div>`;
+    }
   }
   html += eph.join('');
   inner.innerHTML = html;
   $('stream').scrollTop = $('stream').scrollHeight;
+}
+/* history toolEvents carry {step, tool, ok} only — same collapsed group
+   visual as live turns, but cards are header-only (no output to expand).
+   NOTE: tool events are persisted against the turn's USER message id. */
+function histToolGroupHtml(toolEvents) {
+  return `<div class="tool-group"><button class="tg-head" onclick="tgToggle(this)" title="${t('tool.toggle')}">
+      <span class="chev">▶</span><span class="tg-ico">🔧</span><span class="tg-label">${t('tool.groupCount', { n: toolEvents.length })}</span>
+    </button><div class="tg-body">${toolEvents.map((te) => `<div class="tool static"><div class="tool-head">
+      <span class="tool-ico ${TOOL_CLASS[te.tool] || 'read'}">${TOOL_ICON[te.tool] || '⚙'}</span>
+      <span class="tool-name">${esc(te.tool)}</span>
+      <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
+    </div></div>`).join('')}</div></div>`;
 }
 function renderMessage(m) {
   if (m.role === 'user') {
@@ -617,16 +634,7 @@ function renderMessage(m) {
     </div></div>`;
   }
   if (m.role === 'assistant') {
-    /* history toolEvents carry {step, tool, ok} only — same collapsed group
-       visual as live turns, but cards are header-only (no output to expand) */
-    const tools = (m.toolEvents && m.toolEvents.length)
-      ? `<div class="tool-group"><button class="tg-head" onclick="tgToggle(this)" title="${t('tool.toggle')}">
-          <span class="chev">▶</span><span class="tg-ico">🔧</span><span class="tg-label">${t('tool.groupCount', { n: m.toolEvents.length })}</span>
-        </button><div class="tg-body">${m.toolEvents.map((te) => `<div class="tool static"><div class="tool-head">
-          <span class="tool-ico ${TOOL_CLASS[te.tool] || 'read'}">${TOOL_ICON[te.tool] || '⚙'}</span>
-          <span class="tool-name">${esc(te.tool)}</span>
-          <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
-        </div></div>`).join('')}</div></div>` : '';
+    const tools = (m.toolEvents && m.toolEvents.length) ? histToolGroupHtml(m.toolEvents) : '';
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
