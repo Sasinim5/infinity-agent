@@ -6,6 +6,7 @@
 > - The local server has **no authentication** (127.0.0.1 only). Do **not** expose the port; be aware that any local process — including a malicious web page in your browser — could reach it until auth hardening lands.
 > - Write/shell/MCP tools **ask for approval by default** (read-only tools stay auto-approved). If you enable "Auto-approve all tools" in **Settings → General**, the agent can run shell commands and edit files without prompting — your choice, your risk.
 > - Expect breaking changes. Your data (memory DB, keys, config) stays local — back up `./data/` and `~/.infinity-agent/` before upgrades.
+> - All local data is stored **unencrypted at rest** (plaintext SQLite + plaintext keys file, protected only by OS file permissions). If device theft is in your threat model, enable full-disk encryption (BitLocker / FileVault / LUKS) — the agent needs nothing from you either way.
 
 A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everything, grows its own knowledge base, and delegates work to verifiable sub-agents** — with a full Web UI and a CLI sharing the same core.
 
