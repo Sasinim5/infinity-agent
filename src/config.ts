@@ -114,9 +114,9 @@ export interface ToolsConfig {
   maxOutputChars: number;
   allowOutsideCwd: boolean;
   autoApprove: string[];
-  /** Approve every tool without prompting (Settings → General). Default true
-      (the historical behavior); turn off to require manual approval for
-      write/shell/MCP tools — read-only tools stay auto-approved. */
+  /** Approve every tool without prompting (Settings → General). Default false:
+      write/shell/MCP tools require manual approval; read-only tools stay
+      auto-approved. Turn on for prompt-free operation. */
   autoApproveAll: boolean;
   /** Extra directories readable (read/list/glob/grep only) outside cwd. */
   readOnlyPaths: string[];
@@ -281,7 +281,7 @@ const defaults: AgentConfig = {
     // Approve-all is governed by autoApproveAll (Settings → General); the list
     // stays for explicit per-tool exceptions ("*" remains a legacy escape hatch).
     autoApprove: [],
-    autoApproveAll: true,
+    autoApproveAll: false,
     readOnlyPaths: [],
   },
   web: {

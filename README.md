@@ -4,7 +4,7 @@
 > **Early testing stage — run at your own risk.** This is a personal project under active testing, not a hardened release:
 >
 > - The local server has **no authentication** (127.0.0.1 only). Do **not** expose the port; be aware that any local process — including a malicious web page in your browser — could reach it until auth hardening lands.
-> - **Approve-all tool mode is ON by default**: the agent can run shell commands and edit files without prompting. Turn it off in **Settings → General** if you want manual approvals.
+> - Write/shell/MCP tools **ask for approval by default** (read-only tools stay auto-approved). If you enable "Auto-approve all tools" in **Settings → General**, the agent can run shell commands and edit files without prompting — your choice, your risk.
 > - Expect breaking changes. Your data (memory DB, keys, config) stays local — back up `./data/` and `~/.infinity-agent/` before upgrades.
 
 A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everything, grows its own knowledge base, and delegates work to verifiable sub-agents** — with a full Web UI and a CLI sharing the same core.
@@ -157,9 +157,8 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - Before `edit_file` / `write_file`, original content is snapshotted per turn; `/undo` restores all files changed in the last user turn of the current topic (with confirmation).
 
 ### Tool permissions
-- **Approve-all mode is ON by default** (Settings → General → "Auto-approve all tools"): every tool runs without prompting. Turn it off to require manual approval for write/shell/MCP tools — read-only tools (read/search/memory/todo) stay auto-approved either way.
+- **Manual approval is the default**: write/shell/MCP tools prompt with full args (`Allow <tool> <summary>? [y]es/[n]o/[a]lways this session`); read-only tools (read/search/memory/todo) stay auto-approved. Prefer prompt-free operation? Flip **Settings → General → "Auto-approve all tools"** (`tools.autoApproveAll`, applies live).
 - `tools.autoApprove` lists extra always-allowed tool names (`"*"` = legacy approve-everything escape hatch).
-- Others prompt with full args: `Allow <tool> <summary>? [y]es/[n]o/[a]lways this session`.
 - Tools: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`, `kb_*`, `spawn_task`, `task_verify`, `send_to`, `model_note_save`, plus dynamic `mcp__<server>__<tool>` for every connected MCP server.
 
 ### Key config
