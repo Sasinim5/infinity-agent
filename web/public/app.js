@@ -2030,6 +2030,8 @@ async function loadConfig() {
     if (autoChk) autoChk.checked = pick(c, 'search.proxyAutoDetect') !== false;
     const crossWsChk = $('crossWsChk');
     if (crossWsChk && document.activeElement !== crossWsChk) crossWsChk.checked = pick(c, 'memory.crossWorkspace') === true;
+    const taskWriteChk = $('taskWriteChk');
+    if (taskWriteChk && document.activeElement !== taskWriteChk) taskWriteChk.checked = pick(c, 'tasks.allowWrite') === true;
     const proxyStatus = $('proxyStatus');
     if (proxyStatus) {
       const effective = pick(c, 'search.proxyURL');
@@ -2360,6 +2362,16 @@ function bind() {
       toast(t('toast.crossWsSaved', { state: crossWorkspace ? t('toast.crossWsOn') : t('toast.crossWsOff') }));
     } catch (err) {
       e.target.checked = !crossWorkspace;
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
+  $('taskWriteChk')?.addEventListener('change', async (e) => {
+    const allowWrite = e.target.checked;
+    try {
+      await api('/api/config/tasks', { method: 'PUT', body: { allowWrite } });
+      toast(t('toast.taskWriteSaved', { state: allowWrite ? t('toast.taskWriteOn') : t('toast.taskWriteOff') }));
+    } catch (err) {
+      e.target.checked = !allowWrite;
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });

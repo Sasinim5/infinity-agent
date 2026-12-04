@@ -153,7 +153,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - `providers` + `models.main` / `models.aux` — provider-agnostic models.
 - `search.*` — backend, fallback, proxy (`proxyURL`, `proxyAutoDetect`), pre-retrieval, timeouts.
 - `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
-- `tasks.*` — `maxConcurrent`, `allowWrite`, `autoVerify`.
+- `tasks.*` — `maxConcurrent`, `allowWrite` (Settings → General toggle; write-capable tasks also get MCP tools), `autoVerify`.
 - `mcp.servers` — MCP servers to connect (stdio `command` or HTTP `url`); their tools are exposed as `mcp__<server>__<tool>`. `enforceFor`/`enforceExtensions` claim workspaces so matching file writes must go through the server's tools while it is connected.
 - `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize).
 - `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), compaction controls.

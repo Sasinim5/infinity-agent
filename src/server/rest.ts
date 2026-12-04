@@ -999,6 +999,22 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["memory"] });
       return json({ crossWorkspace });
     }
+    if (path === "/api/config/tasks" && method === "PUT") {
+      const body = await readJsonBody(req);
+      if (typeof body?.allowWrite !== "boolean") {
+        return jsonError("allowWrite must be a boolean", 400);
+      }
+      const allowWrite = body.allowWrite;
+      // TaskService holds a reference to ctx.config.tasks — new task runs pick
+      // the value up when their registry is built.
+      ctx.config.tasks.allowWrite = allowWrite;
+      await patchConfigFile(ctx, (raw) => {
+        const tasks = ensureObject(raw, "tasks");
+        tasks.allowWrite = allowWrite;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["tasks"] });
+      return json({ allowWrite });
+    }
     if (path === "/api/config/search/test" && method === "POST") {
       const body = await readJsonBody(req);
       // Test the candidate proxy from the form when given, else the current one.

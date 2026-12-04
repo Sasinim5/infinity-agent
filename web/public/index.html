@@ -1545,6 +1545,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </label>
         <p class="st-note" data-i18n="settings.crossWsNote">Off (default): injected memories only come from the current workspace; user-scope facts stay global. On: all workspaces share one memory pool. Persists to config.json.</p>
 
+        <div class="st-label" data-i18n="settings.taskWrite">Background task file writes</div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="taskWriteChk"> <span data-i18n="settings.taskWriteLabel">Allow background tasks (sub-agents) to modify files</span>
+        </label>
+        <p class="st-note" data-i18n="settings.taskWriteNote">Off (default): tasks are read-only and get no MCP tools. On: tasks can edit files and use MCP tools; in MCP-enforced workspaces their writes are forced through the MCP server. Persists to config.json.</p>
+
         <div class="st-label" data-i18n="settings.configTitle">config.json (read-only view)</div>
         <div class="gen-list" id="genList"></div>
       </div>
