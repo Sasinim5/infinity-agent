@@ -1068,11 +1068,11 @@ function renderKeyPill() {
 }
 function toggleKeySel() {
   const pop = $('keySelPop');
-  const willOpen = pop.style.display === 'none';
-  document.querySelectorAll('.msel-pop').forEach((p) => { p.style.display = 'none'; p.classList.remove('open'); });
+  const willOpen = !pop.classList.contains('open');
+  document.querySelectorAll('.msel-pop').forEach((p) => { p.classList.remove('open'); });
   if (willOpen) {
     renderKeySelList();
-    pop.style.display = 'block';
+    pop.classList.add('open');
   }
 }
 function renderKeySelList() {
@@ -1092,7 +1092,7 @@ function renderKeySelList() {
     }).join('')}`).join('') || `<div style="padding:14px;text-align:center;color:var(--t-3);font-size:11px">${t('keys.empty')}</div>`;
 }
 async function pickKey(providerId, keyId) {
-  $('keySelPop').style.display = 'none';
+  $('keySelPop').classList.remove('open');
   try {
     const r = await api(`/api/providers/${providerId}/keys/${keyId}/activate`, { method: 'POST' });
     await loadKeys();
@@ -2093,7 +2093,7 @@ function bind() {
   document.addEventListener('click', (e) => {
     if ($('wsPop').classList.contains('open') && !$('wsPop').contains(e.target) && !$('wsBtn').contains(e.target)) closeWsPop();
     if ($('routeFixPop').classList.contains('open') && !$('routeFixPop').contains(e.target)) $('routeFixPop').classList.remove('open');
-    if (!e.target.closest('.msel')) document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open'));
+    if (!e.target.closest('.msel') && !e.target.closest('#keySelPop')) document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open'));
   });
   document.addEventListener('keydown', (e) => {
     const mod = e.metaKey || e.ctrlKey;
@@ -2102,6 +2102,7 @@ function bind() {
     if (e.key === 'Escape') {
       closePalette(); closeModelPicker(); closeSettings(); closeWsPop(); closeDirPicker();
       $('routeFixPop').classList.remove('open');
+      $('keySelPop').classList.remove('open');
     }
   });
 }
