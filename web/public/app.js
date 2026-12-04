@@ -122,11 +122,10 @@ function wsSend(obj) {
   return false;
 }
 function showConn(kind, text) {
-  const b = $('connBanner');
-  b.className = 'conn show ' + kind;
+  const p = $('connPill');
+  p.className = 'conn-pill ' + kind;
   $('connText').textContent = text;
 }
-function hideConn() { $('connBanner').className = 'conn'; }
 
 function connect() {
   showConn('warn', t('app.connecting'));
@@ -135,7 +134,7 @@ function connect() {
   ws = sock;
   // Guard every handler by socket identity so a stale socket's events never
   // schedule reconnects or dispatch into the current session.
-  sock.onopen = () => { if (ws !== sock) return; wsAlive = true; wsBackoff = 1000; lastFrameAt = Date.now(); showConn('ok', t('app.connected')); setTimeout(hideConn, 1200); };
+  sock.onopen = () => { if (ws !== sock) return; wsAlive = true; wsBackoff = 1000; lastFrameAt = Date.now(); showConn('ok', t('app.connected')); };
   sock.onmessage = (ev) => { if (ws !== sock) return; lastFrameAt = Date.now(); let msg; try { msg = JSON.parse(ev.data); } catch { return; } dispatch(msg); };
   sock.onclose = () => { if (ws !== sock) return; wsAlive = false; scheduleReconnect(); };
   sock.onerror = () => { try { sock.close(); } catch { } };
