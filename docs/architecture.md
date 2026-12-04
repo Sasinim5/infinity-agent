@@ -1367,3 +1367,22 @@ for await (const ev of ai.loop({ model: kimi.model("kimi-for-coding"), messages,
 **实施拆分（v1 最小闭环）**：①`kb_domains.build_state` 列（auto 创建 → suggested）；②REST `GET /api/kb/suggestions` + `POST …/:id/accept`（生成构建契约并 spawn_task）+ `POST …/:id/dismiss`；③KB 面板"建议领域"区（接受/忽略）。v1 只做"不确定 → 用户闸门"支；v2 加兴趣聚类信号与高置信自动启动支。
 
 **实施时按 plan-feature-v3 出正式计划（FEATURE_DESIGN 级）。**
+
+## 21. 桌面客户端：macOS + Windows 双平台（2026-12-04 立项，方向记录，暂未实施）
+
+**目标**：把 agent 从"启动器脚本 + 浏览器"升级为**桌面客户端**，同时支持 macOS 和 Windows——双击图标即用，不依赖终端。
+
+**现状基础**（已具备的条件）：
+- 服务器本身跨平台（Bun，零原生依赖）；Web UI 是纯静态页，天然可被任何 webview 承载。
+- 启动器已双平台：`web.bat`（Windows）/ `web.sh`（macOS/Linux），端口、配置引导、开浏览器逻辑一致。
+- 系统代理检测已跨平台（注册表 / `scutil` / 环境变量）。
+- 数据与密钥存储走 OS 用户目录（`%USERPROFILE%\.infinity-agent` / `~/.infinity-agent`），不随安装位置。
+
+**候选路线**（实施前再拍板）：
+1. **Tauri 壳**：Rust + 系统 webview（WebView2/WKWebView），包体小、内存低，符合"无重依赖"原则；代价是引入 Rust 工具链与 Bun sidecar 打包（把 `bun run src/server/index.ts` 作为 sidecar 进程随壳启动）。
+2. **Electron 壳**：与 JS 栈同构、生态成熟，打包分发省事；代价是包体大（~150MB+）且与"轻量自托管"定位有张力。
+3. **极简路线**：不打壳，先做**系统托盘 + 开机自启**（Windows 计划任务 / macOS LaunchAgent），浏览器仍是 UI——成本最低，可先验证"脱离终端"这一核心诉求。
+
+**无论哪条路线都要解决的点**：内嵌服务器生命周期管理（壳启动→拉起 Bun 服务→就绪后显示 UI→退出时回收）；端口冲突策略（现启动器的杀端口逻辑不能直接进桌面端，需改为自动选空闲端口）；单实例锁；自动更新通道；macOS 公证/签名与 Windows 代码签名（分发前置条件）。
+
+**定位约束**：桌面端是**同一 agent 的壳**，不是第二套实现——server/Web 协议（`docs/web/PROTOCOL.md`）保持唯一契约，壳只做进程管理与窗口承载。优先级排在当前订阅/keys/代理体系稳定之后。

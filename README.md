@@ -75,7 +75,7 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
 
 ## Status
 
-Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won — see the M0 validation report).
+Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won — see the M0 validation report). Next on the roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI (architecture.md §21).
 
 ---
 
