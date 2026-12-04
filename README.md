@@ -70,6 +70,7 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
 | `docs/web/PROTOCOL.md` | Web REST/WS protocol contract |
 | `docs/M0_ROUTING_VALIDATION_2026-12-03.md` | Routing prototype validation report (why auto-routing is off by default) |
 | `docs/AB_VERIFY_LOOP_2026-12-04.md` | A/B evidence for the task verify → revise loop |
+| `docs/LCB_BENCHMARK_2026-12-04.md` | LiveCodeBench 30-problem run: 28/30 (99.6% test cases) with failure-mode analysis |
 | `docs/TEST_LOG_*.md` | Production test/fix logs |
 | `docs/FUNCTION_INDEX.md` | Function index + change log |
 
