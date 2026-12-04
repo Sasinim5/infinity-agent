@@ -107,7 +107,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - On startup each server is connected in the background (`initialize` → `tools/list`); its tools appear to the model as `mcp__<server>__<tool>` and follow the same approval policy as built-in tools (`tools.autoApprove`).
 - The topbar shows an **MCP pill** next to the memory chips: green when every server is connected, amber with a per-server list (status, tool count, error, one-click reconnect) when anything is off. Servers that fail never block startup or other servers.
 - **MCP-first enforcement** (program-driven, not model discretion): a server may claim workspaces via `enforceFor` (cwd prefixes) and optionally `enforceExtensions`. While that server is connected, `edit_file`/`write_file` on matching files are hard-rejected with a pointer to the server's tools, and shell commands that reference a gated extension together with a write indicator (`>`, `Set-Content`, `write_bytes`, `copy`, …) are blocked too — direct file edits become the automatic fallback only when the MCP server is unavailable. (Shell gating is best-effort pattern matching, not a sandbox; read-only shell usage stays free.)
-- Tools only (resources/prompts not yet); MCP tools are not exposed to background sub-agents.
+- Tools only (resources/prompts not yet). **Sub-agents**: write-capable tasks (`tasks.allowWrite=true`) get MCP tools (auto-approved there, same as edit_file/shell) with enforcement gates active — in enforced workspaces a sub-agent's writes must go through MCP; read-only tasks stay sealed (MCP side effects can't be classified).
 
 ### Web search and grounding
 - Tools: `web_search` and `web_fetch`.

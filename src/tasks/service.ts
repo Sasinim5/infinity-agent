@@ -5,6 +5,7 @@ import type { AgentStore } from "../store/db";
 import type { ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
+import type { McpManager } from "../mcp/manager";
 import { ToolRegistry } from "../tools";
 import { buildMainContext } from "../context/builder";
 import { topicTitleFromMessage } from "../topics/topics";
@@ -75,6 +76,7 @@ export class TaskService {
   private readonly searchConfig: SearchConfig;
   private readonly readOnlyPaths: string[];
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
+  private readonly mcpManager?: McpManager;
   /** Optional host hook (Web): notified on task state transitions. */
   onTaskEvent?: (event: {
     sessionId: string;
@@ -113,6 +115,8 @@ export class TaskService {
     searchConfig: SearchConfig;
     readOnlyPaths?: string[];
     onTaskDoneNotice: (sessionId: string, line: string) => void;
+    /** MCP tools join write-capable task registries (with enforcement gates). */
+    mcpManager?: McpManager;
   }) {
     this.store = input.store;
     this.model = input.model;
@@ -125,6 +129,7 @@ export class TaskService {
     this.searchConfig = input.searchConfig;
     this.readOnlyPaths = input.readOnlyPaths ?? [];
     this.onTaskDoneNotice = input.onTaskDoneNotice;
+    this.mcpManager = input.mcpManager;
   }
 
   setModel(model: ModelPort): void {
@@ -394,6 +399,11 @@ export class TaskService {
       kbService: taskKbService,
       denyPermissionPrompts: true,
       allowedTools,
+      // MCP tools join write-capable tasks only: read-only tasks keep their
+      // guarantee airtight (MCP tool side effects can't be classified). In
+      // enforced workspaces the write gates then route all writes via MCP.
+      mcpManager: this.config.allowWrite ? this.mcpManager : undefined,
+      autoApproveMcp: this.config.allowWrite,
       onWebPageFetched: (url, text) => taskKbService.onWebPageFetched(url, text),
       confirm: async () => "no",
     });

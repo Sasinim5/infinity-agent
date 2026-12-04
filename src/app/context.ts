@@ -435,6 +435,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     });
   };
 
+  const mcpManager = new McpManager(config.mcp.servers, config.search.proxyURL);
+
   const taskService = new TaskService({
     store,
     model,
@@ -446,13 +448,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     maxOutputChars: config.tools.maxOutputChars,
     searchConfig: config.search,
     readOnlyPaths: config.tools.readOnlyPaths,
+    mcpManager,
     onTaskDoneNotice: (_sessionId, line) => {
       process.stdout.write(`\n${line}\n`);
     },
   });
   taskService.start();
-
-  const mcpManager = new McpManager(config.mcp.servers, config.search.proxyURL);
 
   // Assigned before return; closures below only run after createAppContext resolves.
   let ctx!: AppContext;

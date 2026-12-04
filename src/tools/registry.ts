@@ -72,6 +72,9 @@ export interface ToolRegistryOptions {
   denyPermissionPrompts?: boolean;
   /** MCP servers: their tools are registered as mcp__<server>__<tool>. */
   mcpManager?: McpManager;
+  /** Treat mcp__* tools as auto-approved (used by write-capable task registries,
+      where edit_file/shell are auto-approved already). */
+  autoApproveMcp?: boolean;
   webAllowPrivateUrls?: boolean;
   onWebWarning?: (message: string) => void;
   onSnapshotFile?: (input: {
@@ -255,6 +258,7 @@ export class ToolRegistry {
   private readonly allowedTools: Set<string> | null;
   private readonly denyPermissionPrompts: boolean;
   private readonly mcpManager?: McpManager;
+  private readonly autoApproveMcp: boolean;
   private readonly mcpToolNames = new Set<string>();
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
   private readonly webClient: WebClient;
@@ -280,6 +284,7 @@ export class ToolRegistry {
       : null;
     this.denyPermissionPrompts = options.denyPermissionPrompts === true;
     this.mcpManager = options.mcpManager;
+    this.autoApproveMcp = options.autoApproveMcp === true;
     this.onSnapshotFile = options.onSnapshotFile;
     this.webClient = new WebClient({
       config: options.search,
@@ -375,7 +380,13 @@ export class ToolRegistry {
    */
   approvalBadge(toolName: string, args: JsonRecord): "auto" | "always" | "once" {
     const tool = this.tools.get(toolName);
-    if (!tool || !tool.requiresPermission || this.approveAll || this.autoApproved.has(toolName)) {
+    if (
+      !tool ||
+      !tool.requiresPermission ||
+      this.approveAll ||
+      this.autoApproved.has(toolName) ||
+      (this.autoApproveMcp && toolName.startsWith("mcp__"))
+    ) {
       return "auto";
     }
     if (this.sessionApproved.has(approvalKey(toolName, args))) {
@@ -435,7 +446,13 @@ export class ToolRegistry {
         isError: true,
       };
     }
-    if (this.allowedTools && !this.allowedTools.has(request.name)) {
+    if (
+      this.allowedTools &&
+      !this.allowedTools.has(request.name) &&
+      // Task whitelists govern built-in tools; MCP tool availability is already
+      // governed by the manager (connected servers only) and the approval path.
+      !(this.mcpManager && request.name.startsWith("mcp__"))
+    ) {
       const output = `tool disabled in this context: ${request.name}`;
       onTrace?.({
         name: request.name,
@@ -558,6 +575,7 @@ export class ToolRegistry {
       tool.requiresPermission &&
       !this.approveAll &&
       !this.autoApproved.has(request.name) &&
+      !(this.autoApproveMcp && request.name.startsWith("mcp__")) &&
       !this.sessionApproved.has(sessionKey)
     ) {
       if (this.denyPermissionPrompts) {
