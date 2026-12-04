@@ -607,6 +607,9 @@ export class SessionRuntime {
         tokenEstimate: estimateTokens(input),
       });
       store.attachMessageToRouteDecision(decisionId, userMessageId);
+      // Name default-titled topics from the very first user message instead of
+      // waiting for the (possibly long) first reply to finish.
+      topicService.scheduleTopicCardUpdate(topic.id);
       const userRememberIntent = memoryService.hasRememberPhrase(input);
       registry.setTurnContext({
         sessionId: session.id,

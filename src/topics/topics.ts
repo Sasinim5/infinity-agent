@@ -157,28 +157,38 @@ export class TopicService {
     );
   }
 
+  private readonly cardRunning = new Set<string>();
+
   scheduleTopicCardUpdate(topicId: string): void {
     if (!this.model || !this.model.available) {
       return;
     }
+    if (this.cardRunning.has(topicId)) {
+      return;
+    }
     const messageCount = this.store.countTopicMessages(topicId);
     // Sparse milestones cover evolving titles; additionally, a topic still
-    // carrying the default title retries every exchange until it gets a real
-    // name (one-shot gates used to strand topics whose aux call failed).
+    // carrying the default title retries on EVERY message (including the very
+    // first user message, before the reply lands) until it gets a real name.
     const topic = this.store.getTopic(topicId);
     const isDefaultTitle = topic?.title === "New topic";
     const shouldUpdate =
       messageCount === 2 ||
       messageCount === 6 ||
       (messageCount >= 10 && messageCount % 10 === 0) ||
-      (isDefaultTitle && messageCount >= 2 && messageCount % 2 === 0);
+      (isDefaultTitle && messageCount >= 1);
     if (!shouldUpdate) {
       return;
     }
-    void this.generateTopicCard(topicId).catch((error) => {
-      const message = error instanceof Error ? error.message : String(error);
-      this.showWarnings?.(`[warn] topic card update failed: ${message}`);
-    });
+    this.cardRunning.add(topicId);
+    void this.generateTopicCard(topicId)
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.showWarnings?.(`[warn] topic card update failed: ${message}`);
+      })
+      .finally(() => {
+        this.cardRunning.delete(topicId);
+      });
   }
 
   consumeCompactionNotice(topicId: string): number {
@@ -279,7 +289,7 @@ export class TopicService {
       return;
     }
     const messages = this.store.getTopicMessages(topicId, 8).reverse();
-    if (messages.length < 2) {
+    if (messages.length < 1) {
       return;
     }
 
