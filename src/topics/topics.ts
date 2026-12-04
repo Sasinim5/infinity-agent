@@ -162,10 +162,16 @@ export class TopicService {
       return;
     }
     const messageCount = this.store.countTopicMessages(topicId);
+    // Sparse milestones cover evolving titles; additionally, a topic still
+    // carrying the default title retries every exchange until it gets a real
+    // name (one-shot gates used to strand topics whose aux call failed).
+    const topic = this.store.getTopic(topicId);
+    const isDefaultTitle = topic?.title === "New topic";
     const shouldUpdate =
       messageCount === 2 ||
       messageCount === 6 ||
-      (messageCount >= 10 && messageCount % 10 === 0);
+      (messageCount >= 10 && messageCount % 10 === 0) ||
+      (isDefaultTitle && messageCount >= 2 && messageCount % 2 === 0);
     if (!shouldUpdate) {
       return;
     }
