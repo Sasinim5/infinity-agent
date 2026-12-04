@@ -32,6 +32,9 @@ function truncate(text: string, max: number): string {
   return text.length <= max ? text : text.slice(0, max);
 }
 
+// Default (non-allowWrite) task toolset: filesystem/web reads plus the KB
+// tool chain so knowledge-build tasks can actually execute their contract
+// (outline/expand/ingest only write into the KB, never the filesystem).
 const READ_ONLY_TOOL_SET = [
   "read_file",
   "list_dir",
@@ -42,6 +45,9 @@ const READ_ONLY_TOOL_SET = [
   "memory_search",
   "kb_search",
   "kb_read",
+  "kb_outline",
+  "kb_expand",
+  "kb_ingest",
 ];
 
 // Distilled from plan-feature-v3's Execution Boundary Contract + Executor
