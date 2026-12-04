@@ -400,6 +400,15 @@ export class ToolRegistry {
           },
         };
       }
+      if (enforcement?.extensions && name === "shell") {
+        return {
+          ...tool.schema,
+          function: {
+            ...tool.schema.function,
+            description: `${tool.schema.function.description ?? ""} [NOTE: shell commands that write ${enforcement.extensions.join("/")} files are blocked in this workspace while MCP server "${enforcement.server}" is connected — use ${mcpServerPrefix(enforcement.server)}* tools for those files]`,
+          },
+        };
+      }
       return tool.schema;
     });
   }
@@ -508,6 +517,38 @@ export class ToolRegistry {
           durationMs: Date.now() - started,
           isError: true,
         };
+      }
+    }
+
+    // Same enforcement for shell: block commands that reference a gated
+    // extension AND contain a write indicator. Best-effort (arbitrary code is
+    // undecidable) — the message also tells the model not to circumvent.
+    if (request.name === "shell") {
+      const command = typeof parsedArgs.command === "string" ? parsedArgs.command : "";
+      const enforcement = this.mcpManager?.enforcementFor(this.cwd) ?? null;
+      if (command && enforcement?.extensions) {
+        const lower = command.toLowerCase();
+        const mentionsGatedExt = enforcement.extensions.some((ext) => lower.includes(ext));
+        const WRITE_INDICATORS =
+          /(>{1,2}\s*\S|set-content|out-file|add-content|write_text|write_bytes|writefile|\btee\b|\bcopy\b|\bcp\b|\bmove\b|\bmv\b|rename-item|remove-item|\bdel\b|\brm\b|open\([^)]*["'][wa]\+?["']|fs\.write|\.write\()/i;
+        if (mentionsGatedExt && WRITE_INDICATORS.test(command)) {
+          const output =
+            `this shell command looks like a write to ${enforcement.extensions.join("/")} files, which are managed by MCP server "${enforcement.server}" while it is connected — ` +
+            `use its tools instead (${mcpServerPrefix(enforcement.server)}*); do not try to bypass this via shell. ` +
+            `Read-only shell usage remains allowed.`;
+          onTrace?.({
+            name: request.name,
+            summary: "blocked: MCP-first enforcement (shell write)",
+            ok: false,
+            chars: output.length,
+          });
+          return {
+            ok: false,
+            output,
+            durationMs: Date.now() - started,
+            isError: true,
+          };
+        }
       }
     }
 
