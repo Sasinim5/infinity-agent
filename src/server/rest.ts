@@ -546,6 +546,9 @@ export async function handleRest(
         await ctx.credentials.addKey("github-copilot", result.oauthToken, "GitHub OAuth");
         copilotFlows.delete(flowId);
         hub.broadcast({ type: "config.changed", keys: ["keys"] });
+        void ctx.refreshCopilotModels("login").then(() => {
+          hub.broadcast({ type: "config.changed", keys: ["models"] });
+        });
         return json({ status: "done", keys: ctx.credentials.listKeys("github-copilot") });
       }
       if (result.status !== "pending") {

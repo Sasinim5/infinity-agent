@@ -10,6 +10,8 @@ export interface ModelCapabilityConfig {
   contextWindow?: number;
   maxOutput?: number;
   reasoning?: boolean;
+  /** API endpoints the model is served on (e.g. ["/chat/completions", "/responses"]). */
+  endpoints?: string[];
 }
 
 export interface ProviderDefinition {

@@ -106,6 +106,7 @@ export function createModel(
         model: selected.model,
         proxyURL: runtime?.proxyURL ?? null,
         temperature: selected.temperature,
+        endpoints: modelMeta?.endpoints,
       }),
       providerName,
       modelId: selected.model,

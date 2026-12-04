@@ -78,7 +78,7 @@ function truncateText(value: string, max = 800): string {
   return `${value.slice(0, max)}...`;
 }
 
-async function readErrorBody(resp: Response): Promise<string> {
+export async function readErrorBody(resp: Response): Promise<string> {
   try {
     return truncateText(await resp.text());
   } catch {
@@ -86,7 +86,7 @@ async function readErrorBody(resp: Response): Promise<string> {
   }
 }
 
-function parseSSEChunk(raw: string): string[] {
+export function parseSSEChunk(raw: string): string[] {
   const lines = raw.split(/\r?\n/);
   const dataLines: string[] = [];
   for (const line of lines) {
@@ -101,7 +101,7 @@ function parseSSEChunk(raw: string): string[] {
   return [dataLines.join("\n")];
 }
 
-function findSSEBoundary(buffer: string): { index: number; width: number } | null {
+export function findSSEBoundary(buffer: string): { index: number; width: number } | null {
   const lf = buffer.indexOf("\n\n");
   const crlf = buffer.indexOf("\r\n\r\n");
   if (lf < 0 && crlf < 0) {

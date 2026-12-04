@@ -20,6 +20,13 @@ import {
   refreshCatalogCache,
   type CatalogSnapshot,
 } from "../model/catalog";
+import {
+  fetchCopilotModels,
+  isCopilotModelsCacheStale,
+  loadCopilotModelsCacheSync,
+  saveCopilotModelsCache,
+  type CopilotModelsCache,
+} from "../model/copilot";
 import { Router } from "../router/router";
 import { openStore, type SessionRow, type TopicRow } from "../store/db";
 import { detectSystemProxy } from "../util/sysproxy";
@@ -71,13 +78,15 @@ export interface ResolvedProviderState extends RuntimeProviderConfig {
   local: boolean;
   configuredModelIds: string[];
   catalogModelIds: string[];
+  /** Live per-subscription model list (GitHub Copilot); replaces preset/catalog when non-empty. */
+  subscriptionModelIds: string[];
 }
 
 function mergeModelMetadata(
-  primary: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }>,
-  fallback: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }>,
-): Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }> {
-  const out: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean }> = {};
+  primary: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }>,
+  fallback: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }>,
+): Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }> {
+  const out: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }> = {};
   const ids = new Set([...Object.keys(fallback), ...Object.keys(primary)]);
   for (const id of ids) {
     const p = primary[id] ?? {};
@@ -87,6 +96,7 @@ function mergeModelMetadata(
       contextWindow: p.contextWindow ?? f.contextWindow,
       maxOutput: p.maxOutput ?? f.maxOutput,
       reasoning: p.reasoning ?? f.reasoning,
+      endpoints: p.endpoints ?? f.endpoints,
     };
   }
   return out;
@@ -95,6 +105,7 @@ function mergeModelMetadata(
 function buildProviderState(
   config: AgentConfig,
   catalog: CatalogSnapshot | null,
+  copilotCache: CopilotModelsCache | null,
 ): Record<string, ResolvedProviderState> {
   const providerIds = new Set<string>([
     ...Object.keys(config.providers),
@@ -106,7 +117,7 @@ function buildProviderState(
     const configured = config.providers[id];
     const catalogProvider = catalog?.providers[id];
     const preset = getProviderPreset(id);
-    const base =
+    let base =
       configured ??
       (catalogProvider
         ? {
@@ -120,11 +131,39 @@ function buildProviderState(
     if (!base) {
       continue;
     }
+    // GitHub Copilot: the preset type (session-token exchange) must win over the
+    // generic catalog entry, and the live API base comes from the token exchange.
+    if (id === "github-copilot" && !configured) {
+      base = {
+        ...base,
+        type: preset?.type ?? base.type,
+        baseURL: copilotCache?.apiBaseURL || base.baseURL,
+      };
+    }
     const catalogModels = catalogProvider?.models ?? {};
-    const mergedModels = mergeModelMetadata(base.models ?? {}, catalogModels);
+    let mergedModels = mergeModelMetadata(base.models ?? {}, catalogModels);
+    const subscriptionModelIds =
+      id === "github-copilot" && copilotCache ? copilotCache.models.map((m) => m.id) : [];
+    if (copilotCache && subscriptionModelIds.length > 0 && id === "github-copilot") {
+      const subscriptionMeta: Record<
+        string,
+        { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }
+      > = {};
+      for (const m of copilotCache.models) {
+        subscriptionMeta[m.id] = {
+          name: m.name,
+          contextWindow: m.contextWindow,
+          maxOutput: m.maxOutput,
+          reasoning: m.reasoning,
+          endpoints: m.endpoints,
+        };
+      }
+      mergedModels = mergeModelMetadata(subscriptionMeta, mergedModels);
+    }
     const modelIds = new Set<string>([
       ...Object.keys(mergedModels),
       ...getPresetModelSuggestions(id),
+      ...subscriptionModelIds,
     ]);
     for (const modelId of modelIds) {
       if (!mergedModels[modelId]) {
@@ -146,6 +185,7 @@ function buildProviderState(
       local: id === "ollama",
       configuredModelIds: Object.keys(configured?.models ?? {}),
       catalogModelIds: Object.keys(catalogProvider?.models ?? {}),
+      subscriptionModelIds,
     };
   }
   return providers;
@@ -168,13 +208,20 @@ function listModelOptionsImpl(
       continue;
     }
     const includeCatalogModels = provider.configured || hasUsableKey || provider.local;
-    const modelIds = new Set<string>([
-      ...provider.configuredModelIds,
-      ...getPresetModelSuggestions(provider.id),
-    ]);
-    if (includeCatalogModels) {
-      for (const modelId of provider.catalogModelIds) {
+    const modelIds = new Set<string>(provider.configuredModelIds);
+    if (provider.subscriptionModelIds.length > 0) {
+      // Live per-subscription list replaces the static preset/catalog sources.
+      for (const modelId of provider.subscriptionModelIds) {
         modelIds.add(modelId);
+      }
+    } else {
+      for (const modelId of getPresetModelSuggestions(provider.id)) {
+        modelIds.add(modelId);
+      }
+      if (includeCatalogModels) {
+        for (const modelId of provider.catalogModelIds) {
+          modelIds.add(modelId);
+        }
       }
     }
     const keyStatus: "ok" | "missing" | "none" = provider.local
@@ -259,6 +306,7 @@ export interface AppContext {
   };
   rebuildMainModel(): string | null;
   refreshCatalog(forced: boolean): Promise<string>;
+  refreshCopilotModels(trigger?: "login" | "startup" | "manual"): Promise<string>;
   listModelOptions(filter?: string): { options: ModelOption[]; hiddenCount: number };
   loginProvider(providerId: string): Promise<string>;
   logoutProvider(providerId: string): Promise<string>;
@@ -283,7 +331,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
   const credentials = await CredentialStore.load();
   let catalogSnapshot: CatalogSnapshot | null =
     config.catalog.enabled ? loadCatalogCacheSync(dataDirAbs) : null;
-  let providerState = buildProviderState(config, catalogSnapshot);
+  let copilotModelsCache = loadCopilotModelsCacheSync(dataDirAbs);
+  let providerState = buildProviderState(config, catalogSnapshot, copilotModelsCache);
 
   const modelRuntime: ModelRuntimeContext = {
     resolveProvider: (providerName) => providerState[providerName] ?? null,
@@ -464,7 +513,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     try {
       const result = await refreshCatalogCache(dataDirAbs);
       catalogSnapshot = result.snapshot;
-      providerState = buildProviderState(config, catalogSnapshot);
+      providerState = buildProviderState(config, catalogSnapshot, copilotModelsCache);
       const rebuildError = rebuildMainModel();
       if (rebuildError) {
         return `Catalog refreshed (${result.stats.providers} providers, ${result.stats.models} models). Current model unchanged: ${rebuildError}`;
@@ -483,6 +532,43 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
 
   if (config.catalog.enabled && isCatalogStale(catalogSnapshot, config.catalog.ttlHours)) {
     void refreshCatalog(false);
+  }
+
+  const refreshCopilotModels = async (
+    trigger: "login" | "startup" | "manual" = "manual",
+  ): Promise<string> => {
+    const provider = providerState["github-copilot"];
+    const oauthToken = credentials.resolveApiKey(
+      "github-copilot",
+      provider?.apiKeyEnv ?? "",
+      provider?.catalogApiKeyEnvs ?? [],
+    ).apiKey;
+    if (!oauthToken) {
+      return "GitHub Copilot is not connected.";
+    }
+    try {
+      const cache = await fetchCopilotModels(oauthToken, config.search.proxyURL);
+      await saveCopilotModelsCache(dataDirAbs, cache);
+      copilotModelsCache = cache;
+      providerState = buildProviderState(config, catalogSnapshot, copilotModelsCache);
+      const rebuildError = rebuildMainModel();
+      if (rebuildError) {
+        return `Copilot models refreshed (${cache.models.length}). Current model unchanged: ${rebuildError}`;
+      }
+      return `Copilot models refreshed (${cache.models.length}).`;
+    } catch (error) {
+      await logger.log("warning", {
+        subsystem: "copilot",
+        action: `${trigger}_refresh`,
+        message: "Failed to refresh Copilot model list; keeping existing list.",
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return "Copilot model refresh failed; keeping existing list.";
+    }
+  };
+
+  if (isCopilotModelsCacheStale(copilotModelsCache) && credentials.getSaved("github-copilot")) {
+    void refreshCopilotModels("startup");
   }
 
   ctx = {
@@ -526,6 +612,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     providerKeyStatus,
     rebuildMainModel,
     refreshCatalog,
+    refreshCopilotModels,
     listModelOptions: (filter) =>
       listModelOptionsImpl(providerState, credentials, ctx.currentMainModel, filter),
     loginProvider: async (providerId) => {
