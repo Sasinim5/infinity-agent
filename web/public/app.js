@@ -199,12 +199,14 @@ function dispatch(msg) {
     case 'topics.changed': return onTopicsChanged(msg.sessionId);
     case 'sessions.changed': return refreshSessions();
     case 'memory.changed':
-      if (msg.sessionId === state.currentSessionId && currentPane() === 'memory') loadMemory();
+      // Always reload (cheap local call) so the tab badge stays fresh even
+      // when the pane is not open.
+      if (msg.sessionId === state.currentSessionId) loadMemory();
       return;
     case 'config.changed': return onConfigChanged(msg.keys || []);
     case 'task.event': return onTaskEvent(msg);
     case 'kb.changed':
-      if (msg.sessionId === state.currentSessionId && currentPane() === 'kb') { loadKb(); }
+      if (msg.sessionId === state.currentSessionId) { loadKb(); }
       return;
     case 'task.tool.start': return onTaskToolStart(msg);
     case 'task.tool.end': return onTaskToolEnd(msg);
@@ -246,7 +248,7 @@ async function onHello(msg) {
   renderWsSwitcher();
   renderApprovalDock();
   await refreshSessions();           // also loads topics for current session
-  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks()]);
+  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb()]);
   if (state.currentSessionId) await selectTopic(state.viewTopic[state.currentSessionId] || mostRecentTopicId(), { forceHistory: true });
   else renderStreamEmpty(t('empty.noSessions'));
   updateComposerState();
