@@ -1053,15 +1053,18 @@ function currentProviderKeys() {
 function renderKeyPill() {
   const pill = $('keyPill');
   if (!pill) return;
-  const keys = currentProviderKeys();
-  if (keys.length === 0) {
+  const allGroups = (state.keysData || []).filter((p) => (p.keys || []).length > 0);
+  if (allGroups.length === 0) {
     pill.style.display = 'none';
     return;
   }
-  const active = keys.find((k) => k.active) ?? keys[0];
+  const keys = currentProviderKeys();
+  const active = keys.find((k) => k.active);
   pill.style.display = '';
-  $('keyPillName').textContent = active.label;
-  pill.title = `${t('topbar.switchKey')} — ${active.label}${active.lastModel ? ` (${active.lastModel})` : ''}`;
+  $('keyPillName').textContent = active ? active.label : t('keys.pickSubscription');
+  pill.title = active
+    ? `${t('topbar.switchKey')} — ${active.label}${active.lastModel ? ` (${active.lastModel})` : ''}`
+    : t('topbar.switchKey');
 }
 function toggleKeySel() {
   const pop = $('keySelPop');
@@ -1073,23 +1076,31 @@ function toggleKeySel() {
   }
 }
 function renderKeySelList() {
-  const keys = currentProviderKeys();
-  $('keySelList').innerHTML = keys.map((k) => `<div class="mp-model ${k.active ? 'current' : ''}" onclick="pickKey('${k.id}')">
-    <span class="check">${k.active ? '✓' : ''}</span>
-    <span class="m-id">${esc(k.label)}<span class="m-spec">${esc(k.lastModel || t('keys.noModel'))}</span></span>
-    <span class="m-info">${esc(k.masked)}</span>
-  </div>`).join('') || `<div style="padding:14px;text-align:center;color:var(--t-3);font-size:11px">${t('keys.empty')}</div>`;
+  // Global subscription switcher: every key across all providers, each with
+  // the model last used with it. Click = activate key + restore its model.
+  const groups = (state.keysData || []).filter((p) => (p.keys || []).length > 0);
+  const currentPid = currentProviderId();
+  $('keySelList').innerHTML = groups.map((p) => `
+    <div class="mp-pname" style="padding:7px 9px 3px">${esc(p.provider)}</div>
+    ${p.keys.map((k) => {
+      const isCurrent = p.provider === currentPid && k.active;
+      return `<div class="mp-model ${isCurrent ? 'current' : ''}" onclick="pickKey('${p.provider}','${k.id}')">
+        <span class="check">${isCurrent ? '✓' : ''}</span>
+        <span class="m-id">${esc(k.label)}<span class="m-spec">${esc(k.lastModel || t('keys.noModel'))}</span></span>
+        <span class="m-info">${esc(k.masked)}</span>
+      </div>`;
+    }).join('')}`).join('') || `<div style="padding:14px;text-align:center;color:var(--t-3);font-size:11px">${t('keys.empty')}</div>`;
 }
-async function pickKey(keyId) {
+async function pickKey(providerId, keyId) {
   $('keySelPop').style.display = 'none';
-  const pid = currentProviderId();
   try {
-    const r = await api(`/api/providers/${pid}/keys/${keyId}/activate`, { method: 'POST' });
+    const r = await api(`/api/providers/${providerId}/keys/${keyId}/activate`, { method: 'POST' });
     await loadKeys();
     await loadModelsData();
     await loadConfigModels();
     renderKeyPill();
-    toast(r.model ? t('keys.switchedWithModel', { key: esc(r.active?.label ?? ''), model: esc(r.model) }) : t('keys.switched', { key: esc(r.active?.label ?? '') }));
+    const label = (r.keys || []).find((k) => k.id === keyId)?.label ?? '';
+    toast(r.model ? t('keys.switchedWithModel', { key: esc(label), model: esc(r.model) }) : t('keys.switched', { key: esc(label) }));
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
 async function rotateKey() {

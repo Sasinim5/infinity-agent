@@ -7,6 +7,7 @@ import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
+import { getPresetModelSuggestions } from "../model/presets";
 import type { Hub } from "./hub";
 
 /** In-flight GitHub Copilot device flows (flowId -> state). */
@@ -584,10 +585,18 @@ export async function handleRest(
       if (ctx.mainSelection.provider === providerId) {
         ctx.rebuildMainModel();
       }
+      // Subscription switch semantics: restore the key's last-used model, or
+      // fall back to the provider's default model when it has none yet.
       let modelSwitched: string | null = null;
       const lastModel = ctx.credentials.getKeyLastModel(providerId, keyId);
-      if (lastModel && lastModel !== ctx.currentMainModel) {
-        const result = ctx.switchMainModel(lastModel);
+      const target =
+        lastModel ??
+        (ctx.mainSelection.provider !== providerId
+          ? (getPresetModelSuggestions(providerId)[0] ?? null)
+          : null);
+      if (target && target !== ctx.currentMainModel) {
+        const spec = target.includes("/") ? target : `${providerId}/${target}`;
+        const result = ctx.switchMainModel(spec);
         if (!result.startsWith("Model switch failed")) {
           modelSwitched = ctx.currentMainModel;
         }
