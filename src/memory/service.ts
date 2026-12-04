@@ -290,7 +290,7 @@ export class MemoryService {
     const shouldConfirmFromRemember =
       input.userRememberIntent &&
       !input.disallowAutoConfirm &&
-      (input.type === "preference" || input.type === "correction");
+      (input.type === "preference" || input.type === "correction" || input.type === "fact");
     const status: FactStatus =
       input.type === "decision" ? "proposed" : shouldConfirmFromRemember ? "confirmed" : "proposed";
     const relatedFiles = (input.relatedFiles ?? []).map((file) => redactSecrets(file));
@@ -762,7 +762,10 @@ export class MemoryService {
       (item) =>
         item.kind === "fact" &&
         item.status === "confirmed" &&
-        (item.type === "decision" || item.type === "preference" || item.type === "correction"),
+        (item.type === "decision" ||
+          item.type === "preference" ||
+          item.type === "correction" ||
+          item.type === "fact"),
     );
 
     const injectedLines = items.map((item) => {
