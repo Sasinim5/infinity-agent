@@ -61,23 +61,9 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
         SQLite: messages/chunks/facts/topics/tasks/kb_*  +  JSONL logs
 ```
 
-## Documentation
-
-| Doc | Content |
-|---|---|
-| `docs/architecture.md` | Full design (v0.5 direction + numbered design decisions §14–§20) |
-| `docs/HANDOFF.md` | Module map + prioritized test checklist (P0–P7) |
-| `docs/web/PROTOCOL.md` | Web REST/WS protocol contract |
-| `docs/M0_ROUTING_VALIDATION_2026-12-03.md` | Routing prototype validation report (why auto-routing is off by default) |
-| `docs/AB_VERIFY_LOOP_2026-12-04.md` | A/B evidence for the task verify → revise loop |
-| `docs/LCB_BENCHMARK_2026-12-04.md` | LiveCodeBench 30-problem run: 28/30 (99.6% test cases) with failure-mode analysis |
-| `docs/AGENT_FAILURE_MODES_2026-12-04.md` | Deep dive: web-archaeology budget burn & shared-assumption blind spot (mechanism-level root causes) |
-| `docs/TEST_LOG_*.md` | Production test/fix logs |
-| `docs/FUNCTION_INDEX.md` | Function index + change log |
-
 ## Status
 
-Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won — see the M0 validation report). Next on the roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI (architecture.md §21).
+Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Next on the roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI.
 
 ---
 
@@ -168,7 +154,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 
 See `config.providers.example.json` for provider preset examples.
 
-### Manual validation flow (design doc 12.6)
+### Manual validation flow
 1. Prepare 2-3 topics (unrelated / overlapping wording / same domain) with canary facts.
 2. Interleave within one session every 1-2 turns for 20-30 turns.
 3. Check each turn for canary leakage, implicit cross-topic assumptions, and positive-control carry-over correctness.
