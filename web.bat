@@ -15,7 +15,7 @@ if not exist "config.json" if exist "config.example.json" (
   echo Created config.json from config.example.json with default settings.
 )
 
-if "%IA_PORT%"=="" set "IA_PORT=3000"
+if "%IA_PORT%"=="" set "IA_PORT=8788"
 
 set "PORT_IN_USE="
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:":%IA_PORT% .*LISTENING"') do (

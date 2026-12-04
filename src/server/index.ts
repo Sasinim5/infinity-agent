@@ -115,7 +115,7 @@ async function main(): Promise<void> {
   };
 
   const publicDir = resolve(ctx.startupCwd, "web/public");
-  const port = Number(process.env.IA_PORT) || ctx.config.web.port || 3000;
+  const port = Number(process.env.IA_PORT) || ctx.config.web.port || 8788;
 
   const server = Bun.serve<WsData>({
     hostname: "127.0.0.1",

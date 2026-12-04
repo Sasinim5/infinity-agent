@@ -84,7 +84,7 @@
     "readOnlyPaths": [],
     "autoApprove": ["*"]
   },
-  "web": { "allowPrivateUrls": false, "port": 3000 },
+  "web": { "allowPrivateUrls": false, "port": 8788 },
   "catalog": {
     "enabled": true,
     "ttlHours": 24

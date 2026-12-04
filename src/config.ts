@@ -222,7 +222,7 @@ const defaults: AgentConfig = {
   },
   web: {
     allowPrivateUrls: false,
-    port: 3000,
+    port: 8788,
   },
   rules: {
     enabled: true,
