@@ -1060,6 +1060,34 @@ export async function handleRest(
         modelsAuto: ctx.config.tasks.modelsAuto,
       });
     }
+    if (path === "/api/config/agent" && method === "PUT") {
+      const body = await readJsonBody(req);
+      const streakWarn =
+        typeof body?.streakWarn === "number" && body.streakWarn >= 2
+          ? Math.floor(body.streakWarn)
+          : undefined;
+      const streakBlock =
+        typeof body?.streakBlock === "number" && body.streakBlock >= 3
+          ? Math.floor(body.streakBlock)
+          : undefined;
+      if (streakWarn === undefined && streakBlock === undefined) {
+        return jsonError("streakWarn (>=2) and/or streakBlock (>=3) required", 400);
+      }
+      const nextWarn = streakWarn ?? ctx.config.agent.streakWarn;
+      const nextBlock = streakBlock ?? ctx.config.agent.streakBlock;
+      if (nextBlock <= nextWarn) {
+        return jsonError("streakBlock must be greater than streakWarn", 400);
+      }
+      ctx.config.agent.streakWarn = nextWarn;
+      ctx.config.agent.streakBlock = nextBlock;
+      await patchConfigFile(ctx, (raw) => {
+        const agent = ensureObject(raw, "agent");
+        agent.streakWarn = nextWarn;
+        agent.streakBlock = nextBlock;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["agent"] });
+      return json({ streakWarn: nextWarn, streakBlock: nextBlock });
+    }
     if (path === "/api/config/search/test" && method === "POST") {
       const body = await readJsonBody(req);
       // Test the candidate proxy from the form when given, else the current one.

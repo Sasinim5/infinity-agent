@@ -156,7 +156,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
 - `tasks.*` — `maxConcurrent`, `allowWrite` (Settings → General toggle; write-capable tasks also get MCP tools), `autoVerify`, `models` (sub-agent model list, Settings → Models).
 - `mcp.servers` — MCP servers to connect (stdio `command` or HTTP `url`); their tools are exposed as `mcp__<server>__<tool>`. `enforceFor`/`enforceExtensions` claim workspaces so matching file writes must go through the server's tools while it is connected.
-- `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize).
+- `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize). `agent.streakWarn` / `agent.streakBlock` (Settings → General, default 3/5) — per-tool consecutive-failure breaker: a change-strategy warning is injected at the warn threshold, further calls to that tool are refused for the rest of the turn at the block threshold, and the failure pattern is auto-saved as a confirmed project-scope memory so future turns avoid the loop.
 - `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), compaction controls.
 - `tools.*` — `maxOutputChars`, `allowOutsideCwd`, `readOnlyPaths` (read-only whitelist outside cwd), `autoApprove`.
 - `rules.*`, `catalog.*`, `persona.*`, `language.*`, `router.mode` (`"off"` default / `"auto"`).

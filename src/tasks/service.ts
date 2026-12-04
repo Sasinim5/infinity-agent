@@ -74,6 +74,8 @@ export class TaskService {
   private readonly memoryService: MemoryService;
   private readonly resolveKbService: (sessionId: string) => KbService;
   private readonly agentMaxSteps: number;
+  private readonly streakWarn: number;
+  private readonly streakBlock: number;
   private readonly showReasoning: boolean;
   private readonly maxOutputChars: number;
   private readonly searchConfig: SearchConfig;
@@ -118,6 +120,8 @@ export class TaskService {
     memoryService: MemoryService;
     resolveKbService: (sessionId: string) => KbService;
     agentMaxSteps: number;
+    streakWarn?: number;
+    streakBlock?: number;
     showReasoning: boolean;
     maxOutputChars: number;
     searchConfig: SearchConfig;
@@ -139,6 +143,8 @@ export class TaskService {
     this.memoryService = input.memoryService;
     this.resolveKbService = input.resolveKbService;
     this.agentMaxSteps = input.agentMaxSteps;
+    this.streakWarn = input.streakWarn ?? 3;
+    this.streakBlock = input.streakBlock ?? 5;
     this.showReasoning = input.showReasoning;
     this.maxOutputChars = input.maxOutputChars;
     this.searchConfig = input.searchConfig;
@@ -471,6 +477,27 @@ export class TaskService {
         tools,
         baseMessages: context.messages,
         maxSteps: this.agentMaxSteps,
+        streakWarn: this.streakWarn,
+        streakBlock: this.streakBlock,
+        onStreakTrip: ({ toolName, failures, lastError }) => {
+          try {
+            this.memoryService.saveFact({
+              type: "correction",
+              content:
+                `Tool "${toolName}" failed ${failures} times consecutively in this workspace ` +
+                `(last error: ${lastError}). When this error pattern appears, do not retry the ` +
+                `same approach — switch tools/arguments or route around the blocker.`,
+              topicId: topic.id,
+              sessionCwd: taskCwd,
+              scope: "project",
+              source: "agent_saved",
+              autoConfirm: true,
+              evidence: `failure-streak breaker trip in task #${task.id} (tool ${toolName})`,
+            });
+          } catch {
+            // memory write failures never break the task
+          }
+        },
         signal: controller.signal,
         showReasoning: this.showReasoning,
         onContent: (text) => {

@@ -1569,6 +1569,15 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </label>
         <p class="st-note" data-i18n="settings.taskWriteNote">Off (default): tasks are read-only and get no MCP tools. On: tasks can edit files and use MCP tools; in MCP-enforced workspaces their writes are forced through the MCP server. Persists to config.json.</p>
 
+        <div class="st-label" data-i18n="settings.streak">Tool failure streak breaker</div>
+        <div style="display:flex;gap:8px;align-items:center;font-size:12px">
+          <span data-i18n="settings.streakWarn">warn at</span>
+          <input type="number" id="streakWarnInput" min="2" max="20" style="width:64px;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:4px 6px">
+          <span data-i18n="settings.streakBlock">block at</span>
+          <input type="number" id="streakBlockInput" min="3" max="40" style="width:64px;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:4px 6px">
+        </div>
+        <p class="st-note" data-i18n="settings.streakNote">Per tool, per turn: consecutive failures inject a change-strategy warning at the first threshold and block further calls at the second; the failure pattern is saved to memory (project scope, confirmed) so future turns avoid it. Persists to config.json.</p>
+
         <div class="st-label" data-i18n="settings.configTitle">config.json (read-only view)</div>
         <div class="gen-list" id="genList"></div>
       </div>

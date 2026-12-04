@@ -636,6 +636,29 @@ export class SessionRuntime {
           tools: registry,
           baseMessages: context.messages,
           maxSteps: config.agent.maxSteps,
+          streakWarn: config.agent.streakWarn,
+          streakBlock: config.agent.streakBlock,
+          onStreakTrip: ({ toolName, failures, lastError }) => {
+            // Persist the failure pattern as a confirmed project-scope fact so
+            // future turns retrieve it and avoid re-entering the same loop.
+            try {
+              memoryService.saveFact({
+                type: "correction",
+                content:
+                  `Tool "${toolName}" failed ${failures} times consecutively in this workspace ` +
+                  `(last error: ${lastError}). When this error pattern appears, do not retry the ` +
+                  `same approach — switch tools/arguments or route around the blocker.`,
+                topicId: topic.id,
+                sessionCwd: session.cwd,
+                scope: "project",
+                source: "agent_saved",
+                autoConfirm: true,
+                evidence: `failure-streak breaker trip (tool ${toolName})`,
+              });
+            } catch {
+              // memory write failures never break the turn
+            }
+          },
           signal: streamingAbort.signal,
           showReasoning: config.showReasoning,
           onContent: (text) => {

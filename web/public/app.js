@@ -2086,6 +2086,10 @@ async function loadConfig() {
     if (taskWriteChk && document.activeElement !== taskWriteChk) taskWriteChk.checked = pick(c, 'tasks.allowWrite') === true;
     const subModelAutoChk = $('subModelAutoChk');
     if (subModelAutoChk && document.activeElement !== subModelAutoChk) subModelAutoChk.checked = pick(c, 'tasks.modelsAuto') === true;
+    const streakWarnInput = $('streakWarnInput');
+    if (streakWarnInput && document.activeElement !== streakWarnInput) streakWarnInput.value = pick(c, 'agent.streakWarn') ?? 3;
+    const streakBlockInput = $('streakBlockInput');
+    if (streakBlockInput && document.activeElement !== streakBlockInput) streakBlockInput.value = pick(c, 'agent.streakBlock') ?? 5;
     const proxyStatus = $('proxyStatus');
     if (proxyStatus) {
       const effective = pick(c, 'search.proxyURL');
@@ -2430,6 +2434,21 @@ function bind() {
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });
+  const saveStreak = async () => {
+    const streakWarn = parseInt($('streakWarnInput').value, 10);
+    const streakBlock = parseInt($('streakBlockInput').value, 10);
+    try {
+      const r = await api('/api/config/agent', { method: 'PUT', body: { streakWarn, streakBlock } });
+      $('streakWarnInput').value = r.streakWarn;
+      $('streakBlockInput').value = r.streakBlock;
+      toast(t('toast.streakSaved', { warn: r.streakWarn, block: r.streakBlock }));
+    } catch (err) {
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+      loadConfig();
+    }
+  };
+  $('streakWarnInput')?.addEventListener('change', saveStreak);
+  $('streakBlockInput')?.addEventListener('change', saveStreak);
   $('subModelAutoChk')?.addEventListener('change', async (e) => {
     const modelsAuto = e.target.checked;
     try {

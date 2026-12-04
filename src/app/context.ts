@@ -629,6 +629,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     memoryService,
     resolveKbService,
     agentMaxSteps: config.agent.maxSteps,
+    streakWarn: config.agent.streakWarn,
+    streakBlock: config.agent.streakBlock,
     showReasoning: config.showReasoning,
     maxOutputChars: config.tools.maxOutputChars,
     searchConfig: config.search,

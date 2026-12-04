@@ -44,6 +44,9 @@ export interface ContextConfig {
 
 export interface AgentRuntimeConfig {
   maxSteps: number;
+  /** Per-tool consecutive-failure streak breaker (per turn): warn at N, block at M. */
+  streakWarn: number;
+  streakBlock: number;
 }
 
 export interface MemoryCompactionConfig {
@@ -225,6 +228,8 @@ const defaults: AgentConfig = {
   },
   agent: {
     maxSteps: 25,
+    streakWarn: 3,
+    streakBlock: 5,
   },
   memory: {
     injectTokenBudget: 4000,
@@ -551,6 +556,15 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof agentInput.maxSteps === "number" && agentInput.maxSteps > 0
           ? Math.floor(agentInput.maxSteps)
           : defaults.agent.maxSteps,
+      streakWarn:
+        typeof agentInput.streakWarn === "number" && agentInput.streakWarn >= 2
+          ? Math.floor(agentInput.streakWarn)
+          : defaults.agent.streakWarn,
+      streakBlock:
+        typeof agentInput.streakBlock === "number" &&
+        agentInput.streakBlock > Math.max(2, typeof agentInput.streakWarn === "number" ? agentInput.streakWarn : defaults.agent.streakWarn)
+          ? Math.floor(agentInput.streakBlock)
+          : defaults.agent.streakBlock,
     },
     memory: {
       injectTokenBudget:

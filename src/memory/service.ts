@@ -56,6 +56,9 @@ export interface MemorySaveInput {
   supersedesId?: number;
   userRememberIntent?: boolean;
   disallowAutoConfirm?: boolean;
+  /** Program-verified facts (e.g. streak-breaker failure records) skip the
+      proposed state — they are observations, not model claims. */
+  autoConfirm?: boolean;
   evidence?: string;
 }
 
@@ -292,7 +295,11 @@ export class MemoryService {
       !input.disallowAutoConfirm &&
       (input.type === "preference" || input.type === "correction" || input.type === "fact");
     const status: FactStatus =
-      input.type === "decision" ? "proposed" : shouldConfirmFromRemember ? "confirmed" : "proposed";
+      input.type === "decision"
+        ? "proposed"
+        : input.autoConfirm || shouldConfirmFromRemember
+          ? "confirmed"
+          : "proposed";
     const relatedFiles = (input.relatedFiles ?? []).map((file) => redactSecrets(file));
     const evidence = redactSecrets(input.evidence ?? "");
     const createdAt = nowIso();

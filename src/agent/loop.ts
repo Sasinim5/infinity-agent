@@ -21,6 +21,15 @@ export interface AgentLoopOptions {
   tools: ToolRegistry;
   baseMessages: ChatMessage[];
   maxSteps: number;
+  /** Consecutive-failure streak breaker per tool (per turn): at `streakWarn`
+      failures a change-strategy notice is appended to the tool result; at
+      `streakBlock` further calls to that tool are refused for the rest of the
+      turn. Defaults 3 / 5. */
+  streakWarn?: number;
+  streakBlock?: number;
+  /** Fired once per tool per turn when the streak reaches streakBlock — the
+      host persists a failure-pattern memory so future turns avoid the loop. */
+  onStreakTrip?: (input: { toolName: string; failures: number; lastError: string }) => void;
   signal?: AbortSignal;
   showReasoning: boolean;
   onContent: (text: string) => void;
@@ -65,6 +74,10 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   let toolCallCount = 0;
   let finishedSteps = 0;
   const seenToolErrors = new Set<string>();
+  // Failure-streak breaker: per-tool consecutive failures this turn (success resets).
+  const streakWarn = Math.max(2, options.streakWarn ?? 3);
+  const streakBlock = Math.max(streakWarn + 1, options.streakBlock ?? 5);
+  const failStreak = new Map<string, number>();
 
   for (let step = 1; step <= options.maxSteps; step += 1) {
     throwIfAborted(options.signal);
@@ -149,22 +162,58 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         name: call.function.name,
         argumentsText: call.function.arguments,
       });
-      const result = await options.tools.run(
-        {
-          id: call.id,
-          name: call.function.name,
-          arguments: call.function.arguments,
-        },
-        (trace) => {
-          const outcome = trace.ok ? "ok" : "error";
-          options.onToolTrace(
-            `  [tool] ${trace.name} ${trace.summary} (${outcome}, ${(
-              trace.chars / 1000
-            ).toFixed(1)}k chars)`,
-          );
-        },
-      );
+      const priorFails = failStreak.get(call.function.name) ?? 0;
+      let result: Awaited<ReturnType<ToolRegistry["run"]>>;
+      if (priorFails >= streakBlock) {
+        result = {
+          ok: false,
+          output:
+            `blocked by the failure-streak breaker: "${call.function.name}" already failed ${priorFails} times this turn. ` +
+            `Further calls to it are disabled for this turn — work around it with other tools, or conclude and report the blocker.`,
+          durationMs: 0,
+          isError: true,
+        };
+        options.onToolTrace(`  [tool] ${call.function.name} blocked (failure streak ${priorFails})`);
+      } else {
+        result = await options.tools.run(
+          {
+            id: call.id,
+            name: call.function.name,
+            arguments: call.function.arguments,
+          },
+          (trace) => {
+            const outcome = trace.ok ? "ok" : "error";
+            options.onToolTrace(
+              `  [tool] ${trace.name} ${trace.summary} (${outcome}, ${(
+                trace.chars / 1000
+              ).toFixed(1)}k chars)`,
+            );
+          },
+        );
+      }
       let output = result.output;
+      let lastErrorLine = "";
+      if (!result.ok) {
+        const streak = priorFails + 1;
+        failStreak.set(call.function.name, streak);
+        lastErrorLine = (result.output.split(/\r?\n/)[0] ?? "").slice(0, 140);
+        if (streak === streakWarn) {
+          output += `\n\n[System] "${call.function.name}" has failed ${streak} times in a row this turn. Do NOT retry the same approach — switch tools, change the arguments materially, or explain the blocker in your final answer.`;
+        } else if (streak === streakBlock) {
+          output += `\n\n[System] "${call.function.name}" reached the failure-streak limit (${streakBlock}); further calls to it are blocked for this turn.`;
+          try {
+            options.onStreakTrip?.({
+              toolName: call.function.name,
+              failures: streak,
+              lastError: lastErrorLine,
+            });
+          } catch {
+            // memory write failures never break the loop
+          }
+        }
+      } else {
+        failStreak.delete(call.function.name);
+      }
       if (options.enrichToolError) {
         const key = `${call.function.name}\n${output.split(/\r?\n/)[0] ?? ""}`;
         if (!seenToolErrors.has(key)) {
