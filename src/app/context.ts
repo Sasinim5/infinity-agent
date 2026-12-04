@@ -637,6 +637,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     readOnlyPaths: config.tools.readOnlyPaths,
     mcpManager,
     resolveTaskModel,
+    refineTaskTitle: (topicId, taskPrompt, result) =>
+      topicService.refineTaskTitle(topicId, taskPrompt, result),
     onTaskDoneNotice: (_sessionId, line) => {
       process.stdout.write(`\n${line}\n`);
     },

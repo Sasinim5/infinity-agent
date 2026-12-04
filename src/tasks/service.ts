@@ -82,6 +82,7 @@ export class TaskService {
   private readonly readOnlyPaths: string[];
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
   private readonly mcpManager?: McpManager;
+  private readonly refineTaskTitle?: (topicId: string, taskPrompt: string, result: string) => void;
   private readonly resolveTaskModel: (spec: string | null) => {
     model: ModelPort;
     name: string;
@@ -129,6 +130,8 @@ export class TaskService {
     onTaskDoneNotice: (sessionId: string, line: string) => void;
     /** MCP tools join write-capable task registries (with enforcement gates). */
     mcpManager?: McpManager;
+    /** Re-title a task's topic from the completed result (fire-and-forget). */
+    refineTaskTitle?: (topicId: string, taskPrompt: string, result: string) => void;
     /** Resolve the model for a task run: honors the task's requested spec
         against config.tasks.models, falls back to the main model. */
     resolveTaskModel: (spec: string | null) => {
@@ -151,6 +154,7 @@ export class TaskService {
     this.readOnlyPaths = input.readOnlyPaths ?? [];
     this.onTaskDoneNotice = input.onTaskDoneNotice;
     this.mcpManager = input.mcpManager;
+    this.refineTaskTitle = input.refineTaskTitle;
     this.resolveTaskModel = input.resolveTaskModel;
   }
 
@@ -585,6 +589,8 @@ export class TaskService {
       assistantText: resultText,
       cwd: taskCwd,
     });
+    // Replace the contract-truncation topic title with a result-based one.
+    this.refineTaskTitle?.(topic.id, task.prompt, resultText);
     this.store.db
       .query("UPDATE tasks SET status = 'pending_review', result = ?1, updated_at = ?2 WHERE id = ?3")
       .run(resultText, nowIso(), task.id);

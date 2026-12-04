@@ -197,6 +197,91 @@ export class TopicService {
     return count;
   }
 
+  /** Task topics start as contract truncations ("SYSTEM CONTRACT: ..."); once
+      the task produces a result, re-title from what was actually done. */
+  refineTaskTitle(topicId: string, taskPrompt: string, result: string): void {
+    if (!this.model || !this.model.available) {
+      return;
+    }
+    if (this.cardRunning.has(topicId)) {
+      return;
+    }
+    const topic = this.store.getTopic(topicId);
+    if (!topic || parseTopicCard(topic).titleLocked) {
+      return;
+    }
+    this.cardRunning.add(topicId);
+    void this.generateTaskTitle(topicId, taskPrompt, result)
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.showWarnings?.(`[warn] task title failed: ${message}`);
+      })
+      .finally(() => {
+        this.cardRunning.delete(topicId);
+      });
+  }
+
+  private async generateTaskTitle(
+    topicId: string,
+    taskPrompt: string,
+    result: string,
+  ): Promise<void> {
+    const contractIdx = taskPrompt.indexOf("Task contract:");
+    const taskText = (
+      contractIdx >= 0 ? taskPrompt.slice(contractIdx + "Task contract:".length) : taskPrompt
+    )
+      .trim()
+      .slice(0, 600);
+    const prompt = `Summarize this completed background task as a short title.
+Output JSON only:
+{"title":"short title <= 10 words","summary":"one-line summary <= 30 words"}
+
+Task:
+${taskText}
+
+Result (excerpt):
+${result.slice(0, 800)}`;
+    const res = await this.model!.complete([{ role: "user", content: prompt }]);
+    const jsonText = extractFirstJsonObject(res.text);
+    if (!jsonText) {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      return;
+    }
+    const title =
+      typeof (parsed as Record<string, unknown>).title === "string"
+        ? (parsed as Record<string, string>).title.trim()
+        : "";
+    const summary =
+      typeof (parsed as Record<string, unknown>).summary === "string"
+        ? (parsed as Record<string, string>).summary
+        : "";
+    if (!title) {
+      return;
+    }
+    const latest = this.store.getTopic(topicId);
+    if (!latest) {
+      return;
+    }
+    const latestCard = parseTopicCard(latest);
+    if (latestCard.titleLocked) {
+      return;
+    }
+    this.store.renameTopic(latest.id, title);
+    this.store.updateTopicCard(latest.id, {
+      title,
+      summary: summary || latestCard.summary,
+      titleLocked: false,
+    });
+  }
+
   maybeStartBackgroundCompaction(topicId: string): void {
     if (!this.memoryConfig.compaction.enabled) {
       return;
