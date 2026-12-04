@@ -29,7 +29,12 @@ async function serveStatic(publicDir: string, pathname: string): Promise<Respons
   }
   const ext = absolute.slice(absolute.lastIndexOf(".")).toLowerCase();
   return new Response(file, {
-    headers: { "content-type": CONTENT_TYPES[ext] ?? "application/octet-stream" },
+    headers: {
+      "content-type": CONTENT_TYPES[ext] ?? "application/octet-stream",
+      // Always revalidate: prevents stale app.js/i18n.js after upgrades
+      // (local server — re-download cost is negligible).
+      "cache-control": "no-cache",
+    },
   });
 }
 
