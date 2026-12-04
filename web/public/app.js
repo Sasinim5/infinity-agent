@@ -51,15 +51,42 @@ function toastAction(html, actionLabel, onAction) {
   toastActionTimer = setTimeout(() => el.classList.remove('show'), 8000);
 }
 
+/* Auth token: URL ?token= (launch link) → localStorage; gates /api/* + WS. */
+const authToken = (() => {
+  try {
+    const u = new URL(location.href);
+    const fromUrl = u.searchParams.get('token');
+    if (fromUrl) {
+      localStorage.setItem('ia.token', fromUrl);
+      u.searchParams.delete('token');
+      history.replaceState(null, '', u.pathname + (u.searchParams.toString() ? '?' + u.searchParams.toString() : ''));
+      return fromUrl;
+    }
+    return localStorage.getItem('ia.token') || '';
+  } catch { return ''; }
+})();
+function showTokenGate(invalid) {
+  const g = $('tokenGate');
+  if (!g) return;
+  g.style.display = 'flex';
+  $('tokenError').style.display = invalid ? '' : 'none';
+  setTimeout(() => $('tokenInput')?.focus(), 50);
+}
+
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET' };
+  init.headers = { authorization: `Bearer ${authToken}` };
   if (opts.body !== undefined) {
-    init.headers = { 'content-type': 'application/json' };
+    init.headers['content-type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
   const res = await fetch(path, init);
   let data = null;
   try { data = await res.json(); } catch { /* empty body */ }
+  if (res.status === 401) {
+    showTokenGate(!!authToken);
+    throw new Error('unauthorized');
+  }
   if (!res.ok) {
     const msg = (data && data.error) || `HTTP ${res.status}`;
     throw new Error(msg);
@@ -127,7 +154,7 @@ setInterval(() => {
 }, 15000);
 
 function wsUrl() {
-  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?token=' + encodeURIComponent(authToken);
 }
 function wsSend(obj) {
   if (ws && ws.readyState === 1) { ws.send(JSON.stringify(obj)); return true; }
@@ -2482,6 +2509,15 @@ function bind() {
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });
+  $('tokenSubmit')?.addEventListener('click', () => {
+    const value = $('tokenInput').value.trim();
+    if (!value) return;
+    try { localStorage.setItem('ia.token', value); } catch { }
+    location.reload();
+  });
+  $('tokenInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('tokenSubmit')?.click();
+  });
   const saveStreak = async () => {
     const streakWarn = parseInt($('streakWarnInput').value, 10);
     const streakBlock = parseInt($('streakBlockInput').value, 10);
@@ -2567,4 +2603,8 @@ renderTopics();
 renderStreamEmpty(t('app.connecting'));
 renderRouterSeg();
 updateComposerState();
+// Auth probe: REST calls only happen after WS hello, so a tokenless/bad-token
+// client would otherwise sit on a reconnecting socket without ever seeing the
+// gate. One cheap probe surfaces 401 immediately.
+api('/api/config').catch(() => { /* 401 handler shows the gate */ });
 connect();

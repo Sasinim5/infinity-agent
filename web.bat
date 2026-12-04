@@ -27,11 +27,9 @@ if defined PORT_IN_USE timeout /t 1 /nobreak >nul
 
 echo.
 echo   Infinity Agent Web UI
-echo   http://127.0.0.1:%IA_PORT%
+echo   (the server opens your browser with an auth token automatically)
 echo   Press Ctrl+C to stop.
 echo.
-
-start "" "http://127.0.0.1:%IA_PORT%"
 
 bun run src/server/index.ts %*
 set "code=%ERRORLEVEL%"

@@ -30,16 +30,9 @@ fi
 
 echo ""
 echo "  Infinity Agent Web UI"
-echo "  http://127.0.0.1:$IA_PORT"
+echo "  (the server opens your browser with an auth token automatically)"
 echo "  Press Ctrl+C to stop."
 echo ""
-
-URL="http://127.0.0.1:$IA_PORT"
-if command -v open >/dev/null 2>&1; then
-  open "$URL" >/dev/null 2>&1 || true        # macOS
-elif command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$URL" >/dev/null 2>&1 || true    # Linux desktop
-fi
 
 # exec so Ctrl+C goes straight to the server.
 exec bun run src/server/index.ts "$@"

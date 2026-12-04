@@ -1625,5 +1625,17 @@ details.args-fold>summary:hover{color:var(--t-1)}
 
 <script src="i18n.js"></script>
 <script src="app.js"></script>
+  <div id="tokenGate" style="display:none;position:fixed;inset:0;background:var(--bg-0);z-index:200;align-items:center;justify-content:center">
+    <div style="display:flex;flex-direction:column;gap:12px;align-items:center;max-width:420px;padding:24px">
+      <div style="font-size:16px;font-weight:600" data-i18n="auth.title">Authentication required</div>
+      <div style="font-size:12px;color:var(--t-3);text-align:center" data-i18n="auth.hint">Paste the token printed in the server console (also stored in data/server-token)</div>
+      <div style="display:flex;gap:6px;width:100%">
+        <input id="tokenInput" type="password" placeholder="token" autocomplete="off"
+               style="flex:1;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:13px;padding:8px 10px;font-family:var(--mono)">
+        <button class="mini-btn primary" id="tokenSubmit" data-i18n="auth.submit">Connect</button>
+      </div>
+      <div id="tokenError" style="color:var(--red);font-size:11px;display:none" data-i18n="auth.invalid">Invalid token — check the server console for the current one</div>
+    </div>
+  </div>
 </body>
 </html>

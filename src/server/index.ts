@@ -1,9 +1,81 @@
 import { join, normalize, resolve, sep } from "node:path";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { createAppContext } from "../app/context";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
 import { handleRest } from "./rest";
 import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot, tryAutoTaskVerifyTurn } from "./ws";
+
+/**
+ * Local-server auth (Jupyter-style): a random token gates the WS upgrade and
+ * every /api/* call. The browser gets it via the launch URL (?token=...);
+ * malicious web pages can't read the token file, so they can't connect.
+ */
+async function loadOrCreateToken(dataDirAbs: string): Promise<{ token: string; path: string }> {
+  const tokenPath = join(dataDirAbs, "server-token");
+  try {
+    const existing = (await readFile(tokenPath, "utf8")).trim();
+    if (existing.length >= 32) {
+      return { token: existing, path: tokenPath };
+    }
+  } catch {
+    // missing/unreadable → create
+  }
+  const token = randomBytes(24).toString("hex");
+  await mkdir(dataDirAbs, { recursive: true });
+  await writeFile(tokenPath, `${token}\n`, "utf8");
+  try {
+    await chmod(tokenPath, 0o600);
+  } catch {
+    // best effort on Windows (ACL inheritance already restricts to the user)
+  }
+  return { token, path: tokenPath };
+}
+
+function tokenOk(provided: string | null, expected: string): boolean {
+  if (!provided) {
+    return false;
+  }
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function originOk(origin: string | null, port: number): boolean {
+  // Non-browser clients (curl/CLI) send no Origin — token is their gate.
+  if (!origin) {
+    return true;
+  }
+  return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
+}
+
+function unauthorized(json: boolean): Response {
+  return json
+    ? new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })
+    : new Response("unauthorized", { status: 401 });
+}
+
+function openBrowser(url: string): void {
+  if (process.env.IA_NO_BROWSER === "1") {
+    return;
+  }
+  try {
+    const child =
+      process.platform === "win32"
+        ? spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", detached: true, windowsHide: true })
+        : process.platform === "darwin"
+          ? spawn("open", [url], { stdio: "ignore", detached: true })
+          : spawn("xdg-open", [url], { stdio: "ignore", detached: true });
+    child.unref();
+  } catch {
+    // best effort — the URL is printed to the console anyway
+  }
+}
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -116,6 +188,7 @@ async function main(): Promise<void> {
 
   const publicDir = resolve(ctx.startupCwd, "web/public");
   const port = Number(process.env.IA_PORT) || ctx.config.web.port || 8788;
+  const { token: authToken, path: tokenPath } = await loadOrCreateToken(ctx.dataDirAbs);
 
   ctx.mcpManager.setOnChange(() => {
     hub.broadcast({ type: "mcp.changed" });
@@ -127,10 +200,27 @@ async function main(): Promise<void> {
     async fetch(req, serverRef) {
       const url = new URL(req.url);
       if (url.pathname === "/ws") {
+        // WS gate: browsers can't set headers on upgrade → token via query param.
+        if (
+          !tokenOk(url.searchParams.get("token"), authToken) ||
+          !originOk(req.headers.get("origin"), port)
+        ) {
+          return unauthorized(false);
+        }
         if (serverRef.upgrade(req, { data: { id: 0 } })) {
           return undefined;
         }
         return new Response("websocket upgrade failed", { status: 400 });
+      }
+      if (url.pathname.startsWith("/api/")) {
+        const header = req.headers.get("authorization");
+        const bearer = header?.startsWith("Bearer ") ? header.slice(7) : null;
+        if (
+          !tokenOk(bearer ?? url.searchParams.get("token"), authToken) ||
+          !originOk(req.headers.get("origin"), port)
+        ) {
+          return unauthorized(true);
+        }
       }
       const apiResponse = await handleRest(ctx, hub, req, url);
       if (apiResponse) {
@@ -164,9 +254,14 @@ async function main(): Promise<void> {
     },
   });
 
+  const launchUrl = `http://127.0.0.1:${server.port}/?token=${authToken}`;
   process.stdout.write(
-    `Infinity Agent web server: http://127.0.0.1:${server.port} (ws: /ws)\n`,
+    `Infinity Agent web server: http://127.0.0.1:${server.port} (ws: /ws)\n` +
+      `Auth token: ${authToken}\n` +
+      `Open: ${launchUrl}\n` +
+      `(token persisted at ${tokenPath}; delete it to rotate)\n`,
   );
+  openBrowser(launchUrl);
 
   // App-level keepalive: Bun.serve drops idle WS connections (~120s default);
   // a JSON ping every 30s keeps frames flowing and drives the client watchdog.
