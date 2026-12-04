@@ -72,7 +72,7 @@ export function parseTopicTodos(topic: TopicRow): TopicTodoItem[] {
     if (!Array.isArray(parsed)) {
       return [];
     }
-    return parsed
+    const items = parsed
       .filter(
         (item): item is { content: string; status: TopicTodoStatus } =>
           typeof item === "object" &&
@@ -87,6 +87,13 @@ export function parseTopicTodos(topic: TopicRow): TopicTodoItem[] {
         status: item.status,
       }))
       .filter((item) => item.content.length > 0);
+    // A fully-completed list is a finished round: treat it as empty for all
+    // read paths (panel, injection, todo_read), including lists written
+    // before the write-side auto-clear existed.
+    if (items.length > 0 && items.every((item) => item.status === "done")) {
+      return [];
+    }
+    return items;
   } catch {
     return [];
   }
