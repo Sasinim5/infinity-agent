@@ -1036,6 +1036,11 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 
 /* todo add row */
 .todo-add{display:flex;gap:6px;margin-top:4px}
+/* activity section (background tasks, subagents, …) inside Todos pane */
+.activity-section{
+  border-top:1px solid var(--line);margin-top:6px;padding-top:12px;
+  display:flex;flex-direction:column;gap:10px;
+}
 .todo-add input{
   flex:1;height:27px;padding:0 9px;font-size:12px;background:var(--bg-inset);
   border:1px solid var(--line);border-radius:7px;color:var(--t-1);
@@ -1245,15 +1250,32 @@ details.args-fold>summary:hover{color:var(--t-1)}
     <!-- ================= RIGHT: INSPECTOR ================= -->
     <aside class="inspector" id="inspector">
       <div class="insp-tabs">
-        <button class="insp-tab on" data-pane="memory"><span data-i18n="insp.memory">Memory</span> <span class="n" id="cntMemory"></span></button>
+        <button class="insp-tab on" data-pane="todos"><span data-i18n="insp.todos">Todos</span> <span class="n" id="cntTodos"></span><span class="n" id="cntTasks" style="color:var(--route);display:none"></span></button>
+        <button class="insp-tab" data-pane="memory"><span data-i18n="insp.memory">Memory</span> <span class="n" id="cntMemory"></span></button>
         <button class="insp-tab" data-pane="kb"><span data-i18n="insp.kb">KB</span> <span class="n" id="cntKb"></span></button>
-        <button class="insp-tab" data-pane="todos"><span data-i18n="insp.todos">Todos</span> <span class="n" id="cntTodos"></span></button>
-        <button class="insp-tab" data-pane="tasks"><span data-i18n="insp.tasks">Tasks</span> <span class="n" id="cntTasks"></span></button>
         <button class="insp-tab" data-pane="rules"><span data-i18n="insp.rules">Rules</span></button>
       </div>
       <div class="insp-body">
 
-        <div class="insp-pane on" data-pane="memory">
+        <div class="insp-pane on" data-pane="todos">
+          <div class="sec-title"><span><span data-i18n="todo.topic">Topic:</span> <span id="todoTopic">—</span></span> <span class="act">/todo</span></div>
+          <div class="progress"><i id="todoProgress" style="width:0%"></i></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--t-3);margin-top:-6px" id="todoProgressText"></div>
+          <div id="todoList"></div>
+          <div class="todo-add">
+            <input id="todoAddInput" placeholder="Add a todo…" data-i18n-ph="todo.addPh">
+            <button class="mini-btn" id="todoAddBtn" data-i18n="todo.add">Add</button>
+          </div>
+
+          <!-- activity section: background tasks now, subagents etc. later -->
+          <div class="activity-section" id="activitySection">
+            <div class="sec-title"><span data-i18n="tasks.title">Background tasks</span> <span class="act" id="taskNewAct">＋ /task</span></div>
+            <div id="taskList" style="display:flex;flex-direction:column;gap:8px"></div>
+            <div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono)" data-i18n="tasks.empty2">Tasks are created from the CLI or /task ([P2] in web).</div>
+          </div>
+        </div>
+
+        <div class="insp-pane" data-pane="memory">
           <div class="stat-row">
             <div class="stat"><div class="v" id="memStatFacts">–</div><div class="l" data-i18n="mem.facts">facts</div></div>
             <div class="stat"><div class="v" style="color:var(--amber)" id="memStatProposed">–</div><div class="l" data-i18n="mem.proposed">proposed</div></div>
@@ -1275,23 +1297,6 @@ details.args-fold>summary:hover{color:var(--t-1)}
           </div>
           <div id="kbTree" style="display:flex;flex-direction:column;gap:8px"></div>
           <div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono)" data-i18n="kb.nodeP2">Node browsing &amp; write ops coming soon ([P2])</div>
-        </div>
-
-        <div class="insp-pane" data-pane="todos">
-          <div class="sec-title"><span><span data-i18n="todo.topic">Topic:</span> <span id="todoTopic">—</span></span> <span class="act">/todo</span></div>
-          <div class="progress"><i id="todoProgress" style="width:0%"></i></div>
-          <div style="font-family:var(--mono);font-size:10px;color:var(--t-3);margin-top:-6px" id="todoProgressText"></div>
-          <div id="todoList"></div>
-          <div class="todo-add">
-            <input id="todoAddInput" placeholder="Add a todo…" data-i18n-ph="todo.addPh">
-            <button class="mini-btn" id="todoAddBtn" data-i18n="todo.add">Add</button>
-          </div>
-        </div>
-
-        <div class="insp-pane" data-pane="tasks">
-          <div class="sec-title"><span data-i18n="tasks.title">Background tasks</span> <span class="act" id="taskNewAct">＋ /task</span></div>
-          <div id="taskList" style="display:flex;flex-direction:column;gap:8px"></div>
-          <div style="font-size:10.5px;color:var(--t-3);font-family:var(--mono)" data-i18n="tasks.empty2">Tasks are created from the CLI or /task ([P2] in web).</div>
         </div>
 
         <div class="insp-pane" data-pane="rules">

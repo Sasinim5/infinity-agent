@@ -360,7 +360,7 @@ function renderDir() {
       </div>`).join('')
     : `<div class="empty">${t('dp.empty')}</div>`;
   const sel = $('dpList').querySelector('.dp-row.sel');
-  if (sel) sel.scrollIntoView({ block: 'nearest' });
+  if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
 }
 
 function dpEnter(i) {
@@ -974,16 +974,16 @@ async function compactTopic() {
 }
 
 /* ---------------- inspector panels ---------------- */
-const PANES = ['memory', 'kb', 'todos', 'tasks', 'rules'];
-function currentPane() { return document.querySelector('.insp-tab.on')?.dataset.pane || 'memory'; }
+const PANES = ['todos', 'memory', 'kb', 'rules'];
+function currentPane() { return document.querySelector('.insp-tab.on')?.dataset.pane || 'todos'; }
 function switchPane(name) {
+  if (name === 'tasks') name = 'todos'; // Tasks tab merged into the Todos pane (activity section)
   document.getElementById('inspector').classList.add('force');
   document.querySelectorAll('.insp-tab').forEach((x) => x.classList.toggle('on', x.dataset.pane === name));
   document.querySelectorAll('.insp-pane').forEach((x) => x.classList.toggle('on', x.dataset.pane === name));
   if (name === 'memory') loadMemory();
   if (name === 'kb') loadKb();
-  if (name === 'todos') loadTodos();
-  if (name === 'tasks') loadTasks();
+  if (name === 'todos') { loadTodos(); loadTasks(); }
   if (name === 'rules') loadRules();
 }
 
@@ -1107,7 +1107,10 @@ async function loadTasks() {
 function renderTasks() {
   const tasks = state.tasks[state.currentSessionId] || [];
   const active = tasks.filter((x) => x.status === 'queued' || x.status === 'running').length;
-  $('cntTasks').textContent = tasks.length || '';
+  /* active-task badge now lives on the Todos tab (Tasks tab merged into Todos pane) */
+  const badge = $('cntTasks');
+  badge.textContent = active || '';
+  badge.style.display = active ? '' : 'none';
   $('tasksBadge').style.display = active ? '' : 'none';
   $('tasksBadge').textContent = active;
   $('taskList').innerHTML = tasks.map((tk) => `<div class="task" ${tk.status === 'done' || tk.status === 'failed' || tk.status === 'canceled' ? 'style="opacity:.75"' : ''}>
@@ -1584,7 +1587,10 @@ function bind() {
   $('settingsBtn').addEventListener('click', () => openSettings());
   $('settingsClose').addEventListener('click', closeSettings);
   $('undoBtn').addEventListener('click', () => toast(t('app.comingSoon'), 'warn'));
-  $('tasksBtn').addEventListener('click', () => switchPane('tasks'));
+  $('tasksBtn').addEventListener('click', () => {
+    switchPane('todos');
+    setTimeout(() => { const el = $('activitySection'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); }, 50);
+  });
   $('rulesBtn').addEventListener('click', () => switchPane('rules'));
   $('renameTopicBtn').addEventListener('click', startRenameTopic);
   $('wrongRouteBtn').addEventListener('click', (e) => {
