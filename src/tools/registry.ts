@@ -61,6 +61,8 @@ export interface ToolRegistryOptions {
   onSpawnTask?: (prompt: string, model?: string) => Promise<string>;
   /** Sub-agent model list (spec + label) offered to spawn_task's `model` arg. */
   subagentModels?: () => Array<{ spec: string; label: string }>;
+  /** Persist a researched capability note for a "provider/model" spec. */
+  onModelNoteSave?: (spec: string, note: string) => string;
   onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
   onSendTo?: (input: {
     target: string;
@@ -249,6 +251,7 @@ export class ToolRegistry {
   private readonly kbService?: KbService;
   private readonly onSpawnTask?: (prompt: string, model?: string) => Promise<string>;
   private readonly subagentModels?: () => Array<{ spec: string; label: string }>;
+  private readonly onModelNoteSave?: (spec: string, note: string) => string;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
   private readonly onSendTo?: (input: {
     target: string;
@@ -279,6 +282,7 @@ export class ToolRegistry {
     this.kbService = options.kbService;
     this.onSpawnTask = options.onSpawnTask;
     this.subagentModels = options.subagentModels;
+    this.onModelNoteSave = options.onModelNoteSave;
     this.onTaskVerify = options.onTaskVerify;
     this.onSendTo = options.onSendTo;
     this.onTodoRead = options.onTodoRead;
@@ -318,6 +322,7 @@ export class ToolRegistry {
     this.autoApproved.add("todo_write");
     this.autoApproved.add("task_verify");
     this.autoApproved.add("send_to");
+    this.autoApproved.add("model_note_save");
     this.registerBuiltins();
     this.syncMcpTools();
   }
@@ -1087,6 +1092,35 @@ export class ToolRegistry {
         ].join("\n");
       },
     });
+    if (this.onModelNoteSave) {
+      this.register({
+        schema: {
+          type: "function",
+          function: {
+            name: "model_note_save",
+            description:
+              "Save a concise capability note for an LLM spec (\"provider/model\") into the model_notes store. Used by model-research tasks; the note becomes the model's label in the sub-agent model list. One line, <=160 chars, English, format: \"tier: flagship|balanced|fast-cheap; coding: strong|decent|weak; best for: ...; avoid for: ...\".",
+            parameters: {
+              type: "object",
+              properties: {
+                spec: { type: "string", description: "provider/model" },
+                note: { type: "string" },
+              },
+              required: ["spec", "note"],
+            },
+          },
+        },
+        requiresPermission: false,
+        run: async (args) => {
+          const spec = this.readString(args, "spec");
+          const note = this.readString(args, "note");
+          if (!spec || !note) {
+            throw new Error("spec and note are required");
+          }
+          return this.onModelNoteSave!(spec, note.slice(0, 200));
+        },
+      });
+    }
     if (this.onSpawnTask) {
       this.register({
         schema: {

@@ -51,6 +51,7 @@ const READ_ONLY_TOOL_SET = [
   "kb_outline",
   "kb_expand",
   "kb_ingest",
+  "model_note_save",
 ];
 
 // Distilled from plan-feature-v3's Execution Boundary Contract + Executor
@@ -431,6 +432,10 @@ export class TaskService {
       // enforced workspaces the write gates then route all writes via MCP.
       mcpManager: this.config.allowWrite ? this.mcpManager : undefined,
       autoApproveMcp: this.config.allowWrite,
+      onModelNoteSave: (spec, note) => {
+        this.store.upsertModelNote(spec, note, "research");
+        return `model note saved for ${spec}`;
+      },
       onWebPageFetched: (url, text) => taskKbService.onWebPageFetched(url, text),
       confirm: async () => "no",
     });

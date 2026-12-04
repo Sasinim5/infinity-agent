@@ -341,6 +341,13 @@ CREATE TABLE IF NOT EXISTS tasks (
   FOREIGN KEY(topic_id) REFERENCES topics(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_session_status ON tasks(session_id, status, id);
+CREATE TABLE IF NOT EXISTS model_notes (
+  spec TEXT PRIMARY KEY,
+  note TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'research',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS inbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   target_topic_id TEXT NOT NULL,
@@ -785,6 +792,24 @@ ORDER BY t.last_active_at DESC
         "SELECT * FROM messages WHERE topic_id = ?1 AND role = 'assistant' ORDER BY id DESC LIMIT 1",
       )
       .get(topicId) as MessageRow | null);
+  }
+
+  /** Researched capability note for a "provider/model" spec (model_notes table). */
+  getModelNote(spec: string): { spec: string; note: string; source: string } | null {
+    return (this.db
+      .query("SELECT spec, note, source FROM model_notes WHERE spec = ?1 LIMIT 1")
+      .get(spec) as { spec: string; note: string; source: string } | null);
+  }
+
+  upsertModelNote(spec: string, note: string, source: string): void {
+    const ts = nowIso();
+    this.db
+      .query(
+        `INSERT INTO model_notes(spec, note, source, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(spec) DO UPDATE SET note = ?2, source = ?3, updated_at = ?4`,
+      )
+      .run(spec, note, source, ts);
   }
 
   getLastNUserMessages(topicId: string, count: number): MessageRow[] {

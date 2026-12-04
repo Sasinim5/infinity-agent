@@ -458,13 +458,69 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     return parts.length > 0 ? parts.join(", ") : "general";
   };
 
+  /** One-shot model research: specs already queued this session. */
+  const modelResearchEnqueued = new Set<string>();
+  const maybeEnqueueModelResearch = (spec: string): void => {
+    if (modelResearchEnqueued.has(spec)) {
+      return;
+    }
+    if (store.getModelNote(spec)) {
+      return;
+    }
+    modelResearchEnqueued.add(spec);
+    const slash = spec.indexOf("/");
+    const provider = spec.slice(0, slash);
+    const model = spec.slice(slash + 1);
+    taskService.createStandaloneTask(
+      initialSession.id,
+      [
+        `Research the LLM "${model}" (provider: ${provider}) and record a capability note for sub-agent model selection.`,
+        "",
+        `SYSTEM CONTRACT: the model_notes store ends up with a concise capability note for spec "${spec}", written via the model_note_save tool.`,
+        "",
+        "NOTE: the model_note_save tool IS available in your toolset — call it directly. Do not spend steps verifying its existence (no grep/list_dir probes); if a call fails, read the error and retry with corrected arguments.",
+        "",
+        "EXECUTION PLAN:",
+        '1. web_search for this model\'s coding capability, benchmark ranking and tier (exact model id plus "coding benchmark" / "ranking").',
+        "2. Cross-check 1-2 reliable sources (official docs, LMArena, benchmark sites). If the model cannot be identified, do not guess wildly.",
+        `3. Call model_note_save with spec="${spec}" and a one-line English note (<=160 chars): "tier: flagship|balanced|fast-cheap; coding: strong|decent|weak; best for: ...; avoid for: ...". If the model is unknown, save "tier: unknown; coding: unknown; best for: general tasks; avoid for: critical work".`,
+        "",
+        "ACCEPTANCE CRITERIA:",
+        `- model_note_save was called with spec "${spec}" and a non-empty note.`,
+        "- The note states a coding tier.",
+        "",
+        "NON-GOALS: no file changes, no config changes.",
+      ].join("\n"),
+    );
+  };
+
+  /** Label precedence: user hint > researched model note > metadata heuristic
+      (which also triggers the one-shot research task). */
+  const labelForEntry = (
+    spec: string,
+    modelId: string,
+    hint: string | undefined,
+    meta?: { reasoning?: boolean; contextWindow?: number },
+  ): string => {
+    if (hint) {
+      return hint;
+    }
+    const note = store.getModelNote(spec);
+    if (note) {
+      return note.note;
+    }
+    maybeEnqueueModelResearch(spec);
+    return deriveModelHint(modelId, meta);
+  };
+
   const getSubagentModels = (): Array<{ spec: string; label: string; source: "config" | "auto" }> => {
     if (config.tasks.models.length > 0) {
       return config.tasks.models.map((entry) => {
+        const spec = `${entry.provider}/${entry.model}`;
         const meta = providerState[entry.provider]?.models?.[entry.model];
         return {
-          spec: `${entry.provider}/${entry.model}`,
-          label: entry.hint ?? deriveModelHint(entry.model, meta),
+          spec,
+          label: labelForEntry(spec, entry.model, entry.hint, meta),
           source: "config" as const,
         };
       });
@@ -492,9 +548,10 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       const modelId = Object.keys(provider.models ?? {}).find((m) => fastPattern.test(m));
       if (!modelId) continue;
       const meta = provider.models?.[modelId];
+      const spec = `${id}/${modelId}`;
       out.push({
-        spec: `${id}/${modelId}`,
-        label: `${deriveModelHint(modelId, meta)} (auto)`,
+        spec,
+        label: `${labelForEntry(spec, modelId, undefined, meta)}${store.getModelNote(spec) ? "" : " (auto)"}`,
         source: "auto",
       });
     }

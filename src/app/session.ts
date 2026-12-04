@@ -201,6 +201,10 @@ export class SessionRuntime {
       kbService,
       mcpManager: this.ctx.mcpManager,
       subagentModels: () => this.ctx.getSubagentModels(),
+      onModelNoteSave: (spec, note) => {
+        this.ctx.store.upsertModelNote(spec, note, "research");
+        return `model note saved for ${spec}`;
+      },
       onWebPageFetched: (url, text) => kbService.onWebPageFetched(url, text),
       webAllowPrivateUrls: config.web.allowPrivateUrls,
       onWebWarning: (message) => {
