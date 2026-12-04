@@ -527,6 +527,10 @@ export class MemoryService {
       cwd: string;
       bm25: number;
     };
+    // Workspace isolation (memory.crossWorkspace=false, the default): only
+    // chunks recorded under the current cwd are retrievable. User-scope facts
+    // remain global either way (facts have their own scope filtering).
+    const sameWorkspaceOnly = !this.config.crossWorkspace;
     let rawChunkRows: ChunkRow[];
     if (ftsQuery) {
       rawChunkRows = this.store.db
@@ -536,10 +540,11 @@ export class MemoryService {
            JOIN chunks c ON c.id = chunks_fts.rowid
            LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
            WHERE chunks_fts MATCH ?1 AND t.id IS NULL
+             AND (?3 = 0 OR c.cwd = ?4)
            ORDER BY bm25(chunks_fts) ASC
            LIMIT ?2`,
         )
-        .all(ftsQuery, maxRows) as ChunkRow[];
+        .all(ftsQuery, maxRows, sameWorkspaceOnly ? 1 : 0, scopeCwd) as ChunkRow[];
     } else {
       const likeWhere = likePatterns
         .map((_, i) => `c.text LIKE ?${i + 1} ESCAPE '\\'`)
@@ -550,10 +555,16 @@ export class MemoryService {
            FROM chunks c
            LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
            WHERE t.id IS NULL AND (${likeWhere})
+             AND (?${likePatterns.length + 2} = 0 OR c.cwd = ?${likePatterns.length + 3})
            ORDER BY c.id DESC
            LIMIT ?${likePatterns.length + 1}`,
         )
-        .all(...likePatterns, maxRows) as ChunkRow[];
+        .all(
+          ...likePatterns,
+          maxRows,
+          sameWorkspaceOnly ? 1 : 0,
+          scopeCwd,
+        ) as ChunkRow[];
     }
 
     const filteredChunkRows = rawChunkRows.filter((row) => !excludeSet.has(row.id));
@@ -585,7 +596,7 @@ export class MemoryService {
         .get(id) as
         | { id: number; text: string; created_at: string; topic_id: string; cwd: string }
         | null;
-      if (row) {
+      if (row && (!sameWorkspaceOnly || row.cwd === scopeCwd)) {
         chunkRowsById.set(id, { ...row, bm25: 0 });
       }
     }

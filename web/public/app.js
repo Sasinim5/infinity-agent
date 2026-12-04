@@ -1953,6 +1953,8 @@ async function loadConfig() {
     if (proxyInput && document.activeElement !== proxyInput) proxyInput.value = pick(c, 'search.proxyURL') || '';
     const autoChk = $('proxyAutoChk');
     if (autoChk) autoChk.checked = pick(c, 'search.proxyAutoDetect') !== false;
+    const crossWsChk = $('crossWsChk');
+    if (crossWsChk && document.activeElement !== crossWsChk) crossWsChk.checked = pick(c, 'memory.crossWorkspace') === true;
     const proxyStatus = $('proxyStatus');
     if (proxyStatus) {
       const effective = pick(c, 'search.proxyURL');
@@ -2264,6 +2266,16 @@ function bind() {
   document.querySelectorAll('#routerSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   document.querySelectorAll('#settingsRouterSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   $('proxySaveBtn')?.addEventListener('click', saveProxy);
+  $('crossWsChk')?.addEventListener('change', async (e) => {
+    const crossWorkspace = e.target.checked;
+    try {
+      await api('/api/config/memory', { method: 'PUT', body: { crossWorkspace } });
+      toast(t('toast.crossWsSaved', { state: crossWorkspace ? t('toast.crossWsOn') : t('toast.crossWsOff') }));
+    } catch (err) {
+      e.target.checked = !crossWorkspace;
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
   $('proxyTestBtn')?.addEventListener('click', testProxy);
   document.querySelectorAll('#langSeg button').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));
   document.querySelectorAll('.overlay').forEach((o) => o.addEventListener('click', (e) => {

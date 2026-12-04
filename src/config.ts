@@ -55,6 +55,9 @@ export interface MemoryCompactionConfig {
 
 export interface MemoryConfig {
   injectTokenBudget: number;
+  /** Share conversation chunks across workspaces (cwds). Default false: injected
+      memory stays within the current workspace; user-scope facts remain global. */
+  crossWorkspace: boolean;
   compaction: MemoryCompactionConfig;
 }
 
@@ -186,6 +189,7 @@ const defaults: AgentConfig = {
   },
   memory: {
     injectTokenBudget: 4000,
+    crossWorkspace: false,
     compaction: {
       enabled: true,
       contextBudgetTokens: 24000,
@@ -509,6 +513,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         memoryInput.injectTokenBudget > 0
           ? Math.floor(memoryInput.injectTokenBudget)
           : defaults.memory.injectTokenBudget,
+      crossWorkspace:
+        typeof memoryInput.crossWorkspace === "boolean"
+          ? memoryInput.crossWorkspace
+          : defaults.memory.crossWorkspace,
       compaction: {
         enabled:
           typeof memoryCompactionInput.enabled === "boolean"

@@ -959,6 +959,21 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
       return json({ routerMode: mode });
     }
+    if (path === "/api/config/memory" && method === "PUT") {
+      const body = await readJsonBody(req);
+      if (typeof body?.crossWorkspace !== "boolean") {
+        return jsonError("crossWorkspace must be a boolean", 400);
+      }
+      const crossWorkspace = body.crossWorkspace;
+      // MemoryService holds a reference to ctx.config.memory — mutation applies live.
+      ctx.config.memory.crossWorkspace = crossWorkspace;
+      await patchConfigFile(ctx, (raw) => {
+        const memory = ensureObject(raw, "memory");
+        memory.crossWorkspace = crossWorkspace;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["memory"] });
+      return json({ crossWorkspace });
+    }
     if (path === "/api/config/search/test" && method === "POST") {
       const body = await readJsonBody(req);
       // Test the candidate proxy from the form when given, else the current one.

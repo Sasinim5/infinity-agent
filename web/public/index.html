@@ -1523,6 +1523,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </div>
         <p class="st-note" data-i18n="settings.routerModeNote"></p>
 
+        <div class="st-label" data-i18n="settings.crossWs">Cross-workspace memory</div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="crossWsChk"> <span data-i18n="settings.crossWsLabel">Share conversation memory across workspaces</span>
+        </label>
+        <p class="st-note" data-i18n="settings.crossWsNote">Off (default): injected memories only come from the current workspace; user-scope facts stay global. On: all workspaces share one memory pool. Persists to config.json.</p>
+
         <div class="st-label" data-i18n="settings.configTitle">config.json (read-only view)</div>
         <div class="gen-list" id="genList"></div>
       </div>

@@ -10,7 +10,7 @@ Most agents forget between sessions and only know what the model was trained on.
 
 ## Highlights
 
-- **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools but shares one global memory. Concurrent turns across workspaces **and across topics within a workspace** (per-turn tool registries, per-topic locks); a per-session queue keeps the composer usable while any turn runs.
+- **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools, and conversation memory is **isolated per workspace by default** (opt-in cross-workspace sharing in Settings → General; user-scope facts stay global). Concurrent turns across workspaces **and across topics within a workspace** (per-turn tool registries, per-topic locks); a per-session queue keeps the composer usable while any turn runs.
 - **Self-growing KB** — `web_search`/`web_fetch` auto-seed domains & outlines (no manual seeding, no router required); heat-based background expansion; freshness re-verification on hit; `kb_expand` for on-demand deepening; capacity-based shrinking.
 - **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory.
 - **Subscriptions & keys done right** — use the subscriptions you already have (*Login with GitHub / ChatGPT / Google*) or paste API keys. Every provider holds a **pool of keys**, and each key remembers the model last used with it: switch subscriptions from the top bar and the model follows; when one key hits a quota limit, a toast offers one-click rotation to the next. Copilot's model picker shows exactly what your plan serves — fetched live, Responses-API-only models (GPT-5/6) included.
@@ -123,7 +123,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - Program-triggered pre-retrieval injects web evidence for time-sensitive/correction prompts; shell tool failures auto-append related results for common dependency/CLI/API errors.
 
 ### Memory behavior
-- One global SQLite memory shared across topics/sessions, filtered by scope (`user`/`project`/`topic`).
+- One SQLite memory shared across topics/sessions. Conversation chunks are **isolated per workspace (cwd) by default** — `memory.crossWorkspace` (Settings → General) opts into a single cross-workspace pool; facts follow scope (`user` global / `project` per-cwd / `topic`).
 - Body = verbatim exchange chunks; plus light facts (`correction`/`preference`/`decision`/`fact`).
 - Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, or phrases like `就这样定了` / `decided`.
 - Conflict reminders appear at the end of answers only when real conflicts exist; secrets are redacted before persistence.
@@ -162,7 +162,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - `kb.*` — `injectTokenBudget`, `autoBuild` (proactive domain building).
 - `tasks.*` — `maxConcurrent`, `allowWrite`, `autoVerify`.
 - `agent.maxSteps` — tool loop cap (default 25; the final step is a forced wrap-up so capped runs still summarize).
-- `memory.*` — injection budget, compaction controls.
+- `memory.*` — injection budget, `crossWorkspace` (default false: per-workspace memory isolation), compaction controls.
 - `tools.*` — `maxOutputChars`, `allowOutsideCwd`, `readOnlyPaths` (read-only whitelist outside cwd), `autoApprove`.
 - `rules.*`, `catalog.*`, `persona.*`, `language.*`, `router.mode` (`"off"` default / `"auto"`).
 

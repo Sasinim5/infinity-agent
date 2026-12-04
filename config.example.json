@@ -51,6 +51,7 @@
   },
   "memory": {
     "injectTokenBudget": 4000,
+    "crossWorkspace": false,
     "compaction": {
       "enabled": true,
       "contextBudgetTokens": 24000,
