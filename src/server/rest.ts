@@ -939,6 +939,39 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
       return json({ routerMode: mode });
     }
+    if (path === "/api/config/search/test" && method === "POST") {
+      const body = await readJsonBody(req);
+      // Test the candidate proxy from the form when given, else the current one.
+      let proxyURL: string | null = ctx.config.search.proxyURL;
+      if (typeof body?.proxyURL === "string") {
+        const candidate = body.proxyURL.trim();
+        if (candidate && !/^(https?|socks5h?):\/\/\S+$/i.test(candidate)) {
+          return jsonError("proxyURL must start with http://, https://, socks5:// or socks5h://", 400);
+        }
+        proxyURL = candidate || null;
+      }
+      const started = Date.now();
+      try {
+        const resp = await fetch("https://www.google.com/generate_204", {
+          method: "GET",
+          signal: AbortSignal.timeout(8000),
+          ...(proxyURL ? { proxy: proxyURL } : {}),
+        });
+        return json({
+          ok: resp.ok || resp.status === 204,
+          status: resp.status,
+          latencyMs: Date.now() - started,
+          proxy: proxyURL,
+        });
+      } catch (error) {
+        return json({
+          ok: false,
+          latencyMs: Date.now() - started,
+          proxy: proxyURL,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     if (path === "/api/config/search" && method === "PUT") {
       const body = await readJsonBody(req);
       let proxyURL: string | null = null;

@@ -1772,6 +1772,13 @@ async function loadConfig() {
     if (proxyInput && document.activeElement !== proxyInput) proxyInput.value = pick(c, 'search.proxyURL') || '';
     const autoChk = $('proxyAutoChk');
     if (autoChk) autoChk.checked = pick(c, 'search.proxyAutoDetect') !== false;
+    const proxyStatus = $('proxyStatus');
+    if (proxyStatus) {
+      const effective = pick(c, 'search.proxyURL');
+      proxyStatus.textContent = effective
+        ? t('proxy.statusOn', { proxy: effective })
+        : t('proxy.statusOff');
+    }
   } catch { }
 }
 async function saveProxy() {
@@ -1784,6 +1791,25 @@ async function saveProxy() {
       : t('toast.proxySaved', { proxy: esc(r.proxyURL || t('proxy.off')) }), r.rebuildError ? 'warn' : undefined);
     loadConfig();
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function testProxy() {
+  const proxyURL = $('proxyUrlInput').value.trim();
+  const out = $('proxyTestResult');
+  out.textContent = t('proxy.testing');
+  out.style.color = 'var(--t-3)';
+  try {
+    const r = await api('/api/config/search/test', { method: 'POST', body: { proxyURL } });
+    if (r.ok) {
+      out.textContent = t('proxy.testOk', { status: r.status, ms: r.latencyMs, proxy: r.proxy || t('proxy.direct') });
+      out.style.color = 'var(--green)';
+    } else {
+      out.textContent = t('proxy.testFail', { err: r.error || `HTTP ${r.status}` });
+      out.style.color = 'var(--red)';
+    }
+  } catch (e) {
+    out.textContent = t('proxy.testFail', { err: e.message });
+    out.style.color = 'var(--red)';
+  }
 }
 
 /* config.changed broadcast */
@@ -2057,6 +2083,7 @@ function bind() {
   document.querySelectorAll('#routerSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   document.querySelectorAll('#settingsRouterSeg button').forEach((b) => b.addEventListener('click', () => setRouterMode(b.dataset.mode)));
   $('proxySaveBtn')?.addEventListener('click', saveProxy);
+  $('proxyTestBtn')?.addEventListener('click', testProxy);
   document.querySelectorAll('#langSeg button').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));
   document.querySelectorAll('.overlay').forEach((o) => o.addEventListener('click', (e) => {
     if (e.target === o) { o.classList.remove('open'); document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open')); }
