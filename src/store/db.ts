@@ -59,6 +59,7 @@ export interface MessageRow {
   created_at: string;
   token_estimate: number;
   compacted: number;
+  meta_json: string | null;
 }
 
 export interface TopicListRow {
@@ -427,6 +428,9 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "messages", "compacted")) {
     db.exec("ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0");
   }
+  if (!hasColumn(db, "messages", "meta_json")) {
+    db.exec("ALTER TABLE messages ADD COLUMN meta_json TEXT NULL");
+  }
   if (!hasColumn(db, "tasks", "revision_count")) {
     db.exec("ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0");
   }
@@ -688,14 +692,18 @@ ORDER BY t.last_active_at DESC
     content: string;
     reasoning?: string | null;
     tokenEstimate: number;
+    meta?: Record<string, unknown> | null;
   }): number {
     const ts = nowIso();
     const redactedContent = redactSecrets(input.content);
     const redactedReasoning =
       typeof input.reasoning === "string" ? redactSecrets(input.reasoning) : null;
+    const metaJson = input.meta != null
+      ? redactSecrets(JSON.stringify(input.meta))
+      : null;
     this.db
       .query(
-        "INSERT INTO messages(session_id, topic_id, role, content, reasoning, created_at, token_estimate) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO messages(session_id, topic_id, role, content, reasoning, created_at, token_estimate, meta_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
       )
       .run(
         input.sessionId,
@@ -705,6 +713,7 @@ ORDER BY t.last_active_at DESC
         redactedReasoning,
         ts,
         input.tokenEstimate,
+        metaJson,
       );
     const row = this.db
       .query("SELECT last_insert_rowid() as id")

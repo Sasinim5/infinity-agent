@@ -38,6 +38,21 @@ function jsonError(message: string, status: number, code?: string): Response {
   return json({ error: message, ...(code ? { code } : {}) }, status);
 }
 
+function parseMessageMeta(metaJson: string | null): Record<string, unknown> | null {
+  if (!metaJson) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(metaJson) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
   try {
     const parsed = await req.json();
@@ -304,6 +319,7 @@ export async function handleRest(
         created_at: string;
         token_estimate: number;
         compacted: number;
+        meta_json: string | null;
       }>;
       const hasMore = rows.length > limit;
       const page = rows.slice(0, limit).reverse();
@@ -365,6 +381,7 @@ export async function handleRest(
           createdAt: row.created_at,
           tokenEstimate: row.token_estimate,
           compacted: row.compacted === 1,
+          meta: parseMessageMeta(row.meta_json),
           toolEvents: toolEventsByMessage.get(row.id) ?? [],
           route: routeByMessage.get(row.id) ?? null,
         })),

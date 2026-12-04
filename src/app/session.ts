@@ -3,6 +3,7 @@ import { loadRulesForSession, type LoadedRules } from "../context/rules";
 import type { Usage } from "../model/port";
 import type { SessionRow, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
+import { redactSecrets } from "../util/redact";
 import { endsWithQuestion, normalizeText } from "../util/text";
 import { formatStatusLine } from "../cli/status";
 import { parseTopicTodos } from "../topics/topics";
@@ -760,6 +761,27 @@ export class SessionRuntime {
 
       let assistantMessageId: number | null = null;
       if (answer.trim()) {
+        const kbMetaItems = (kbInjection.block.match(/^\[KB #.*$/gm) ?? [])
+          .map((line) => ({
+            kind: "kb",
+            label: redactSecrets(line.replace(/^\[|\]$/g, "").trim().slice(0, 120)),
+          }));
+        const assistantMeta = {
+          model: this.ctx.currentMainModel,
+          injected: {
+            count: memoryInjection.injectedCount + kbInjection.count,
+            tokens: memoryInjection.tokenEstimate + kbInjection.tokenEstimate,
+            items: [
+              ...injectedItems.map((item) => ({
+                kind: item.kind,
+                label: redactSecrets(item.label),
+              })),
+              ...kbMetaItems,
+            ].slice(0, 20),
+          },
+          mem: memoryInjection.injectedCount,
+          conflictCheck: memoryInjection.conflictCheckCount,
+        };
         assistantMessageId = store.addMessage({
           sessionId: session.id,
           topicId: topic.id,
@@ -767,6 +789,7 @@ export class SessionRuntime {
           content: answer,
           reasoning: reasoning || null,
           tokenEstimate: estimateTokens(answer),
+          meta: assistantMeta,
         });
       }
       if (answer.trim()) {
