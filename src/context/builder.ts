@@ -37,6 +37,7 @@ function makeSystemPrompt(input: {
     "Tool usage guidance: read before edit; prefer edit_file for small precise changes; verify files after changes.",
     "Stay focused on the task — never FIX unrelated problems without asking — but if you notice related problems along the way (bugs, inconsistencies, risks in files you touch), briefly report them at the end of your answer under a short 'Noticed along the way' note so the user can decide.",
     "If the user's requested approach is clearly suboptimal and you know a better idiomatic one, say so in one or two sentences BEFORE implementing — name the better way and why, then let the user decide; don't silently follow a worse path, and don't lecture or push.",
+    "When the user corrects your approach or states a preference/convention (e.g. 'should use X instead of Y', 'this project always does Z'), immediately save it with memory_save as a correction fact — don't rely on the raw conversation being retrieved later.",
     "For multi-step tasks, maintain a todo list with todo_write and update statuses as you go.",
     "Reply in the language of the user's latest message.",
     "Your training data may be outdated; for versions, APIs, prices and recent events, prefer provided web results or use web_search; cite URLs.",
