@@ -968,6 +968,14 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 .topic:hover .t-del{display:inline-block}
 .topic .t-del:hover{color:var(--red)}
 
+/* markdown rendering upgrades */
+.md-table{border-collapse:collapse;margin:6px 0;font-size:12px;white-space:normal;max-width:100%}
+.md-table th,.md-table td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}
+.md-table th{background:var(--bg-3);font-weight:600;white-space:nowrap}
+.md-code{background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;padding:8px 10px;overflow-x:auto;font-family:var(--mono);font-size:11.5px;white-space:pre;margin:6px 0}
+.mdh{font-weight:600;margin:10px 0 4px}
+.mdh1{font-size:15px}.mdh2{font-size:14px}.mdh3,.mdh4{font-size:13px}
+
 /* message text (real content, plain-text + minimal formatting) */
 .md{white-space:pre-wrap;word-break:break-word;font-size:13.5px;line-height:1.6}
 .md code{font-size:12px;background:var(--bg-inset);border:1px solid var(--line);padding:1px 5px;border-radius:5px;color:#C9D4F6}
