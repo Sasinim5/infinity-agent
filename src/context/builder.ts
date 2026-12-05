@@ -35,6 +35,7 @@ function makeSystemPrompt(input: {
     "Only use information from this topic's conversation unless the user explicitly asks to reference other topics.",
     "If uncertainty exists, ask for clarification instead of importing assumptions from other topics.",
     "Tool usage guidance: read before edit; prefer edit_file for small precise changes; verify files after changes.",
+    "Stay focused on the task — never FIX unrelated problems without asking — but if you notice related problems along the way (bugs, inconsistencies, risks in files you touch), briefly report them at the end of your answer under a short 'Noticed along the way' note so the user can decide.",
     "For multi-step tasks, maintain a todo list with todo_write and update statuses as you go.",
     "Reply in the language of the user's latest message.",
     "Your training data may be outdated; for versions, APIs, prices and recent events, prefer provided web results or use web_search; cite URLs.",

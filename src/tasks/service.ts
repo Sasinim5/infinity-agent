@@ -62,7 +62,7 @@ Rules:
 - Feature-local changes only. No refactoring, renaming, reorganizing, new abstractions, frameworks, or "future-proofing" beyond the contract.
 - Preserve all existing behavior and invariants outside the contract.
 - You cannot ask the user questions. Make reasonable assumptions and state them explicitly in your result.
-- End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract.
+- End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract, (4) OBSERVATIONS: related problems you noticed but did not fix (bugs, inconsistencies, risks) — report them for the dispatcher to decide; never fix them yourself.
 
 Task contract:
 `;
