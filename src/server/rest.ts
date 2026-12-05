@@ -1012,6 +1012,70 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
       return json({ routerMode: mode });
     }
+    // ---- MCP servers (hot-reload) ----
+    if (path === "/api/config/mcp" && method === "GET") {
+      return json({
+        servers: redactUnknown(ctx.config.mcp.servers),
+        states: mcpServerSummaries(ctx),
+      });
+    }
+    if (path === "/api/config/mcp" && method === "PUT") {
+      const body = await readJsonBody(req);
+      if (!Array.isArray(body?.servers)) {
+        return jsonError("servers must be an array of {name, command?|url?, enabled?}", 400);
+      }
+      const existingByName = new Map(ctx.config.mcp.servers.map((s) => [s.name, s]));
+      const servers = (body.servers as unknown[])
+        .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
+        .map((raw) => {
+          const name = typeof raw.name === "string" ? raw.name.trim() : "";
+          const prev = existingByName.get(name);
+          return {
+            name,
+            command: Array.isArray(raw.command)
+              ? raw.command.filter((c): c is string => typeof c === "string" && c.length > 0)
+              : undefined,
+            url: typeof raw.url === "string" && raw.url.trim() ? raw.url.trim() : undefined,
+            enabled: typeof raw.enabled === "boolean" ? raw.enabled : undefined,
+            // env/headers are not editable in the UI (may hold secrets); keep
+            // the existing entry's values on update.
+            env: prev?.env,
+            headers: prev?.headers,
+            cwd: prev?.cwd,
+            enforceFor: Array.isArray(raw.enforceFor)
+              ? raw.enforceFor.filter((p): p is string => typeof p === "string")
+              : prev?.enforceFor,
+            enforceExtensions: Array.isArray(raw.enforceExtensions)
+              ? raw.enforceExtensions.filter((p): p is string => typeof p === "string")
+              : prev?.enforceExtensions,
+          };
+        })
+        .filter((s) => s.name.length > 0 && ((s.command?.length ?? 0) > 0 || !!s.url));
+      // Diff-apply to the live manager: remove absent, add/update the rest.
+      const wanted = new Set(servers.map((s) => s.name));
+      for (const state of ctx.mcpManager.listStates()) {
+        if (!wanted.has(state.name)) {
+          await ctx.mcpManager.removeServer(state.name);
+        }
+      }
+      ctx.config.mcp.servers = servers;
+      for (const server of servers) {
+        if (server.enabled === false) {
+          await ctx.mcpManager.removeServer(server.name);
+          continue;
+        }
+        ctx.mcpManager.addServer(server);
+      }
+      await patchConfigFile(ctx, (raw) => {
+        const mcp = ensureObject(raw, "mcp");
+        mcp.servers = servers;
+      });
+      hub.broadcast({ type: "mcp.changed" });
+      return json({
+        servers: redactUnknown(ctx.config.mcp.servers),
+        states: mcpServerSummaries(ctx),
+      });
+    }
     // ---- MCP servers ----
     if (path === "/api/mcp" && method === "GET") {
       return json({ servers: mcpServerSummaries(ctx) });

@@ -40,6 +40,11 @@ export class McpManager {
     { config: McpServerConfig; client: McpClient; state: McpServerState }
   >();
   private onChange: (() => void) | null = null;
+  /** Auto-reconnect: per-server retry timers + exponential backoff (5s→60s cap).
+      A server whose target (e.g. the Godot editor) starts AFTER the agent
+      self-heals instead of staying errored until restart. */
+  private readonly retryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly retryDelay = new Map<string, number>();
 
   constructor(
     configs: McpServerConfig[],
@@ -67,6 +72,44 @@ export class McpManager {
 
   get serverCount(): number {
     return this.servers.size;
+  }
+
+  /** Hot-add or hot-update a server (no restart). Existing name → reconnect
+      with the new config. Connection runs async; state is visible immediately. */
+  addServer(config: McpServerConfig): void {
+    const existing = this.servers.get(config.name);
+    if (existing) {
+      void existing.client.reset().catch(() => null);
+      this.servers.delete(config.name);
+    }
+    this.clearRetry(config.name);
+    const client = new McpClient(config, this.proxyURL);
+    this.servers.set(config.name, {
+      config,
+      client,
+      state: {
+        name: config.name,
+        transport: client.transportKind,
+        status: "connecting",
+        toolCount: 0,
+        tools: [],
+        error: null,
+      },
+    });
+    this.emitChange();
+    void this.connect(config.name);
+  }
+
+  /** Hot-remove a server; its tools disappear from registries on next sync. */
+  async removeServer(name: string): Promise<void> {
+    const entry = this.servers.get(name);
+    if (!entry) {
+      return;
+    }
+    this.clearRetry(name);
+    this.servers.delete(name);
+    this.emitChange();
+    await entry.client.reset().catch(() => null);
   }
 
   setOnChange(listener: (() => void) | null): void {
@@ -97,6 +140,7 @@ export class McpManager {
       entry.state.toolCount = tools.length;
       entry.state.status = "connected";
       entry.state.error = null;
+      this.clearRetry(name);
     } catch (error) {
       entry.state.status = "error";
       entry.state.tools = [];
@@ -104,8 +148,39 @@ export class McpManager {
       const stderr = entry.client.stderrTail().trim();
       entry.state.error =
         `${error instanceof Error ? error.message : String(error)}${stderr ? ` | stderr: ${stderr.slice(-200)}` : ""}`.slice(0, 400);
+      this.scheduleRetry(name);
     }
     this.emitChange();
+  }
+
+  private scheduleRetry(name: string): void {
+    if (this.retryTimers.has(name)) {
+      return;
+    }
+    const entry = this.servers.get(name);
+    if (!entry || entry.config.enabled === false) {
+      return;
+    }
+    const delay = this.retryDelay.get(name) ?? 5000;
+    this.retryDelay.set(name, Math.min(delay * 2, 60000));
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(name);
+      const current = this.servers.get(name);
+      if (!current || current.state.status === "connected" || current.state.status === "connecting") {
+        return;
+      }
+      void this.connect(name);
+    }, delay);
+    this.retryTimers.set(name, timer);
+  }
+
+  private clearRetry(name: string): void {
+    const timer = this.retryTimers.get(name);
+    if (timer) {
+      clearTimeout(timer);
+      this.retryTimers.delete(name);
+    }
+    this.retryDelay.delete(name);
   }
 
   listStates(): McpServerState[] {
@@ -222,6 +297,9 @@ export class McpManager {
   }
 
   async shutdown(): Promise<void> {
+    for (const name of [...this.retryTimers.keys()]) {
+      this.clearRetry(name);
+    }
     await Promise.all(
       [...this.servers.values()].map((entry) => entry.client.reset().catch(() => null)),
     );

@@ -1464,6 +1464,7 @@ details.args-fold>summary:hover{color:var(--t-1)}
       <button class="st-nav-item on" data-ssec="providers" data-i18n="settings.providersNav">⚿ Providers &amp; API Keys</button>
       <button class="st-nav-item" data-ssec="models" data-i18n="settings.modelsNav">◆ Models</button>
       <button class="st-nav-item" data-ssec="network" data-i18n="settings.networkNav">🌐 Network</button>
+      <button class="st-nav-item" data-ssec="mcp" data-i18n="settings.mcpNav">🔌 MCP</button>
       <button class="st-nav-item" data-ssec="general" data-i18n="settings.generalNav">⚙ General</button>
       <div class="st-nav-foot">config.json<br>~/.infinity-agent/auth.json<br><span data-i18n="settings.navFootNote">(plaintext — protect it)</span></div>
     </div>
@@ -1532,6 +1533,18 @@ details.args-fold>summary:hover{color:var(--t-1)}
           </div>
           <div class="cat-meta" id="catMeta">…</div>
         </div>
+      </div>
+
+      <div class="st-sec" data-ssec="mcp">
+        <div class="st-h" data-i18n="settings.mcp">MCP Servers</div>
+        <p class="st-note" data-i18n="settings.mcpNote">Hot-reloaded — changes apply immediately, no restart. Per-server env/headers are edited in config.json and preserved when saving here.</p>
+        <div id="mcpServerList" style="display:flex;flex-direction:column;gap:6px"></div>
+        <div style="display:flex;gap:6px;margin-top:8px">
+          <input id="mcpNewName" data-i18n-ph="settings.mcpName" placeholder="Name" autocomplete="off" style="flex:0.7;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:5px 8px;min-width:0">
+          <input id="mcpNewTarget" data-i18n-ph="settings.mcpTarget" placeholder="Command (npx -y some-server) or https://…/mcp" autocomplete="off" style="flex:2;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:5px 8px;min-width:0">
+          <button class="mini-btn primary" id="mcpAddBtn" data-i18n="settings.mcpAdd">Add</button>
+        </div>
+        <p class="st-note" data-i18n="settings.mcpAddHint">Quotes supported in commands: myserver &quot;arg with spaces&quot; --flag · starts with http(s):// → remote server</p>
       </div>
 
       <div class="st-sec" data-ssec="network">
