@@ -13,9 +13,13 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const md = (s) => {
   let text = esc(s);
   const blocks = [];
+  // Placeholder delimiter built programmatically — no literal escape bytes in
+  // source (a previous byte-level cleanup mangled them and corrupted every
+  // bare digit in rendered messages).
+  const PH = String.fromCharCode(1);
   const stash = (html) => {
     blocks.push(html);
-    return `${blocks.length - 1}`;
+    return `${PH}${blocks.length - 1}${PH}`;
   };
   // fenced code blocks
   text = text.replace(/```\w*\n?([\s\S]*?)```/g, (m, code) => stash(`<pre class="md-code">${code.replace(/\n$/, '')}</pre>`));
@@ -34,8 +38,8 @@ const md = (s) => {
   text = text.replace(/^(#{1,4})[ \t]+(.+)$/gm, (m, h, t) => `<div class="mdh mdh${h.length}">${t}</div>`);
   // bold
   text = text.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
-  // restore protected blocks (N placeholders can't collide with user text)
-  text = text.replace(/(\d+)/g, (m, i) => blocks[+i] ?? m);
+  // restore protected blocks (PH-delimited placeholders, can't collide with text)
+  text = text.replace(new RegExp(`${PH}(\\d+)${PH}`, 'g'), (m, i) => blocks[+i] ?? m);
   return text;
 };
 const parseTs = (ts) => {
