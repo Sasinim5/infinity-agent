@@ -592,6 +592,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         name: `${created.providerName}/${created.modelId}`,
       };
     };
+    const firstUsable = effective.find((e) => usable(e.spec.slice(0, e.spec.indexOf("/"))));
     if (spec) {
       const entry = effective.find((e) => e.spec === spec);
       if (entry && usable(entry.spec.slice(0, entry.spec.indexOf("/")))) {
@@ -607,10 +608,19 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         fallbackFrom: spec,
       };
     }
-    const firstUsable = effective.find((e) => usable(e.spec.slice(0, e.spec.indexOf("/"))));
-    if (firstUsable) {
+    // No explicit pick (shouldn't happen — the dispatch guidance demands an
+    // explicit choice): fall back to the CHEAPEST-signal entry, not the first,
+    // so list order carries no semantics.
+    const cheapSignal = /(fast|cheap|flash|haiku|highspeed|lite|air|nano|balanced|mini(?!max))/i;
+    const flagshipSignal = /(flagship|premium)/i;
+    const usableEntries = effective.filter((e) => usable(e.spec.slice(0, e.spec.indexOf("/"))));
+    const cheapest =
+      usableEntries.find((e) => cheapSignal.test(e.label) && !flagshipSignal.test(e.label)) ??
+      usableEntries.find((e) => !flagshipSignal.test(e.label)) ??
+      firstUsable;
+    if (cheapest) {
       try {
-        return { ...pick(firstUsable.spec), fallbackFrom: null };
+        return { ...pick(cheapest.spec), fallbackFrom: null };
       } catch {
         // fall through to main model
       }
