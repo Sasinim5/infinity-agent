@@ -1218,6 +1218,13 @@ details.args-fold>summary:hover{color:var(--t-1)}
       </div>
     </span>
 
+    <span style="position:relative;display:inline-flex" id="quotaWrap">
+      <span class="conn-pill ok" id="quotaPill" style="display:none;cursor:pointer" title="Provider quota" data-i18n-title="topbar.quotaTitle"><span id="quotaPillText">⚡</span></span>
+      <div class="msel-pop" id="quotaPop" style="position:absolute;top:calc(100% + 6px);left:0;z-index:60;min-width:300px;display:none">
+        <div class="mp-list" id="quotaList" style="max-height:340px;overflow-y:auto"></div>
+      </div>
+    </span>
+
     <div class="seg" id="routerSeg" title="Router mode" data-i18n-title="topbar.routerTitle">
       <button data-mode="off" data-i18n="topbar.manual">Manual</button>
       <button data-mode="auto"><span class="dot cyan"></span><span data-i18n="topbar.autoRoute">Auto route</span></button>

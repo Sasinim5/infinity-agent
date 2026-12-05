@@ -154,6 +154,7 @@ const state = {
   modelsData: null,
   mcpServers: [],
   mcpConfig: [],
+  quotas: [],
   subModels: [],
   subModelsResolved: [],
   keysData: null,
@@ -344,7 +345,7 @@ async function onHello(msg) {
   renderWsSwitcher();
   renderApprovalDock();
   await refreshSessions();           // also loads topics for current session
-  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels(), loadMcpConfig()]);
+  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels(), loadMcpConfig(), loadQuotas()]);
   if (state.currentSessionId) {
     const want = state.viewTopic[state.currentSessionId];
     const valid = want && curTopics().some((tp) => tp.id === want) ? want : mostRecentTopicId();
@@ -2230,6 +2231,44 @@ async function mcpRemoveServer(name) {
 window.mcpToggleEnabled = mcpToggleEnabled;
 window.mcpRemoveServer = mcpRemoveServer;
 
+/* ---------------- provider quotas ---------------- */
+async function loadQuotas(force) {
+  try {
+    const r = await api('/api/quotas' + (force ? '?refresh=1' : ''));
+    state.quotas = r.quotas || [];
+  } catch { state.quotas = state.quotas || []; }
+  renderQuotaPill();
+  const pop = $('quotaPop');
+  if (pop && pop.style.display !== 'none') renderQuotaList();
+}
+function currentProviderQuota() {
+  const main = state.modelsData?.main || '';
+  const provider = main.split('/')[0];
+  return (state.quotas || []).find((q) => q.provider === provider) || null;
+}
+function renderQuotaPill() {
+  const pill = $('quotaPill');
+  if (!pill) return;
+  const quotas = state.quotas || [];
+  if (!quotas.length) { pill.style.display = 'none'; const pop = $('quotaPop'); if (pop) pop.style.display = 'none'; return; }
+  const cur = currentProviderQuota() || quotas[0];
+  pill.style.display = 'inline-flex';
+  pill.className = 'conn-pill ' + (cur.low ? 'warn' : 'ok');
+  $('quotaPillText').textContent = `⚡ ${cur.label}`;
+}
+function renderQuotaList() {
+  const quotas = state.quotas || [];
+  const cur = currentProviderQuota();
+  $('quotaList').innerHTML = quotas.map((q) => `<div class="mcp-row">
+    <span class="dot ${q.low ? 'amber' : 'green'}" style="margin-top:5px"></span>
+    <div class="mcp-body">
+      <div><span class="mcp-name">${esc(q.provider)}</span>${cur && q.provider === cur.provider ? ` <span class="mcp-meta">${t('quota.current')}</span>` : ''}</div>
+      ${(q.detail || []).map((d) => `<div class="mcp-meta">${esc(d)}</div>`).join('')}
+    </div>
+  </div>`).join('') || `<div class="mcp-empty">${t('quota.empty')}</div>`;
+}
+window.loadQuotas = loadQuotas;
+
 /* general: config readonly */
 async function loadConfig() {
   try {
@@ -2581,10 +2620,20 @@ function bind() {
     pop.style.display = opening ? 'block' : 'none';
     if (opening) { renderMcpList(); void loadMcpStatus(); }
   });
+  $('quotaPill')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('quotaPop');
+    const opening = pop.style.display === 'none';
+    pop.style.display = opening ? 'block' : 'none';
+    if (opening) { renderQuotaList(); void loadQuotas(true); }
+  });
   document.addEventListener('click', (e) => {
     const wrap = $('mcpWrap');
     const pop = $('mcpPop');
     if (wrap && pop && !wrap.contains(e.target)) pop.style.display = 'none';
+    const qWrap = $('quotaWrap');
+    const qPop = $('quotaPop');
+    if (qWrap && qPop && !qWrap.contains(e.target)) qPop.style.display = 'none';
   });
   $('crossWsChk')?.addEventListener('change', async (e) => {
     const crossWorkspace = e.target.checked;

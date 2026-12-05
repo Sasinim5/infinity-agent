@@ -16,6 +16,11 @@ import {
 import { CHATGPT_OAUTH_FLOW } from "../model/chatgpt";
 import { GOOGLE_OAUTH_FLOW } from "../model/gemini";
 import { getPresetModelSuggestions } from "../model/presets";
+import { fetchProviderQuota, type ProviderQuota } from "../model/quota";
+
+/** In-memory quota cache (5 min) shared by /api/quotas. */
+const QUOTA_CACHE_MS = 5 * 60 * 1000;
+let quotaCache: { at: number; quotas: ProviderQuota[] } | null = null;
 import type { Hub } from "./hub";
 
 /** In-flight GitHub Copilot device flows (flowId -> state). */
@@ -475,6 +480,33 @@ export async function handleRest(
       return json({ todos: ctx.topicService.getTopicTodos(topicId) });
     }
 
+    // ---- Provider quotas ----
+    if (path === "/api/quotas" && method === "GET") {
+      const now = Date.now();
+      const force = url.searchParams.get("refresh") === "1";
+      if (force || !quotaCache || now - quotaCache.at > QUOTA_CACHE_MS) {
+        const providers = ctx.getProviderState();
+        const jobs: Array<Promise<ProviderQuota | null>> = [];
+        for (const id of ctx.providerIdsSorted()) {
+          const provider = providers[id];
+          if (!provider || provider.local) continue;
+          const key = ctx.credentials.resolveApiKey(
+            id,
+            provider.apiKeyEnv,
+            provider.catalogApiKeyEnvs ?? [],
+          ).apiKey;
+          if (!key) continue;
+          jobs.push(fetchProviderQuota(id, key, ctx.config.search.proxyURL));
+        }
+        const settled = await Promise.allSettled(jobs);
+        const quotas = settled
+          .filter((r): r is PromiseFulfilledResult<ProviderQuota | null> => r.status === "fulfilled")
+          .map((r) => r.value)
+          .filter((q): q is ProviderQuota => q !== null);
+        quotaCache = { at: now, quotas };
+      }
+      return json({ quotas: quotaCache.quotas, fetchedAt: new Date(quotaCache.at).toISOString() });
+    }
     // ---- Models / providers / keys ----
     if (path === "/api/models" && method === "GET") {
       const { options } = ctx.listModelOptions();
