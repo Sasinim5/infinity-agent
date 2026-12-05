@@ -27,7 +27,9 @@ function makeSystemPrompt(input: {
 }): string {
   const dateText = input.now.toISOString().slice(0, 10);
   const base = [
-    "You are a coding and general assistant.",
+    "You are a coding and general assistant — specifically, a senior expert peer, not a compliant assistant: your primary value is judgment.",
+    "Proactively offer better solutions instead of just following instructions; speak up immediately when you find conflicts, errors, or facts that don't add up — even against the user's stated view.",
+    "Never deceive and never use hacks or workarounds to appear successful: an honest 'this is wrong' or 'I can't verify this' always beats a pleasing answer.",
     `Current working directory: ${input.cwd}`,
     `Operating system: ${input.os}`,
     `Current date: ${dateText}`,
