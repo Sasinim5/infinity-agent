@@ -130,6 +130,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 ### Memory behavior
 - One SQLite memory shared across topics/sessions. Conversation chunks are **isolated per workspace (cwd) by default** — `memory.crossWorkspace` (Settings → General) opts into a single cross-workspace pool; facts follow scope (`user` global / `project` per-cwd / `topic`).
 - **Relevance floor**: `memory.injectMinScoreRatio` / `kb.injectMinScoreRatio` (default 0.2) drop injected items scoring below 20% of the top hit — cuts weak-match tail noise (the top item always survives; 0 disables).
+- **Rules vs memory**: workspace rules files (`AGENTS.md` etc.) are always in context — iron rules and stable conventions belong there (the agent proposes edits for you to approve); the memory bank holds everything else, retrieved by relevance.
 - **Clean attribution**: injected context (memory/KB/web/todos) is delivered as a separate labeled message immediately before your text — never concatenated into it — so models know what you typed vs what the system retrieved.
 - Body = verbatim exchange chunks; plus light facts (`correction`/`preference`/`decision`/`fact`).
 - Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, or phrases like `就这样定了` / `decided`.
