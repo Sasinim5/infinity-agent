@@ -446,7 +446,7 @@ export class ToolRegistry {
             ...tool.schema,
             function: {
               ...tool.schema.function,
-              description: `${tool.schema.function.description ?? ""}\n\nAvailable sub-agent models for the optional \`model\` arg (pick the one that fits the task; omit to use the first):\n${list}\nCost discipline: prefer the cheapest model that fits the task — reserve flagship/premium models for work that genuinely needs strong reasoning; mechanical and bulk work goes to cheap models.`,
+              description: `${tool.schema.function.description ?? ""}\n\nSub-agent model pool — ALWAYS set the \`model\` arg explicitly: judge the task's needs against the labels below and pick the cheapest model that fits (reserve flagship/premium models for work that genuinely needs strong reasoning; mechanical and bulk work goes to cheap models). The pool:\n${list}`,
             },
           };
         }
