@@ -2347,7 +2347,7 @@ async function testProxy() {
 function onConfigChanged(keys) {
   for (const k of keys) {
     if (k === 'routerMode') { /* hello carries it; re-read via config */ api('/api/config').then((c) => { state.routerMode = c?.router?.mode || state.routerMode; renderRouterSeg(); }).catch(() => { }); }
-    if (k === 'keys' || k === 'providers') { loadKeys(); loadModelsData(); }
+    if (k === 'keys' || k === 'providers') { loadKeys(); loadModelsData(); loadQuotas(true); /* active key changed → refetch quotas (server cache is key-fingerprinted) */ }
     if (k === 'models' || k === 'mainModel') { loadConfigModels(); loadModelsData(); }
     if (k === 'tasksModels') loadSubModels();
     if (k === 'catalog') loadCatalog();

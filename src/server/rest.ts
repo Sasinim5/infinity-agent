@@ -2,7 +2,7 @@ import { readFile, readdir, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
@@ -18,9 +18,10 @@ import { GOOGLE_OAUTH_FLOW } from "../model/gemini";
 import { getPresetModelSuggestions } from "../model/presets";
 import { fetchProviderQuota, type ProviderQuota } from "../model/quota";
 
-/** In-memory quota cache (5 min) shared by /api/quotas. */
+/** In-memory quota cache (5 min) shared by /api/quotas; fingerprinted by the
+    active keys so switching keys invalidates it automatically. */
 const QUOTA_CACHE_MS = 5 * 60 * 1000;
-let quotaCache: { at: number; quotas: ProviderQuota[] } | null = null;
+let quotaCache: { at: number; fingerprint: string; quotas: ProviderQuota[] } | null = null;
 import type { Hub } from "./hub";
 
 /** In-flight GitHub Copilot device flows (flowId -> state). */
@@ -484,26 +485,31 @@ export async function handleRest(
     if (path === "/api/quotas" && method === "GET") {
       const now = Date.now();
       const force = url.searchParams.get("refresh") === "1";
-      if (force || !quotaCache || now - quotaCache.at > QUOTA_CACHE_MS) {
-        const providers = ctx.getProviderState();
-        const jobs: Array<Promise<ProviderQuota | null>> = [];
-        for (const id of ctx.providerIdsSorted()) {
-          const provider = providers[id];
-          if (!provider || provider.local) continue;
-          const key = ctx.credentials.resolveApiKey(
-            id,
-            provider.apiKeyEnv,
-            provider.catalogApiKeyEnvs ?? [],
-          ).apiKey;
-          if (!key) continue;
-          jobs.push(fetchProviderQuota(id, key, ctx.config.search.proxyURL));
-        }
-        const settled = await Promise.allSettled(jobs);
+      // Resolve keys first: the cache is fingerprinted by the active keys so a
+      // key switch (same provider, different key) never serves stale numbers.
+      const providers = ctx.getProviderState();
+      const jobs: Array<{ id: string; job: Promise<ProviderQuota | null> }> = [];
+      const fpParts: string[] = [];
+      for (const id of ctx.providerIdsSorted()) {
+        const provider = providers[id];
+        if (!provider || provider.local) continue;
+        const key = ctx.credentials.resolveApiKey(
+          id,
+          provider.apiKeyEnv,
+          provider.catalogApiKeyEnvs ?? [],
+        ).apiKey;
+        if (!key) continue;
+        fpParts.push(`${id}:${createHash("sha256").update(key).digest("hex").slice(0, 10)}`);
+        jobs.push({ id, job: fetchProviderQuota(id, key, ctx.config.search.proxyURL) });
+      }
+      const fingerprint = fpParts.join("|");
+      if (force || !quotaCache || quotaCache.fingerprint !== fingerprint || now - quotaCache.at > QUOTA_CACHE_MS) {
+        const settled = await Promise.allSettled(jobs.map((j) => j.job));
         const quotas = settled
           .filter((r): r is PromiseFulfilledResult<ProviderQuota | null> => r.status === "fulfilled")
           .map((r) => r.value)
           .filter((q): q is ProviderQuota => q !== null);
-        quotaCache = { at: now, quotas };
+        quotaCache = { at: now, fingerprint, quotas };
       }
       return json({ quotas: quotaCache.quotas, fetchedAt: new Date(quotaCache.at).toISOString() });
     }

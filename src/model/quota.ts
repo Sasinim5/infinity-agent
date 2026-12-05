@@ -96,33 +96,55 @@ async function kimiQuota(key: string, proxyURL: string | null): Promise<Omit<Pro
   const data = await getJson("https://api.kimi.com/coding/v1/usages", key, proxyURL);
   if (!data) return null;
   const usage = data.usage as Record<string, unknown> | undefined;
-  if (!usage) return null;
-  const limit = num(usage.limit);
-  const used = num(usage.used);
-  const remaining = num(usage.remaining);
-  const resetAt = typeof usage.resetTime === "string" ? usage.resetTime : null;
-  if (remaining === null || limit === null) return null;
-  const detail = [`usage: ${used ?? "?"}/${limit} (${remaining} remaining)`];
-  if (resetAt) detail.push(`resets ${resetAt.slice(0, 10)}`);
-  const windows = Array.isArray(data.limits) ? (data.limits as Array<Record<string, unknown>>) : [];
-  for (const w of windows) {
-    const win = w.window as Record<string, unknown> | undefined;
-    const det = w.detail as Record<string, unknown> | undefined;
-    if (win && det) {
-      detail.push(
-        `rate window ${String(win.duration)} ${String(win.timeUnit).replace("TIME_UNIT_", "").toLowerCase()}: ${String(det.remaining)}/${String(det.limit)} left`,
-      );
-    }
+  const weeklyLimit = num(usage?.limit);
+  const weeklyUsed = num(usage?.used);
+  const weeklyRemaining = num(usage?.remaining);
+  const weeklyReset = typeof usage?.resetTime === "string" ? usage.resetTime : null;
+
+  // Prefer the shortest rate window (the 5-hour window is the operative limit,
+  // like Claude Code's); the weekly cap goes to the detail lines.
+  const windows = (Array.isArray(data.limits) ? (data.limits as Array<Record<string, unknown>>) : [])
+    .map((w) => {
+      const win = w.window as Record<string, unknown> | undefined;
+      const det = w.detail as Record<string, unknown> | undefined;
+      const durationMin =
+        num(win?.duration) !== null && String(win?.timeUnit).includes("HOUR")
+          ? (num(win?.duration) ?? 0) * 60
+          : num(win?.duration) ?? 0;
+      return {
+        durationMin,
+        limit: num(det?.limit),
+        remaining: num(det?.remaining),
+        reset: typeof det?.resetTime === "string" ? det.resetTime : null,
+      };
+    })
+    .filter((w) => w.limit !== null && w.remaining !== null)
+    .sort((a, b) => a.durationMin - b.durationMin);
+  const win = windows[0] ?? null;
+
+  const detail: string[] = [];
+  if (win) {
+    detail.push(`rate window (${Math.round(win.durationMin / 60)}h): ${win.remaining}/${win.limit} left`);
+    if (win.reset) detail.push(`window resets ${win.reset.slice(0, 16).replace("T", " ")}`);
   }
+  if (weeklyLimit !== null && weeklyRemaining !== null) {
+    detail.push(`weekly: ${weeklyUsed ?? "?"}/${weeklyLimit} used (${weeklyRemaining} remaining)`);
+    if (weeklyReset) detail.push(`weekly resets ${weeklyReset.slice(0, 10)}`);
+  }
+
+  // Chip: 5h-window usage percent when available, else weekly.
+  const effLimit = win?.limit ?? weeklyLimit;
+  const effRemaining = win?.remaining ?? weeklyRemaining;
+  if (effLimit === null || effRemaining === null) return null;
   return {
     kind: "requests",
-    label: `${Math.round(((limit - remaining) / limit) * 100)}%`,
-    remaining,
-    limit,
-    percentRemaining: (remaining / limit) * 100,
-    resetAt,
+    label: `${Math.round(((effLimit - effRemaining) / effLimit) * 100)}%`,
+    remaining: effRemaining,
+    limit: effLimit,
+    percentRemaining: (effRemaining / effLimit) * 100,
+    resetAt: win?.reset ?? weeklyReset,
     detail,
-    low: remaining / limit < 0.1,
+    low: effRemaining / effLimit < 0.1,
   };
 }
 
