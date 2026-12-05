@@ -1961,6 +1961,7 @@ async function loadModelsData() {
       }
     }
     renderModelPill();
+    renderQuotaPill(); /* quota chip follows the current provider on model/subscription switch */
     fillSubModelSelect(); /* sub-agent model dropdown sources from /api/models (keyed providers only) */
   } catch { /* keep old */ }
 }
