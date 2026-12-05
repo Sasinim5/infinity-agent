@@ -839,6 +839,9 @@ export class SessionRuntime {
       if (memoryService.hasConfirmationPhrase(input)) {
         const allTopicMessages = store.getAllTopicMessages(topic.id);
         memoryService.confirmRecentTopicProposedDecisions(topic.id, allTopicMessages);
+        // Approval also confirms recently proposed conventions/facts (the
+        // agent's autonomous choices the user just endorsed).
+        memoryService.confirmRecentTopicProposedFacts(topic.id, allTopicMessages);
       }
 
       await topicService.refreshTopicRepresentation(topic.id);

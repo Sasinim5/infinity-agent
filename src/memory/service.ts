@@ -67,9 +67,16 @@ const CONFIRMATION_PHRASES = [
   "就这么定",
   "确定了",
   "定了",
+  "你说得对",
+  "你说的对",
+  "没错",
+  "就这样吧",
+  "就这样",
   "confirmed",
   "let's go with",
   "decided",
+  "exactly",
+  "good call",
 ];
 
 const REMEMBER_PHRASES = ["记住", "remember", "以后都", "不要再", "别再"];
@@ -391,6 +398,25 @@ export class MemoryService {
     }
     this.confirmFact(latest.id);
     return latest.id;
+  }
+
+  /** Confirm recently proposed non-decision facts in a topic (conventions the
+      agent chose and saved as proposed; the user's approval phrase confirms). */
+  confirmRecentTopicProposedFacts(topicId: string, topicMessages: MessageRow[]): number {
+    const lastThreeUser = topicMessages.filter((msg) => msg.role === "user").slice(-3);
+    if (lastThreeUser.length === 0) {
+      return 0;
+    }
+    const oldestTs = lastThreeUser[0].created_at;
+    this.store.db
+      .query(
+        "UPDATE facts SET status = 'confirmed' WHERE topic_id = ?1 AND type != 'decision' AND status = 'proposed' AND created_at >= ?2 AND valid_to IS NULL",
+      )
+      .run(topicId, oldestTs);
+    const row = this.store.db
+      .query("SELECT changes() as c")
+      .get() as { c: number };
+    return row.c;
   }
 
   confirmRecentTopicProposedDecisions(topicId: string, topicMessages: MessageRow[]): number {
