@@ -1155,10 +1155,12 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                 model: {
                   type: "string",
                   description:
-                    "Optional sub-agent model, one of the specs listed in the tool description. Omit to use the default.",
+                    "Sub-agent model spec from the pool in the tool description. REQUIRED when a pool exists — judge the task against the labels and choose explicitly.",
                 },
               },
-              required: ["prompt"],
+              required: this.subagentModels && this.subagentModels().length > 0
+                ? ["prompt", "model"]
+                : ["prompt"],
             },
           },
         },
@@ -1169,6 +1171,17 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
             throw new Error("prompt is required");
           }
           const model = this.readString(args, "model");
+          const pool = this.subagentModels?.() ?? [];
+          if (pool.length > 0 && !model) {
+            throw new Error(
+              `model is required — pick one explicitly from the pool: ${pool.map((m) => m.spec).join(", ")}`,
+            );
+          }
+          if (model && pool.length > 0 && !pool.some((m) => m.spec === model)) {
+            throw new Error(
+              `unknown model "${model}" — choose from the pool: ${pool.map((m) => m.spec).join(", ")}`,
+            );
+          }
           return this.onSpawnTask!(prompt, model);
         },
       });

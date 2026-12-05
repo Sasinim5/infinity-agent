@@ -82,6 +82,7 @@ export class TaskService {
   private readonly readOnlyPaths: string[];
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
   private readonly mcpManager?: McpManager;
+  private readonly programTaskSpec?: () => string | null;
   private readonly refineTaskTitle?: (topicId: string, taskPrompt: string, result: string) => void;
   private readonly resolveTaskModel: (spec: string | null) => {
     model: ModelPort;
@@ -130,6 +131,9 @@ export class TaskService {
     onTaskDoneNotice: (sessionId: string, line: string) => void;
     /** MCP tools join write-capable task registries (with enforcement gates). */
     mcpManager?: McpManager;
+    /** Static cheap-tier spec for PROGRAM-created tasks (KB builds, model
+        research) where neither a model nor a human is in the loop to judge. */
+    programTaskSpec?: () => string | null;
     /** Re-title a task's topic from the completed result (fire-and-forget). */
     refineTaskTitle?: (topicId: string, taskPrompt: string, result: string) => void;
     /** Resolve the model for a task run: honors the task's requested spec
@@ -154,6 +158,7 @@ export class TaskService {
     this.readOnlyPaths = input.readOnlyPaths ?? [];
     this.onTaskDoneNotice = input.onTaskDoneNotice;
     this.mcpManager = input.mcpManager;
+    this.programTaskSpec = input.programTaskSpec;
     this.refineTaskTitle = input.refineTaskTitle;
     this.resolveTaskModel = input.resolveTaskModel;
   }
@@ -203,12 +208,13 @@ export class TaskService {
   createStandaloneTask(sessionId: string, prompt: string): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();
+    const modelSpec = this.programTaskSpec?.() ?? null;
     this.store.db
       .query(
-        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, created_at, updated_at)
-         VALUES(?1, ?2, ?2, ?3, 'queued', NULL, ?4, ?5)`,
+        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, created_at, updated_at)
+         VALUES(?1, ?2, ?2, ?3, 'queued', NULL, ?4, ?5, ?6)`,
       )
-      .run(sessionId, topic.id, prompt, ts, ts);
+      .run(sessionId, topic.id, prompt, modelSpec, ts, ts);
     const row = this.store.db
       .query("SELECT last_insert_rowid() as id")
       .get() as { id: number };

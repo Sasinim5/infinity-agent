@@ -558,27 +558,29 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     return out;
   };
 
+  const fleetUsable = (entryProvider: string): boolean => {
+    const provider = providerState[entryProvider];
+    if (!provider) {
+      return false;
+    }
+    if (provider.local) {
+      return true;
+    }
+    return (
+      credentials.resolveApiKey(
+        provider.id,
+        provider.apiKeyEnv,
+        provider.catalogApiKeyEnvs ?? [],
+      ).apiKey !== null
+    );
+  };
+
   const resolveTaskModel = (
     spec: string | null,
   ): { model: ModelPort; name: string; fallbackFrom: string | null } => {
     // Effective candidates: explicit config when present, else auto-derived.
     const effective = getSubagentModels();
-    const usable = (entryProvider: string): boolean => {
-      const provider = providerState[entryProvider];
-      if (!provider) {
-        return false;
-      }
-      if (provider.local) {
-        return true;
-      }
-      return (
-        credentials.resolveApiKey(
-          provider.id,
-          provider.apiKeyEnv,
-          provider.catalogApiKeyEnvs ?? [],
-        ).apiKey !== null
-      );
-    };
+    const usable = fleetUsable;
     const pick = (spec: string) => {
       const slash = spec.indexOf("/");
       const created = createModel(
@@ -592,7 +594,6 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         name: `${created.providerName}/${created.modelId}`,
       };
     };
-    const firstUsable = effective.find((e) => usable(e.spec.slice(0, e.spec.indexOf("/"))));
     if (spec) {
       const entry = effective.find((e) => e.spec === spec);
       if (entry && usable(entry.spec.slice(0, entry.spec.indexOf("/")))) {
@@ -608,28 +609,32 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         fallbackFrom: spec,
       };
     }
-    // No explicit pick (shouldn't happen — the dispatch guidance demands an
-    // explicit choice): fall back to the CHEAPEST-signal entry, not the first,
-    // so list order carries no semantics.
-    const cheapSignal = /(fast|cheap|flash|haiku|highspeed|lite|air|nano|balanced|mini(?!max))/i;
-    const flagshipSignal = /(flagship|premium)/i;
-    const usableEntries = effective.filter((e) => usable(e.spec.slice(0, e.spec.indexOf("/"))));
-    const cheapest =
-      usableEntries.find((e) => cheapSignal.test(e.label) && !flagshipSignal.test(e.label)) ??
-      usableEntries.find((e) => !flagshipSignal.test(e.label)) ??
-      firstUsable;
-    if (cheapest) {
-      try {
-        return { ...pick(cheapest.spec), fallbackFrom: null };
-      } catch {
-        // fall through to main model
-      }
-    }
+    // No explicit pick: the caller decides who judges. spawn_task enforces an
+    // explicit model at the schema level, so reaching this means a human
+    // dispatched /task without a model — use their current main model (the
+    // human's own choice), never a program-guessed "cheapest" regex.
     return {
       model,
       name: `${mainSelection.provider}/${mainSelection.model}`,
       fallbackFrom: null,
     };
+  };
+
+  /** Static cheap-tier pick for PROGRAM-created tasks (KB builds, model
+      research) where no model or human is in the loop to judge — a documented
+      necessary evil, not a dispatch mechanism. */
+  const cheapestFleetSpec = (): string | null => {
+    const pool = getSubagentModels();
+    if (pool.length === 0) return null;
+    const cheapSignal = /(fast|cheap|flash|haiku|highspeed|lite|air|nano|balanced|mini(?!max))/i;
+    const flagshipSignal = /(flagship|premium)/i;
+    const usablePool = pool.filter((e) => fleetUsable(e.spec.slice(0, e.spec.indexOf("/"))));
+    const entry =
+      usablePool.find((e) => cheapSignal.test(e.label) && !flagshipSignal.test(e.label)) ??
+      usablePool.find((e) => !flagshipSignal.test(e.label)) ??
+      usablePool[0] ??
+      null;
+    return entry ? entry.spec : null;
   };
 
   const taskService = new TaskService({
@@ -647,6 +652,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     readOnlyPaths: config.tools.readOnlyPaths,
     mcpManager,
     resolveTaskModel,
+    programTaskSpec: cheapestFleetSpec,
     refineTaskTitle: (topicId, taskPrompt, result) =>
       topicService.refineTaskTitle(topicId, taskPrompt, result),
     onTaskDoneNotice: (_sessionId, line) => {
