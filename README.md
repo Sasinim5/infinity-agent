@@ -12,6 +12,7 @@ A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everythi
 
 Most agents forget between sessions and only know what the model was trained on. Infinity Agent is built around three program-driven mechanisms (no reliance on model self-discipline):
 
+**General-purpose by design.** Project and coding work is its best-tuned use case, but nothing in the core is code-specific — the same memory, knowledge base, task fleet, and MCP tools serve research, writing, analysis, operations, or any domain where an agent that remembers and learns pays off.
 - **Never forget** — every exchange is stored verbatim and retrieved across all sessions/topics (SQLite FTS5 + optional vectors). Decisions are two-state (`proposed` → `confirmed`) with end-of-answer conflict reminders.
 - **Self-growing knowledge base** — web searches and fetches automatically seed domains, outline, and index content; hot nodes expand to full text in the background; stale content re-verifies itself on hit. When it finds a new domain, it asks you (or judges sustained interest and builds it proactively).
 - **Sub-agents with a verification loop** — dispatch well-specified work to isolated background agents with live progress streaming; when they finish, a main-agent turn **automatically verifies the result against acceptance criteria** and can send it back for revision (bounded), then reports to you.
