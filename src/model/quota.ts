@@ -60,9 +60,15 @@ async function copilotQuota(key: string, proxyURL: string | null): Promise<Omit<
     const entitlement = num(premium.entitlement);
     const percent = num(premium.percent_remaining);
     if (remaining === null) return null;
+    const usedPercent =
+      percent !== null
+        ? 100 - percent
+        : entitlement
+          ? ((entitlement - remaining) / entitlement) * 100
+          : null;
     return {
       kind: "requests",
-      label: entitlement ? `${remaining}/${entitlement}` : `${remaining}`,
+      label: usedPercent !== null ? `${Math.round(usedPercent)}%` : `${remaining}`,
       remaining,
       limit: entitlement ?? undefined,
       percentRemaining: percent ?? undefined,
@@ -110,7 +116,7 @@ async function kimiQuota(key: string, proxyURL: string | null): Promise<Omit<Pro
   }
   return {
     kind: "requests",
-    label: `${remaining}/${limit}`,
+    label: `${Math.round(((limit - remaining) / limit) * 100)}%`,
     remaining,
     limit,
     percentRemaining: (remaining / limit) * 100,
