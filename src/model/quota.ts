@@ -95,56 +95,98 @@ async function copilotQuota(key: string, proxyURL: string | null): Promise<Omit<
 async function kimiQuota(key: string, proxyURL: string | null): Promise<Omit<ProviderQuota, "provider"> | null> {
   const data = await getJson("https://api.kimi.com/coding/v1/usages", key, proxyURL);
   if (!data) return null;
-  const usage = data.usage as Record<string, unknown> | undefined;
-  const weeklyLimit = num(usage?.limit);
-  const weeklyUsed = num(usage?.used);
-  const weeklyRemaining = num(usage?.remaining);
-  const weeklyReset = typeof usage?.resetTime === "string" ? usage.resetTime : null;
-
-  // Prefer the shortest rate window (the 5-hour window is the operative limit,
-  // like Claude Code's); the weekly cap goes to the detail lines.
-  const windows = (Array.isArray(data.limits) ? (data.limits as Array<Record<string, unknown>>) : [])
-    .map((w) => {
-      const win = w.window as Record<string, unknown> | undefined;
-      const det = w.detail as Record<string, unknown> | undefined;
-      const durationMin =
-        num(win?.duration) !== null && String(win?.timeUnit).includes("HOUR")
-          ? (num(win?.duration) ?? 0) * 60
-          : num(win?.duration) ?? 0;
-      return {
-        durationMin,
-        limit: num(det?.limit),
-        remaining: num(det?.remaining),
-        reset: typeof det?.resetTime === "string" ? det.resetTime : null,
-      };
-    })
-    .filter((w) => w.limit !== null && w.remaining !== null)
-    .sort((a, b) => a.durationMin - b.durationMin);
-  const win = windows[0] ?? null;
-
+  const parts: string[] = [];
   const detail: string[] = [];
-  if (win) {
-    detail.push(`rate window (${Math.round(win.durationMin / 60)}h): ${win.remaining}/${win.limit} left`);
-    if (win.reset) detail.push(`window resets ${win.reset.slice(0, 16).replace("T", " ")}`);
-  }
-  if (weeklyLimit !== null && weeklyRemaining !== null) {
-    detail.push(`weekly: ${weeklyUsed ?? "?"}/${weeklyLimit} used (${weeklyRemaining} remaining)`);
-    if (weeklyReset) detail.push(`weekly resets ${weeklyReset.slice(0, 10)}`);
+  let minRemainingRatio = 1;
+  let effReset: string | null = null;
+  const pushWindow = (name: string, usedRatio: number, reset: string | null) => {
+    const usedPct = Math.round(usedRatio * 100);
+    parts.push(`${usedPct}%`);
+    detail.push(
+      `${name}: ${usedPct}% used${reset ? `, resets ${reset.slice(0, 16).replace("T", " ")}` : ""}`,
+    );
+    minRemainingRatio = Math.min(minRemainingRatio, Math.max(0, 1 - usedRatio));
+    if (!effReset && reset) effReset = reset;
+  };
+
+  // New response shape: usages: { limit_5h: {used_ratio, reset_time},
+  // limit_month_code, limit_month_total, ... } — every entry is a constraining
+  // window; show them all (a full 5h window is useless when the month is spent).
+  const usages = data.usages as
+    | Record<string, { used_ratio?: number; reset_time?: string }>
+    | undefined;
+  if (usages && typeof usages === "object") {
+    const names: Record<string, string> = {
+      limit_5h: "5h window",
+      limit_week: "weekly",
+      limit_week_total: "weekly",
+      limit_month_code: "monthly",
+      limit_month_total: "monthly",
+    };
+    const prefer = ["limit_5h", "limit_week", "limit_week_total", "limit_month_code", "limit_month_total"];
+    const handled = new Set<string>();
+    for (const k of prefer) {
+      const w = usages[k];
+      if (!w || typeof w.used_ratio !== "number") continue;
+      // month_total duplicates month_code when nearly identical — show one.
+      if (
+        k === "limit_month_total" &&
+        typeof usages.limit_month_code?.used_ratio === "number" &&
+        Math.abs(usages.limit_month_code.used_ratio - w.used_ratio) < 0.02
+      ) {
+        handled.add(k); // mark handled so the catch-all loop below skips it too
+        continue;
+      }
+      pushWindow(names[k] ?? k, w.used_ratio, typeof w.reset_time === "string" ? w.reset_time : null);
+      handled.add(k);
+    }
+    for (const [k, w] of Object.entries(usages)) {
+      if (handled.has(k) || !w || typeof w.used_ratio !== "number") continue;
+      pushWindow(names[k] ?? k, w.used_ratio, typeof w.reset_time === "string" ? w.reset_time : null);
+    }
   }
 
-  // Chip: 5h-window usage percent when available, else weekly.
-  const effLimit = win?.limit ?? weeklyLimit;
-  const effRemaining = win?.remaining ?? weeklyRemaining;
-  if (effLimit === null || effRemaining === null) return null;
+  // Old response shape fallback: usage {limit, used, remaining} + limits[] windows.
+  if (parts.length === 0) {
+    const usage = data.usage as Record<string, unknown> | undefined;
+    const weeklyLimit = num(usage?.limit);
+    const weeklyUsed = num(usage?.used);
+    const weeklyRemaining = num(usage?.remaining);
+    const weeklyReset = typeof usage?.resetTime === "string" ? usage.resetTime : null;
+    const windows = (Array.isArray(data.limits) ? (data.limits as Array<Record<string, unknown>>) : [])
+      .map((w) => {
+        const win = w.window as Record<string, unknown> | undefined;
+        const det = w.detail as Record<string, unknown> | undefined;
+        const durationMin =
+          num(win?.duration) !== null && String(win?.timeUnit).includes("HOUR")
+            ? (num(win?.duration) ?? 0) * 60
+            : num(win?.duration) ?? 0;
+        return {
+          durationMin,
+          limit: num(det?.limit),
+          remaining: num(det?.remaining),
+          reset: typeof det?.resetTime === "string" ? det.resetTime : null,
+        };
+      })
+      .filter((w) => w.limit !== null && w.remaining !== null)
+      .sort((a, b) => a.durationMin - b.durationMin);
+    const win = windows[0] ?? null;
+    if (win && win.limit !== null && win.remaining !== null) {
+      pushWindow(`${Math.round(win.durationMin / 60)}h window`, (win.limit - win.remaining) / win.limit, win.reset);
+    }
+    if (weeklyLimit !== null && weeklyRemaining !== null) {
+      pushWindow(`weekly (${weeklyUsed ?? "?"}/${weeklyLimit})`, (weeklyLimit - weeklyRemaining) / weeklyLimit, weeklyReset);
+    }
+  }
+
+  if (parts.length === 0) return null;
   return {
     kind: "requests",
-    label: `${Math.round(((effLimit - effRemaining) / effLimit) * 100)}%`,
-    remaining: effRemaining,
-    limit: effLimit,
-    percentRemaining: (effRemaining / effLimit) * 100,
-    resetAt: win?.reset ?? weeklyReset,
+    label: parts.join("/"),
+    percentRemaining: minRemainingRatio * 100,
+    resetAt: effReset,
     detail,
-    low: effRemaining / effLimit < 0.1,
+    low: minRemainingRatio < 0.1,
   };
 }
 
