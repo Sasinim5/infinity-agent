@@ -141,7 +141,21 @@ async function main(): Promise<void> {
     // notice waits for the next natural turn). The revise loop stays bounded
     // by MAX_REVISIONS inside verifyTask.
     if (event.state === "done" && event.inboxTopicId && ctx.config.tasks.autoVerify) {
-      const verifyText = `[System] Background task #${event.taskId} finished and is pending your verification. Its result and full work history are in the task topic. Review the result against the ACCEPTANCE CRITERIA in the original task prompt, then call task_verify(id=${event.taskId}, verdict="accept") or task_verify(id=${event.taskId}, verdict="revise", feedback="..."). Perform the verification now — do not just acknowledge.`;
+      // The verifier runs in the PARENT topic and has no tool to read the task
+      // topic — hand it the full (bounded) result, or it can only judge the
+      // 260-char inbox excerpt and burns revisions demanding compression.
+      const doneTask = ctx.taskService.getTask(event.taskId, event.sessionId);
+      const fullResult = (doneTask?.result ?? "").slice(0, 6000);
+      const truncatedNote =
+        doneTask?.result && doneTask.result.length > 6000 ? " (truncated at 6000 chars)" : "";
+      const verifyText =
+        `[System] Background task #${event.taskId} finished and is pending your verification. ` +
+        `Review the result below against the ACCEPTANCE CRITERIA in the original task prompt ` +
+        `(full work history is in the task topic), then call task_verify(id=${event.taskId}, verdict="accept") ` +
+        `or task_verify(id=${event.taskId}, verdict="revise", feedback="...").\n\n` +
+        `--- TASK RESULT${truncatedNote} ---\n${fullResult}\n--- END RESULT ---\n\n` +
+        `Perform the verification now — judge the CONTENT against the acceptance criteria. ` +
+        `Do not ask the executor to shorten or reformat the result for your convenience.`;
       void tryAutoTaskVerifyTurn(
         ctx,
         hub,

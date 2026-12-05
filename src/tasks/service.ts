@@ -613,7 +613,7 @@ export class TaskService {
       targetTopicId: task.parent_topic_id,
       sender: "task-runner",
       priority: "info",
-      content: `Task #${task.id} finished and AWAITS YOUR VERIFICATION: ${truncate(resultText.replace(/\s+/g, " ").trim(), 260)} — check it against the task's ACCEPTANCE CRITERIA, then call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="...").`,
+      content: `Task #${task.id} finished and AWAITS YOUR VERIFICATION: ${truncate(resultText.replace(/\s+/g, " ").trim(), 260)} (excerpt — the verification turn receives the full result) — call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="...").`,
     });
     this.onTaskDoneNotice(task.session_id, `[task #${task.id} done, pending review] ${topic.title}`);
     this.onTaskEvent?.({
