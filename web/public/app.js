@@ -1057,6 +1057,7 @@ function onTurnEnd(msg) {
   }
   if (msg.sessionId === state.currentSessionId) updateComposerState();
   loadTopics(msg.sessionId);
+  loadQuotas(); /* quota changes when the model is used — refresh after each turn (server caches 5min) */
   if (currentPane() === 'memory' && msg.sessionId === state.currentSessionId) loadMemory();
   if (currentPane() === 'todos' && msg.sessionId === state.currentSessionId) loadTodos();
 }
@@ -2779,4 +2780,6 @@ updateComposerState();
 // client would otherwise sit on a reconnecting socket without ever seeing the
 // gate. One cheap probe surfaces 401 immediately.
 api('/api/config').catch(() => { /* 401 handler shows the gate */ });
+// Quota backstop: refresh every 10min even without turns (server caches 5min).
+setInterval(() => { if (wsAlive) loadQuotas(); }, 10 * 60 * 1000);
 connect();
