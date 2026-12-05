@@ -147,13 +147,17 @@ export interface McpServerEntry {
   url?: string;
   headers?: Record<string, string>;
   enabled?: boolean;
-  /** Workspace path prefixes where this server's tools take priority: while the
-      server is connected, direct file writes (edit_file/write_file) inside these
-      workspaces are rejected in favor of the server's MCP tools. */
+  /** Workspace path prefixes where this server's tools take priority. The
+      special value "auto" binds to the project path the server itself reports
+      (see enforceProbe) — the enforcement follows whatever project the
+      attached editor has open, no hardcoded paths. */
   enforceFor?: string[];
   /** Restrict enforcement to these file extensions (e.g. [".tscn", ".gd"]).
       Absent = every file write in the enforced workspace is gated. */
   enforceExtensions?: string[];
+  /** How to ask the server for its attached project path when enforceFor
+      contains "auto". Defaults to godot-ai's session_manage. */
+  enforceProbe?: { tool: string; args?: Record<string, unknown>; field?: string };
 }
 
 export interface McpConfig {
@@ -793,6 +797,17 @@ function mergeConfig(partial: unknown): AgentConfig {
                 .filter((e): e is string => typeof e === "string" && e.length > 0)
                 .map((e) => (e.startsWith(".") ? e.toLowerCase() : `.${e.toLowerCase()}`))
             : undefined,
+          enforceProbe:
+            isObject(raw.enforceProbe) && typeof raw.enforceProbe.tool === "string"
+              ? {
+                  tool: raw.enforceProbe.tool,
+                  args: isObject(raw.enforceProbe.args) ? raw.enforceProbe.args : undefined,
+                  field:
+                    typeof raw.enforceProbe.field === "string"
+                      ? raw.enforceProbe.field
+                      : undefined,
+                }
+              : undefined,
         }))
         .filter((entry) => entry.name.length > 0 && ((entry.command?.length ?? 0) > 0 || !!entry.url)),
     },

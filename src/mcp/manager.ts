@@ -45,6 +45,12 @@ export class McpManager {
       self-heals instead of staying errored until restart. */
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly retryDelay = new Map<string, number>();
+  /** Auto-bound project paths (enforceFor: ["auto"]): the path the server
+      itself reports (e.g. the Godot editor's open project), probed after
+      connect and lazily refreshed — enforcement follows the attached project
+      instead of a hardcoded workspace list. */
+  private readonly attachedProjects = new Map<string, { path: string | null; probedAt: number }>();
+  private static readonly PROBE_TTL_MS = 60000;
 
   constructor(
     configs: McpServerConfig[],
@@ -141,6 +147,9 @@ export class McpManager {
       entry.state.status = "connected";
       entry.state.error = null;
       this.clearRetry(name);
+      if ((entry.config.enforceFor ?? []).some((p) => p.toLowerCase() === "auto")) {
+        void this.probeAttachedProject(name);
+      }
     } catch (error) {
       entry.state.status = "error";
       entry.state.tools = [];
@@ -239,6 +248,34 @@ export class McpManager {
    * null when no enforcement applies (server missing/errored → fallback to
    * normal file tools, exactly the requested behavior).
    */
+  /** Probe the project path the server reports (enforceFor: ["auto"]). */
+  private async probeAttachedProject(name: string): Promise<string | null> {
+    const entry = this.servers.get(name);
+    if (!entry || entry.state.status !== "connected") {
+      return null;
+    }
+    const cached = this.attachedProjects.get(name);
+    if (cached && Date.now() - cached.probedAt < McpManager.PROBE_TTL_MS) {
+      return cached.path;
+    }
+    const probe = entry.config.enforceProbe ?? {
+      tool: "session_manage",
+      args: { op: "list" } as Record<string, unknown>,
+      field: "project_path",
+    };
+    let path: string | null = null;
+    try {
+      const raw = await entry.client.callTool(probe.tool, probe.args ?? {}, 15000);
+      const field = probe.field ?? "project_path";
+      const m = raw.match(new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`));
+      path = m ? m[1].replace(/\\\\/g, "\\") : null;
+    } catch {
+      path = null;
+    }
+    this.attachedProjects.set(name, { path, probedAt: Date.now() });
+    return path;
+  }
+
   enforcementFor(
     workspaceCwd: string,
     filePath?: string,
@@ -257,7 +294,18 @@ export class McpManager {
         continue;
       }
       const prefixes = entry.config.enforceFor ?? [];
-      if (!prefixes.some((prefix) => cwdNorm.startsWith(normalize(prefix)))) {
+      const staticPrefixes = prefixes.filter((p) => p.toLowerCase() !== "auto");
+      let matched = staticPrefixes.some((prefix) => cwdNorm.startsWith(normalize(prefix)));
+      if (!matched && prefixes.some((p) => p.toLowerCase() === "auto")) {
+        const cached = this.attachedProjects.get(entry.config.name);
+        if (!cached || Date.now() - cached.probedAt >= McpManager.PROBE_TTL_MS) {
+          void this.probeAttachedProject(entry.config.name); // async refresh; use cached value now
+        }
+        if (cached?.path) {
+          matched = cwdNorm.startsWith(normalize(cached.path));
+        }
+      }
+      if (!matched) {
         continue;
       }
       const extensions = entry.config.enforceExtensions?.length
