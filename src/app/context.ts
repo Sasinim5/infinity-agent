@@ -85,10 +85,10 @@ export interface ResolvedProviderState extends RuntimeProviderConfig {
 }
 
 function mergeModelMetadata(
-  primary: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }>,
-  fallback: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }>,
-): Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }> {
-  const out: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }> = {};
+  primary: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; vision?: boolean; endpoints?: string[] }>,
+  fallback: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; vision?: boolean; endpoints?: string[] }>,
+): Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; vision?: boolean; endpoints?: string[] }> {
+  const out: Record<string, { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; vision?: boolean; endpoints?: string[] }> = {};
   const ids = new Set([...Object.keys(fallback), ...Object.keys(primary)]);
   for (const id of ids) {
     const p = primary[id] ?? {};
@@ -98,6 +98,7 @@ function mergeModelMetadata(
       contextWindow: p.contextWindow ?? f.contextWindow,
       maxOutput: p.maxOutput ?? f.maxOutput,
       reasoning: p.reasoning ?? f.reasoning,
+      vision: p.vision ?? f.vision,
       endpoints: p.endpoints ?? f.endpoints,
     };
   }
@@ -149,7 +150,7 @@ function buildProviderState(
     if (copilotCache && subscriptionModelIds.length > 0 && id === "github-copilot") {
       const subscriptionMeta: Record<
         string,
-        { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; endpoints?: string[] }
+        { name?: string; contextWindow?: number; maxOutput?: number; reasoning?: boolean; vision?: boolean; endpoints?: string[] }
       > = {};
       for (const m of copilotCache.models) {
         subscriptionMeta[m.id] = {
@@ -157,6 +158,7 @@ function buildProviderState(
           contextWindow: m.contextWindow,
           maxOutput: m.maxOutput,
           reasoning: m.reasoning,
+          vision: m.vision,
           endpoints: m.endpoints,
         };
       }

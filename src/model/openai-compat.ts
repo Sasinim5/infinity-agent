@@ -18,6 +18,7 @@ interface OpenAICompatOptions {
   reasoningEffort?: string;
   maxOutput?: number;
   proxyURL?: string | null;
+  vision?: boolean;
 }
 
 interface ChatChoiceDeltaToolCall {
@@ -115,6 +116,18 @@ export function findSSEBoundary(buffer: string): { index: number; width: number 
 
 function toApiMessages(messages: ChatMessage[]): Array<Record<string, unknown>> {
   return messages.map((message) => {
+    if ((message.role === "user" || message.role === "system") && message.images?.length) {
+      return {
+        role: message.role,
+        content: [
+          { type: "text", text: message.content },
+          ...message.images.map((img) => ({
+            type: "image_url",
+            image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+          })),
+        ],
+      };
+    }
     if (message.role === "assistant") {
       return {
         role: "assistant",
@@ -236,6 +249,10 @@ export class OpenAICompatModel implements ModelPort {
 
   get modelName(): string {
     return this.options.model;
+  }
+
+  get supportsVision(): boolean {
+    return this.options.vision === true;
   }
 
   get available(): boolean {

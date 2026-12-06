@@ -27,10 +27,18 @@ export interface ChatToolDefinition {
   };
 }
 
+export interface ImageContent {
+  /** base64-encoded image data (no data: prefix). */
+  data: string;
+  mimeType: string;
+}
+
 export type ChatMessage =
   | {
       role: "system" | "user";
       content: string;
+      /** Attached images (vision); adapters map them to each API's format. */
+      images?: ImageContent[];
     }
   | {
       role: "assistant";
@@ -80,6 +88,9 @@ export interface CompleteResult {
 export interface ModelPort {
   readonly modelName: string;
   readonly available: boolean;
+  /** Whether this model accepts image input; unknown models report false and
+      image content is replaced with a text note before sending. */
+  readonly supportsVision?: boolean;
   chat(messages: ChatMessage[], opts?: ChatOptions): AsyncIterable<StreamEvent>;
   complete(messages: ChatMessage[], opts?: ChatOptions): Promise<CompleteResult>;
 }

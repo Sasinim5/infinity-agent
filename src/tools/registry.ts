@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { platform } from "node:os";
 import { spawn } from "node:child_process";
-import type { ChatToolDefinition, JsonSchema } from "../model/port";
+import type { ChatToolDefinition, JsonSchema, ImageContent } from "../model/port";
 import type { SearchConfig } from "../config";
 import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
@@ -35,6 +35,8 @@ export interface ToolCallResult {
   output: string;
   durationMs: number;
   isError: boolean;
+  /** Images returned by the tool (e.g. MCP screenshots) for vision models. */
+  images?: ImageContent[];
 }
 
 export interface ToolTraceEvent {
@@ -109,7 +111,7 @@ interface ToolTurnContext {
 interface ToolDefinition {
   schema: ChatToolDefinition;
   requiresPermission: boolean;
-  run: (args: JsonRecord, ctx: ToolContext) => Promise<string>;
+  run: (args: JsonRecord, ctx: ToolContext) => Promise<string | { text: string; images: ImageContent[] }>;
 }
 
 const MAX_GREP_RESULTS = 200;
@@ -646,7 +648,9 @@ export class ToolRegistry {
     }
 
     try {
-      const rawOutput = await tool.run(parsedArgs, { cwd: this.cwd });
+      const rawResult = await tool.run(parsedArgs, { cwd: this.cwd });
+      const rawOutput = typeof rawResult === "string" ? rawResult : rawResult.text;
+      const images = typeof rawResult === "string" ? undefined : rawResult.images;
       let output = truncateOutput(rawOutput, this.maxOutputChars);
       if (request.name === "edit_file" || request.name === "write_file") {
         const path = this.readString(parsedArgs, "path");
@@ -673,6 +677,7 @@ export class ToolRegistry {
         output,
         durationMs: Date.now() - started,
         isError: false,
+        ...(images && images.length > 0 ? { images } : {}),
       };
     } catch (error) {
       const rawOutput = error instanceof Error ? error.message : String(error);

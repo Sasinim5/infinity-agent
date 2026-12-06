@@ -365,6 +365,7 @@ function mergeProviders(partial: Record<string, unknown>): Record<string, Provid
             : undefined,
         reasoning:
           typeof rawModel.reasoning === "boolean" ? rawModel.reasoning : undefined,
+        vision: typeof rawModel.vision === "boolean" ? rawModel.vision : undefined,
         endpoints: Array.isArray(rawModel.endpoints)
           ? rawModel.endpoints.filter((e): e is string => typeof e === "string")
           : undefined,

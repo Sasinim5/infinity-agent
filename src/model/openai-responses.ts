@@ -29,6 +29,7 @@ interface OpenAIResponsesOptions {
   reasoningEffort?: string;
   maxOutput?: number;
   proxyURL?: string | null;
+  vision?: boolean;
 }
 
 interface ResponsesStreamEvent {
@@ -66,7 +67,21 @@ function toResponsesInput(messages: ChatMessage[]): Array<Record<string, unknown
         items.push({ type: "message", role: "developer", content: message.content });
         break;
       case "user":
-        items.push({ type: "message", role: "user", content: message.content });
+        if (message.images?.length) {
+          items.push({
+            type: "message",
+            role: "user",
+            content: [
+              { type: "input_text", text: message.content },
+              ...message.images.map((img) => ({
+                type: "input_image",
+                image_url: `data:${img.mimeType};base64,${img.data}`,
+              })),
+            ],
+          });
+        } else {
+          items.push({ type: "message", role: "user", content: message.content });
+        }
         break;
       case "assistant": {
         if (message.content) {
@@ -169,6 +184,10 @@ export class OpenAIResponsesModel implements ModelPort {
 
   get modelName(): string {
     return this.options.model;
+  }
+
+  get supportsVision(): boolean {
+    return this.options.vision === true;
   }
 
   get available(): boolean {

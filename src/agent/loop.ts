@@ -228,6 +228,16 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           }
         }
       }
+      // Tool-returned images (e.g. MCP screenshots): ride in a follow-up user
+      // message — the one shape every vision API accepts. Non-vision models
+      // get a text note instead so the turn never breaks.
+      const images = result.images ?? [];
+      const visionOk = options.model.supportsVision === true;
+      if (images.length > 0 && !visionOk) {
+        output += `\n[${images.length} image(s) omitted: the current model has no vision support]`;
+      } else if (images.length > 0) {
+        output += `\n[${images.length} image(s) from this tool are attached in the following message]`;
+      }
       await options.onToolEvent({
         step,
         callId: call.id,
@@ -242,6 +252,13 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         tool_call_id: call.id,
         content: stringifyToolResult(result.ok, output),
       });
+      if (images.length > 0 && visionOk) {
+        messages.push({
+          role: "user",
+          content: `[Image output from tool "${call.function.name}" — ${images.length} image(s)]`,
+          images,
+        });
+      }
     }
   }
 

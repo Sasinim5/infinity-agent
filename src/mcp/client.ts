@@ -6,6 +6,7 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerEntry } from "../config";
+import type { ImageContent } from "../model/port";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -350,19 +351,33 @@ export class McpClient {
       .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
   }
 
-  async callTool(name: string, args: Record<string, unknown>, timeoutMs: number): Promise<string> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<{ text: string; images: ImageContent[] }> {
     const transport = await this.ensureInitialized(timeoutMs);
     const result = (await transport.request("tools/call", { name, arguments: args }, timeoutMs)) as
-      | { content?: Array<{ type?: string; text?: string }>; isError?: boolean }
+      | { content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>; isError?: boolean }
       | undefined;
-    const text = (result?.content ?? [])
+    const blocks = result?.content ?? [];
+    const text = blocks
       .filter((block) => block.type === "text" && typeof block.text === "string")
       .map((block) => block.text as string)
       .join("\n");
+    const images: ImageContent[] = blocks
+      .filter((block) => block.type === "image" && typeof block.data === "string" && block.data.length > 0)
+      .map((block) => ({
+        data: block.data as string,
+        mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/png",
+      }));
     if (result?.isError) {
       throw new Error(text ? text.slice(0, 400) : "mcp tool reported an error");
     }
-    return text || "(tool returned no text content)";
+    return {
+      text: text || (images.length > 0 ? "" : "(tool returned no content)"),
+      images,
+    };
   }
 
   /** Drop the transport so the next call re-spawns/re-connects and re-initializes. */

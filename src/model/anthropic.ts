@@ -16,6 +16,7 @@ interface AnthropicOptions {
   headers?: Record<string, string>;
   temperature?: number;
   maxOutput?: number;
+  vision?: boolean;
 }
 
 interface BlockState {
@@ -150,7 +151,14 @@ function toAnthropicMessages(messages: ChatMessage[]): {
       continue;
     }
     if (message.role === "user") {
-      append("user", [{ type: "text", text: message.content }]);
+      const blocks: Array<Record<string, unknown>> = [{ type: "text", text: message.content }];
+      for (const img of message.images ?? []) {
+        blocks.push({
+          type: "image",
+          source: { type: "base64", media_type: img.mimeType, data: img.data },
+        });
+      }
+      append("user", blocks);
       continue;
     }
     if (message.role === "assistant") {
@@ -243,6 +251,10 @@ export class AnthropicModel implements ModelPort {
 
   get modelName(): string {
     return this.options.model;
+  }
+
+  get supportsVision(): boolean {
+    return this.options.vision === true;
   }
 
   get available(): boolean {

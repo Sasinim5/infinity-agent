@@ -4,6 +4,7 @@
  * (`mcp__<server>__<tool>`) to the right client.
  */
 import { McpClient, type McpServerConfig, type McpToolInfo } from "./client";
+import type { ImageContent } from "../model/port";
 
 export type McpServerStatus = "connecting" | "connected" | "error";
 
@@ -265,9 +266,9 @@ export class McpManager {
     };
     let path: string | null = null;
     try {
-      const raw = await entry.client.callTool(probe.tool, probe.args ?? {}, 15000);
+      const { text } = await entry.client.callTool(probe.tool, probe.args ?? {}, 15000);
       const field = probe.field ?? "project_path";
-      const m = raw.match(new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`));
+      const m = text.match(new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`));
       path = m ? m[1].replace(/\\\\/g, "\\") : null;
     } catch {
       path = null;
@@ -322,7 +323,7 @@ export class McpManager {
     return null;
   }
 
-  async callTool(target: McpCallTarget, args: Record<string, unknown>): Promise<string> {
+  async callTool(target: McpCallTarget, args: Record<string, unknown>): Promise<{ text: string; images: ImageContent[] }> {
     const entry = this.servers.get(target.server);
     if (!entry) {
       throw new Error(`unknown MCP server "${target.server}"`);

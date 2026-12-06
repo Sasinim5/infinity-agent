@@ -156,6 +156,7 @@ export interface CopilotSubscriptionModel {
   contextWindow?: number;
   maxOutput?: number;
   reasoning?: boolean;
+  vision?: boolean;
   endpoints?: string[];
 }
 
@@ -224,13 +225,14 @@ export async function fetchCopilotModels(
           (Array.isArray(supports.reasoning_effort) && supports.reasoning_effort.length > 0) ||
           undefined
         : undefined,
+      vision: supports?.vision === true || undefined,
       endpoints: endpoints.length > 0 ? endpoints : undefined,
     });
   }
   if (models.length === 0) {
     throw new Error("copilot /models returned no usable chat models");
   }
-  return { version: 2, fetchedAt: new Date().toISOString(), apiBaseURL: session.apiBaseURL, models };
+  return { version: 3, fetchedAt: new Date().toISOString(), apiBaseURL: session.apiBaseURL, models };
 }
 
 function copilotModelsCachePath(dataDirAbs: string): string {
@@ -280,9 +282,9 @@ export function isCopilotModelsCacheStale(
   if (!cache) {
     return true;
   }
-  // Caches written before endpoint metadata existed (v1) are stale: refresh so
-  // Responses-only models become routable.
-  if (cache.version !== 2) {
+  // Caches written before endpoint metadata existed (v1) or before vision
+  // metadata (v2) are stale: refresh so routing/vision become available.
+  if (cache.version !== 3) {
     return true;
   }
   const fetchedAtMs = Date.parse(cache.fetchedAt);
@@ -298,6 +300,7 @@ export class CopilotModel implements ModelPort {
   private readonly proxyURL: string | null;
   private readonly temperature?: number;
   private readonly endpoints?: string[];
+  readonly supportsVision: boolean;
   private session: CopilotSessionToken | null = null;
 
   constructor(options: {
@@ -306,12 +309,14 @@ export class CopilotModel implements ModelPort {
     proxyURL?: string | null;
     temperature?: number;
     endpoints?: string[];
+    vision?: boolean;
   }) {
     this.oauthToken = options.oauthToken;
     this.model = options.model;
     this.proxyURL = options.proxyURL ?? null;
     this.temperature = options.temperature;
     this.endpoints = options.endpoints;
+    this.supportsVision = options.vision === true;
   }
 
   get modelName(): string {
@@ -349,6 +354,7 @@ export class CopilotModel implements ModelPort {
         headers: COPILOT_HEADERS,
         temperature: this.temperature,
         proxyURL: this.proxyURL,
+        vision: this.supportsVision,
       });
     }
     return new OpenAICompatModel({
@@ -359,6 +365,7 @@ export class CopilotModel implements ModelPort {
       headers: COPILOT_HEADERS,
       temperature: this.temperature,
       proxyURL: this.proxyURL,
+      vision: this.supportsVision,
     });
   }
 
