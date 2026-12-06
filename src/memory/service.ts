@@ -400,6 +400,38 @@ export class MemoryService {
     return latest.id;
   }
 
+  /** Behavioral confirmation: proposed decisions in this topic that have since
+      seen at least `minUserTurns` further user messages (and were never
+      superseded) auto-confirm — continued reliance on a decision without
+      correction is implicit endorsement. Returns the confirmed fact ids. */
+  autoConfirmSettledDecisions(topicId: string, minUserTurns: number): number[] {
+    if (minUserTurns <= 0) {
+      return [];
+    }
+    const db = this.store.db;
+    const rows = db
+      .query(
+        `SELECT f.id FROM facts f
+         WHERE f.topic_id = ?1 AND f.type = 'decision' AND f.status = 'proposed' AND f.valid_to IS NULL
+           -- skip decisions already replaced by a newer (still valid) entry:
+           -- those close when their replacement confirms, confirming them now
+           -- would stamp outdated content as endorsed
+           AND f.id NOT IN (
+             SELECT supersedes_id FROM facts WHERE supersedes_id IS NOT NULL AND valid_to IS NULL
+           )
+           AND (
+             SELECT COUNT(*) FROM messages m
+             WHERE m.topic_id = f.topic_id AND m.role = 'user' AND m.created_at > f.created_at
+           ) >= ?2
+         ORDER BY f.id`,
+      )
+      .all(topicId, minUserTurns) as Array<{ id: number }>;
+    for (const row of rows) {
+      this.confirmFact(row.id);
+    }
+    return rows.map((row) => row.id);
+  }
+
   /** Confirm recently proposed non-decision facts in a topic (conventions the
       agent chose and saved as proposed; the user's approval phrase confirms). */
   confirmRecentTopicProposedFacts(topicId: string, topicMessages: MessageRow[]): number {

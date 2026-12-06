@@ -1424,7 +1424,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         function: {
           name: "memory_save",
           description:
-            "Save a fact/correction/preference/decision to long-term memory. Choose scope deliberately: conclusions, decisions and corrections the user states as generally valid should be 'project' (visible in every topic of this working directory), global user preferences 'user'; use 'topic' only for details that matter solely within the current topic.",
+            "Save a fact/correction/preference/decision to long-term memory. Save only the delta — the new or changed information — never a restatement of everything already known; when the new entry replaces an earlier fact/decision, pass that entry's id as supersedes_id (look it up with memory_search first; omit the field entirely when nothing is replaced). Choose scope deliberately: conclusions, decisions and corrections the user states as generally valid should be 'project' (visible in every topic of this working directory), global user preferences 'user'; use 'topic' only for details that matter solely within the current topic.",
           parameters: {
             type: "object",
             properties: {
@@ -1445,7 +1445,11 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                 type: "array",
                 items: { type: "string" },
               },
-              supersedes_id: { type: "integer" },
+              supersedes_id: {
+                type: "integer",
+                description:
+                  "Id of the earlier fact/decision this entry replaces (it gets closed/invalidated). Omit when this entry replaces nothing — never pass 0.",
+              },
             },
             required: ["type", "content"],
           },
@@ -1471,7 +1475,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         const relatedFiles = Array.isArray(relatedFilesRaw)
           ? relatedFilesRaw.filter((v): v is string => typeof v === "string")
           : [];
-        const supersedesId = this.readInteger(args, "supersedes_id");
+        const supersedesRaw = this.readInteger(args, "supersedes_id");
+        const supersedesId = supersedesRaw && supersedesRaw > 0 ? supersedesRaw : undefined;
         const saved = this.memoryService.saveFact({
           type,
           content: redactSecrets(content),

@@ -64,6 +64,11 @@ export interface MemoryConfig {
   /** Relative relevance floor for injection: items scoring below
       topScore × ratio are dropped. 0 disables (keep everything). Default 0.2. */
   injectMinScoreRatio: number;
+  /** Behavioral confirmation: a proposed decision auto-confirms once this many
+      further user messages arrive in the same topic without it being superseded
+      (continued reliance = implicit endorsement; phrase-based confirmation still
+      works). 0 disables. Default 3. */
+  autoConfirmAfterUserTurns: number;
   compaction: MemoryCompactionConfig;
 }
 
@@ -248,6 +253,7 @@ const defaults: AgentConfig = {
     injectTokenBudget: 4000,
     crossWorkspace: false,
     injectMinScoreRatio: 0.2,
+    autoConfirmAfterUserTurns: 3,
     compaction: {
       enabled: true,
       contextBudgetTokens: 24000,
@@ -601,6 +607,11 @@ function mergeConfig(partial: unknown): AgentConfig {
         memoryInput.injectMinScoreRatio < 1
           ? memoryInput.injectMinScoreRatio
           : defaults.memory.injectMinScoreRatio,
+      autoConfirmAfterUserTurns:
+        typeof memoryInput.autoConfirmAfterUserTurns === "number" &&
+        memoryInput.autoConfirmAfterUserTurns >= 0
+          ? Math.floor(memoryInput.autoConfirmAfterUserTurns)
+          : defaults.memory.autoConfirmAfterUserTurns,
       compaction: {
         enabled:
           typeof memoryCompactionInput.enabled === "boolean"

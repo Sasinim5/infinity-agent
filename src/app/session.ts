@@ -846,6 +846,21 @@ export class SessionRuntime {
         // agent's autonomous choices the user just endorsed).
         memoryService.confirmRecentTopicProposedFacts(topic.id, allTopicMessages);
       }
+      // Behavioral confirmation (program-driven, no magic words needed): a
+      // decision the conversation has relied on for N further user turns
+      // without correction is endorsed by usage — confirm it.
+      const autoConfirmed = memoryService.autoConfirmSettledDecisions(
+        topic.id,
+        config.memory.autoConfirmAfterUserTurns,
+      );
+      if (autoConfirmed.length > 0) {
+        await logger.log("memory_auto_confirm", {
+          session_id: session.id,
+          topic_id: topic.id,
+          fact_ids: autoConfirmed,
+          threshold: config.memory.autoConfirmAfterUserTurns,
+        });
+      }
 
       await topicService.refreshTopicRepresentation(topic.id);
       topicService.scheduleTopicCardUpdate(topic.id);

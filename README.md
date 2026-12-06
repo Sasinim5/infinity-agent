@@ -134,7 +134,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - **Rules vs memory**: workspace rules files (`AGENTS.md` etc.) are always in context — iron rules and stable conventions belong there (the agent proposes edits for you to approve); the memory bank holds everything else, retrieved by relevance.
 - **Clean attribution**: injected context (memory/KB/web/todos) is delivered as a separate labeled message immediately before your text — never concatenated into it — so models know what you typed vs what the system retrieved.
 - Body = verbatim exchange chunks; plus light facts (`correction`/`preference`/`decision`/`fact`).
-- Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, or phrases like `就这样定了` / `decided`.
+- Decisions are `proposed` first; confirmed via `/decide`, `/memory confirm <id>`, phrases like `就这样定了` / `decided`, or **behaviorally** — a decision the same topic keeps relying on for `memory.autoConfirmAfterUserTurns` further user messages (default 3, 0 = off) without being superseded auto-confirms (logged as `memory_auto_confirm`); decisions already replaced by a newer entry are skipped and close when their replacement confirms.
 - Conflict reminders appear at the end of answers only when real conflicts exist; secrets are redacted before persistence.
 - Retrieval: hybrid BM25 + overlap/scope/recency/time-window boosts; numeric/symbol-only queries (`1+1=3`, `4.6.1`) fall back to substring matching.
 
