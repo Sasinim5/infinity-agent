@@ -1,8 +1,30 @@
 import type { ContextConfig, LanguageConfig, PersonaConfig } from "../config";
-import type { ChatMessage, ChatToolDefinition } from "../model/port";
+import type { ChatMessage, ChatToolDefinition, ImageContent } from "../model/port";
 import type { AgentStore, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { parseTopicCard, type TopicTodoItem } from "../topics/topics";
+
+/** Images persisted in a message's meta JSON (user uploads), if any. */
+export function imagesFromMetaJson(metaJson: string | null): ImageContent[] {
+  if (!metaJson) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(metaJson) as { images?: unknown };
+    if (!Array.isArray(parsed.images)) {
+      return [];
+    }
+    return parsed.images.filter(
+      (img): img is ImageContent =>
+        !!img &&
+        typeof img === "object" &&
+        typeof (img as ImageContent).data === "string" &&
+        typeof (img as ImageContent).mimeType === "string",
+    );
+  } catch {
+    return [];
+  }
+}
 
 export interface ContextCompositionEntry {
   block: string;
@@ -94,6 +116,8 @@ export function buildMainContext(input: {
   sessionId: string;
   topic: TopicRow;
   userMessage: string;
+  /** Images attached to the current user message (vision models). */
+  userImages?: ImageContent[];
   /** Message ids to exclude from the history window (e.g. the just-persisted
       current user message, which is appended separately as the final message). */
   excludeMessageIds?: number[];
@@ -173,9 +197,13 @@ export function buildMainContext(input: {
     input.excludeMessageIds,
   );
   for (const msg of history) {
+    // Images persisted in meta (user uploads) ride along again; adapters strip
+    // them with a text note when the active model has no vision support.
+    const images = msg.role === "user" ? imagesFromMetaJson(msg.meta_json) : [];
     messages.push({
       role: msg.role === "assistant" ? "assistant" : "user",
       content: msg.content,
+      ...(images.length > 0 ? { images } : {}),
     });
     const tok = msg.token_estimate;
     tokenEstimate += tok;
@@ -258,8 +286,14 @@ export function buildMainContext(input: {
       ].join("\n\n"),
     });
   }
-  messages.push({ role: "user", content: userMessage });
-  const userTokens = estimateTokens(userMessage);
+  const userImages = input.userImages ?? [];
+  messages.push({
+    role: "user",
+    content: userMessage,
+    ...(userImages.length > 0 ? { images: userImages } : {}),
+  });
+  // Rough vision-token cost per image so budgeting stays honest.
+  const userTokens = estimateTokens(userMessage) + userImages.length * 1100;
   tokenEstimate += userTokens;
   composition.push({
     block: "user",

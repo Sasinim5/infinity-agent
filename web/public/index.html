@@ -536,6 +536,18 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
   padding:12px 14px 6px;font-size:13.5px;line-height:1.5;max-height:160px;
 }
 .composer-box textarea::placeholder{color:var(--t-3)}
+.attach-chips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 12px 0}
+.attach-chips:empty{display:none;padding:0}
+.attach-chip{position:relative;width:46px;height:46px;border-radius:7px;overflow:hidden;border:1px solid var(--line-strong);flex:none}
+.attach-chip img{width:100%;height:100%;object-fit:cover;display:block}
+.attach-chip button{
+  position:absolute;top:1px;right:1px;width:15px;height:15px;border-radius:50%;
+  background:rgba(0,0,0,.65);color:#fff;font-size:10px;line-height:1;
+  display:flex;align-items:center;justify-content:center;cursor:pointer;border:none;padding:0;
+}
+.msg-imgs{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.msg-imgs img{max-width:220px;max-height:170px;border-radius:7px;border:1px solid var(--line);cursor:zoom-in;display:block}
+.composer-box.dragover{border-color:var(--acc-line);box-shadow:0 0 0 3px rgba(124,131,246,.18)}
 .composer-bar{display:flex;align-items:center;gap:6px;padding:6px 10px 9px}
 .cbtn{
   height:25px;padding:0 9px;border-radius:6px;font-size:11px;color:var(--t-3);
@@ -1339,9 +1351,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
           <div class="route-preview" id="routePreview"></div>
           <div class="override-chip" id="overrideChip"></div>
           <div class="composer-box" id="composerBox">
+            <div class="attach-chips" id="attachChips"></div>
             <textarea id="composerInput" rows="2" placeholder="Message Infinity Agent…" data-i18n-ph="composer.ph"></textarea>
             <div class="composer-bar">
               <button class="cbtn" id="composerPaletteBtn"><span class="mono">/</span> <span data-i18n="composer.commands">commands</span></button>
+              <button class="cbtn" id="attachBtn" data-i18n="composer.attach" title="Attach images (or paste / drop)">🖼 image</button>
+              <input type="file" id="attachInput" accept="image/*" multiple style="display:none">
               <button class="cbtn" id="compactBtn" data-i18n="composer.compact">↻ compact</button>
               <button class="send-btn" id="sendBtn" data-i18n="composer.send">Send ⏎</button>
             </div>

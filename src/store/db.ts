@@ -734,9 +734,17 @@ ORDER BY t.last_active_at DESC
     const redactedContent = redactSecrets(input.content);
     const redactedReasoning =
       typeof input.reasoning === "string" ? redactSecrets(input.reasoning) : null;
-    const metaJson = input.meta != null
-      ? redactSecrets(JSON.stringify(input.meta))
-      : null;
+    // meta.images holds base64 image payloads: redaction regexes could corrupt
+    // them (and base64 can't contain secrets), so redact the rest and reattach.
+    let metaJson: string | null = null;
+    if (input.meta != null) {
+      const { images, ...rest } = input.meta as { images?: unknown } & Record<string, unknown>;
+      const redactedRest = redactSecrets(JSON.stringify(rest));
+      metaJson =
+        images !== undefined
+          ? JSON.stringify({ ...(JSON.parse(redactedRest) as Record<string, unknown>), images })
+          : redactedRest;
+    }
     this.db
       .query(
         "INSERT INTO messages(session_id, topic_id, role, content, reasoning, created_at, token_estimate, meta_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

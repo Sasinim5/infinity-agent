@@ -59,7 +59,7 @@ function buildUrl(baseURL: string): string {
   return baseURL.replace(/\/+$/, "") + "/responses";
 }
 
-function toResponsesInput(messages: ChatMessage[]): Array<Record<string, unknown>> {
+function toResponsesInput(messages: ChatMessage[], vision: boolean): Array<Record<string, unknown>> {
   const items: Array<Record<string, unknown>> = [];
   for (const message of messages) {
     switch (message.role) {
@@ -67,7 +67,13 @@ function toResponsesInput(messages: ChatMessage[]): Array<Record<string, unknown
         items.push({ type: "message", role: "developer", content: message.content });
         break;
       case "user":
-        if (message.images?.length) {
+        if (message.images?.length && !vision) {
+          items.push({
+            type: "message",
+            role: "user",
+            content: `${message.content}\n[${message.images.length} image(s) omitted: this model has no vision support]`,
+          });
+        } else if (message.images?.length) {
           items.push({
             type: "message",
             role: "user",
@@ -132,11 +138,12 @@ function makeRequestBody(
     tools?: ChatOptions["tools"];
     reasoningEffort?: string;
     maxTokens?: number;
+    vision?: boolean;
   },
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     model,
-    input: toResponsesInput(messages),
+    input: toResponsesInput(messages, options?.vision === true),
     stream,
     store: false,
   };
@@ -206,6 +213,7 @@ export class OpenAIResponsesModel implements ModelPort {
       tools: opts?.tools,
       reasoningEffort: opts?.reasoningEffort ?? this.options.reasoningEffort,
       maxTokens: opts?.maxTokens ?? this.options.maxOutput,
+      vision: this.options.vision,
     });
     const response = await fetchWithRetry(async () =>
       fetch(buildUrl(this.options.baseURL), {

@@ -114,9 +114,15 @@ export function findSSEBoundary(buffer: string): { index: number; width: number 
   return { index: crlf, width: 4 };
 }
 
-function toApiMessages(messages: ChatMessage[]): Array<Record<string, unknown>> {
+function toApiMessages(messages: ChatMessage[], vision: boolean): Array<Record<string, unknown>> {
   return messages.map((message) => {
     if ((message.role === "user" || message.role === "system") && message.images?.length) {
+      if (!vision) {
+        return {
+          role: message.role,
+          content: `${message.content}\n[${message.images.length} image(s) omitted: this model has no vision support]`,
+        };
+      }
       return {
         role: message.role,
         content: [
@@ -159,11 +165,12 @@ function makeRequestBody(
     tools?: ChatOptions["tools"];
     reasoningEffort?: string;
     maxTokens?: number;
+    vision?: boolean;
   },
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     model,
-    messages: toApiMessages(messages),
+    messages: toApiMessages(messages, options?.vision === true),
     stream,
   };
   if (stream) {
@@ -280,6 +287,7 @@ export class OpenAICompatModel implements ModelPort {
         tools: opts?.tools,
         reasoningEffort: opts?.reasoningEffort ?? this.options.reasoningEffort,
         maxTokens: opts?.maxTokens ?? this.options.maxOutput,
+        vision: this.options.vision,
       },
     );
     const response = await fetchWithRetry(async () =>
@@ -440,6 +448,7 @@ export class OpenAICompatModel implements ModelPort {
         temperature: opts?.temperature ?? this.options.temperature,
         reasoningEffort: opts?.reasoningEffort ?? this.options.reasoningEffort,
         maxTokens: opts?.maxTokens ?? this.options.maxOutput,
+        vision: this.options.vision,
       },
     );
     const response = await fetchWithRetry(async () =>

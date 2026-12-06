@@ -1,6 +1,6 @@
 import { buildMainContext } from "../context/builder";
 import { loadRulesForSession, type LoadedRules } from "../context/rules";
-import type { Usage } from "../model/port";
+import type { ImageContent, Usage } from "../model/port";
 import type { SessionRow, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { redactSecrets } from "../util/redact";
@@ -344,7 +344,7 @@ export class SessionRuntime {
   async handleUserMessage(
     input: string,
     events: TurnEvents,
-    options?: { forceTopic?: TopicRow | null },
+    options?: { forceTopic?: TopicRow | null; images?: ImageContent[] },
   ): Promise<void> {
     const { config, store, logger, memoryService, topicService, router, taskService } = this.ctx;
     const state = this.state;
@@ -491,6 +491,7 @@ export class SessionRuntime {
       const turnUserMessage = inboxStart
         ? `[Notifications]\n${inboxStart}\n\n${input}`
         : input;
+      const userImages = options?.images ?? [];
       const shouldWebPreRetrieve =
         config.search.preRetrieval &&
         config.search.backend !== "off" &&
@@ -537,6 +538,7 @@ export class SessionRuntime {
         sessionId: session.id,
         topic,
         userMessage: turnUserMessage,
+        userImages,
         config: config.context,
         tools: registry.getSchemas(),
         cwd: session.cwd,
@@ -605,7 +607,8 @@ export class SessionRuntime {
         topicId: topic.id,
         role: "user",
         content: input,
-        tokenEstimate: estimateTokens(input),
+        tokenEstimate: estimateTokens(input) + userImages.length * 1100,
+        meta: userImages.length > 0 ? { images: userImages } : undefined,
       });
       store.attachMessageToRouteDecision(decisionId, userMessageId);
       // Name default-titled topics from the very first user message instead of

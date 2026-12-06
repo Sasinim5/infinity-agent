@@ -98,7 +98,7 @@ function parseToolArguments(value: string): string {
   return "{}";
 }
 
-function toAnthropicMessages(messages: ChatMessage[]): {
+function toAnthropicMessages(messages: ChatMessage[], vision: boolean): {
   system: string;
   messages: Array<{ role: "user" | "assistant"; content: unknown }>;
 } {
@@ -151,6 +151,15 @@ function toAnthropicMessages(messages: ChatMessage[]): {
       continue;
     }
     if (message.role === "user") {
+      if (message.images?.length && !vision) {
+        append("user", [
+          {
+            type: "text",
+            text: `${message.content}\n[${message.images.length} image(s) omitted: this model has no vision support]`,
+          },
+        ]);
+        continue;
+      }
       const blocks: Array<Record<string, unknown>> = [{ type: "text", text: message.content }];
       for (const img of message.images ?? []) {
         blocks.push({
@@ -270,7 +279,7 @@ export class AnthropicModel implements ModelPort {
         `Missing API key: environment variable ${this.options.apiKeyEnvName} is not set.`,
       );
     }
-    const mapped = toAnthropicMessages(messages);
+    const mapped = toAnthropicMessages(messages, this.options.vision === true);
     const body: Record<string, unknown> = {
       model: this.options.model,
       system: mapped.system,

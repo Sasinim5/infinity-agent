@@ -2,12 +2,40 @@ import type { ServerWebSocket } from "bun";
 import type { AppContext } from "../app/context";
 import type { SessionRuntime, TurnEvents } from "../app/session";
 import type { TopicRow, SessionRow } from "../store/db";
+import type { ImageContent } from "../model/port";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
 import { sessionSummaries, parseMessageMeta } from "./rest";
 
 type Socket = ServerWebSocket<WsData>;
+
+/** Client-uploaded images: max 4 per message, ~3MB base64 each (~2.2MB binary). */
+const MAX_IMAGES_PER_MESSAGE = 4;
+const MAX_IMAGE_BASE64_CHARS = 4_000_000;
+
+function parseInboundImages(raw: unknown): ImageContent[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: ImageContent[] = [];
+  for (const item of raw.slice(0, MAX_IMAGES_PER_MESSAGE)) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const { data, mimeType } = item as { data?: unknown; mimeType?: unknown };
+    if (
+      typeof data === "string" &&
+      data.length > 0 &&
+      data.length <= MAX_IMAGE_BASE64_CHARS &&
+      typeof mimeType === "string" &&
+      mimeType.startsWith("image/")
+    ) {
+      out.push({ data, mimeType });
+    }
+  }
+  return out;
+}
 
 interface ActiveTurn {
   turnId: string;
@@ -170,7 +198,10 @@ export async function tryAutoTaskVerifyTurn(
 }
 
 /** Per-session FIFO of messages sent while a turn is running (busy no longer rejects). */
-const pendingSends = new Map<string, Array<{ text: string; topicId: string | null }>>();
+const pendingSends = new Map<
+  string,
+  Array<{ text: string; topicId: string | null; images?: ImageContent[] }>
+>();
 
 function broadcastQueueState(hub: Hub, sessionId: string): void {
   hub.broadcast({ type: "turn.queue", sessionId, count: pendingSends.get(sessionId)?.length ?? 0 });
@@ -184,6 +215,7 @@ async function startTurn(
   session: SessionRow,
   text: string,
   topicIdRaw: string | null,
+  images?: ImageContent[],
 ): Promise<boolean> {
   let forceTopic: TopicRow | null = null;
   if (topicIdRaw) {
@@ -213,7 +245,7 @@ async function startTurn(
     text: redactSecrets(text.slice(0, 500)),
     queueRemaining: pendingSends.get(sessionId)?.length ?? 0,
   });
-  void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic);
+  void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic, images);
   return true;
 }
 
@@ -225,10 +257,14 @@ async function handleMessageSend(
   msg: WsMessage,
 ): Promise<void> {  const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
   const text = typeof msg.text === "string" ? msg.text : "";
-  if (!sessionId || !text.trim()) {
-    hub.send(ws, errorEnvelope("sessionId and text are required", "message.send"));
+  const images = parseInboundImages(msg.images);
+  if (!sessionId || (!text.trim() && images.length === 0)) {
+    hub.send(ws, errorEnvelope("sessionId and text (or images) are required", "message.send"));
     return;
   }
+  // Image-only sends get a placeholder so the stored/shown message is never
+  // an empty string (Anthropic also rejects empty text blocks).
+  const effectiveText = text.trim() ? text : `[sent ${images.length} image(s)]`;
   const session = ctx.store.getSession(sessionId);
   if (!session) {
     hub.send(ws, errorEnvelope(`unknown session ${sessionId}`, "message.send", sessionId));
@@ -238,7 +274,8 @@ async function handleMessageSend(
   // Steer: inject into the running turn on this topic at its next step
   // boundary (opencode-style mid-turn input). Falls through to the normal
   // start/queue flow when no turn is active on that exact topic.
-  if (msg.mode === "steer" && sendTopicId) {
+  // Image-bearing messages never steer (steer is text-only) — they queue.
+  if (msg.mode === "steer" && sendTopicId && images.length === 0) {
     const lock = activeTurns.get(`${sessionId}:${sendTopicId}`);
     const runtime = ctx.runtimes.get(sessionId);
     if (lock && runtime) {
@@ -257,7 +294,7 @@ async function handleMessageSend(
     // Busy (same topic or an implicit session turn): queue; the queue drains
     // as turns finish. Explicit topics otherwise run in parallel.
     const queue = pendingSends.get(sessionId) ?? [];
-    queue.push({ text, topicId: sendTopicId });
+    queue.push({ text: effectiveText, topicId: sendTopicId, ...(images.length > 0 ? { images } : {}) });
     pendingSends.set(sessionId, queue);
     hub.send(ws, { type: "turn.queued", sessionId, position: queue.length });
     broadcastQueueState(hub, sessionId);
@@ -270,7 +307,7 @@ async function handleMessageSend(
       return;
     }
   }
-  const ok = await startTurn(ctx, hub, approvals, session, text, typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null);
+  const ok = await startTurn(ctx, hub, approvals, session, effectiveText, typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null, images.length > 0 ? images : undefined);
   if (!ok) {
     hub.send(ws, errorEnvelope("failed to start turn", "message.send", sessionId));
   }
@@ -284,6 +321,7 @@ async function runTurn(
   turnId: string,
   text: string,
   forceTopic: TopicRow | null,
+  images?: ImageContent[],
 ): Promise<void> {
   const sessionId = runtime.session.id;
   let errorText: string | null = null;
@@ -407,7 +445,10 @@ async function runTurn(
   };
 
   try {
-    await runtime.handleUserMessage(text, events, { forceTopic });
+    await runtime.handleUserMessage(text, events, {
+      forceTopic,
+      ...(images && images.length > 0 ? { images } : {}),
+    });
   } catch (error) {
     errorText = error instanceof Error ? error.message : String(error);
   } finally {
@@ -426,7 +467,7 @@ async function runTurn(
       const remaining: typeof queue = [];
       for (const item of queue) {
         if (canStartTurn(sessionId, item.topicId)) {
-          void startTurn(ctx, hub, approvals, runtime.session, item.text, item.topicId);
+          void startTurn(ctx, hub, approvals, runtime.session, item.text, item.topicId, item.images);
         } else {
           remaining.push(item);
         }

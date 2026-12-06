@@ -752,7 +752,7 @@ function renderMessage(m, toolEventsOverride) {
       </div>`;
     }
     return `<div class="msg user"><div class="avatar">Y</div><div class="msg-body">
-      <div class="bubble"><div class="md">${md(m.content)}</div></div>${route}
+      <div class="bubble"><div class="md">${md(m.content)}</div>${msgImgsHtml(m.meta && m.meta.images)}</div>${route}
       <div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(m.createdAt))}</time></div>
     </div></div>`;
   }
@@ -787,7 +787,7 @@ function renderMessage(m, toolEventsOverride) {
 }
 
 /* ---------------- live turn ---------------- */
-function newTurnState(sessionId, turnId, topicId, userText) {
+function newTurnState(sessionId, turnId, topicId, userText, userImages) {
   const root = document.createElement('div');
   root.className = 'turn-live';
   const ts = {
@@ -795,10 +795,10 @@ function newTurnState(sessionId, turnId, topicId, userText) {
     content: '', reasoning: '', toolEls: new Map(),
     routeDecisionId: null, done: false,
   };
-  if (userText) {
+  if (userText || (userImages && userImages.length)) {
     const u = document.createElement('div');
     u.className = 'msg user';
-    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(userText)}</div></div><div class="route-slot"></div><div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(new Date().toISOString()))}</time></div></div>`;
+    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble">${userText ? `<div class="md">${md(userText)}</div>` : ''}${msgImgsHtml(userImages)}</div><div class="route-slot"></div><div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(new Date().toISOString()))}</time></div></div>`;
     root.appendChild(u);
   }
   const a = document.createElement('div');
@@ -847,7 +847,9 @@ function onTurnStart(msg) {
   if (state.ephemeral && msg.topicId) delete state.ephemeral[msg.topicId];
   if (typeof msg.queueRemaining === 'number') state.queueCount[msg.sessionId] = msg.queueRemaining;
   const userText = msg.sessionId === state.currentSessionId ? (pendingUserText ?? msg.text ?? null) : (msg.text ?? null);
-  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, userText);
+  const userImages = msg.sessionId === state.currentSessionId ? pendingUserImages : null;
+  pendingUserImages = null;
+  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, userText, userImages);
   state.turns[msg.turnId] = ts;
   if (msg.sessionId === state.currentSessionId) {
     if (!ts.topicId || ts.topicId === curTopicId()) mountLiveTurn();
@@ -1189,6 +1191,45 @@ function resolveApproval(approvalId, decision, btn) {
 
 /* ---------------- composer / send ---------------- */
 let pendingUserText = null;
+/* Images staged in the composer: {data (base64, no prefix), mimeType, url (dataURL for previews)}. */
+const pendingImages = [];
+/* Snapshot handed to the optimistic live-turn bubble at send time. */
+let pendingUserImages = null;
+const MAX_ATTACH = 4;
+const MAX_ATTACH_BYTES = 3 * 1024 * 1024;
+
+function addPendingImages(files) {
+  for (const file of files) {
+    if (!file.type || !file.type.startsWith('image/')) { toast(t('toast.notImage'), 'warn'); continue; }
+    if (pendingImages.length >= MAX_ATTACH) { toast(t('toast.tooManyImages', { n: MAX_ATTACH }), 'warn'); break; }
+    if (file.size > MAX_ATTACH_BYTES) { toast(t('toast.imageTooBig', { name: file.name || 'image' }), 'warn'); continue; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || '');
+      const comma = url.indexOf(',');
+      if (comma < 0) return;
+      if (pendingImages.length >= MAX_ATTACH) { toast(t('toast.tooManyImages', { n: MAX_ATTACH }), 'warn'); return; }
+      pendingImages.push({ data: url.slice(comma + 1), mimeType: file.type, url });
+      renderAttachChips();
+    };
+    reader.readAsDataURL(file);
+  }
+}
+function renderAttachChips() {
+  const box = $('attachChips');
+  if (!box) return;
+  box.innerHTML = pendingImages.map((im, i) =>
+    `<div class="attach-chip"><img src="${im.url}" alt=""><button data-i="${i}" title="remove">×</button></div>`).join('');
+  box.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+    pendingImages.splice(Number(b.dataset.i), 1);
+    renderAttachChips();
+  }));
+}
+function msgImgsHtml(imgs) {
+  if (!imgs || !imgs.length) return '';
+  return '<div class="msg-imgs">' + imgs.map((im) =>
+    `<img src="${im.url || `data:${im.mimeType};base64,${im.data}`}" alt="image" loading="lazy">`).join('') + '</div>';
+}
 function updateComposerState() {
   // hello-restored turns exist only in state.busy (no local turn object) — count both
   const busy = hasActiveTurn(state.currentSessionId) || !!state.busy[state.currentSessionId];
@@ -1222,22 +1263,31 @@ function abortTurn() {
 function sendMessage(mode) {
   const input = $('composerInput');
   const text = input.value.trim();
-  if (!text) return;
-  if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); return; }
+  const imgs = pendingImages.splice(0);
+  if (!text && imgs.length === 0) return;
+  if (!state.currentSessionId) { toast(t('toast.needSession'), 'warn'); pendingImages.push(...imgs); renderAttachChips(); return; }
   // Busy + Enter = steer into the running turn; busy + Alt+Enter = queue for
   // after the turn; idle = normal send. Server falls back to queue/start when
-  // no turn is active on the topic.
+  // no turn is active on the topic. Image messages never steer (text-only).
   const busy = hasActiveTurn(state.currentSessionId);
-  const steer = busy && mode !== 'queue';
+  const steer = busy && mode !== 'queue' && imgs.length === 0;
   pendingUserText = steer ? null : text;
+  pendingUserImages = !steer && imgs.length ? imgs : null;
   const ok = wsSend({
     type: 'message.send',
     sessionId: state.currentSessionId,
     topicId: state.overrideTopicId || curTopicId() || null,
     text,
+    ...(imgs.length ? { images: imgs.map(({ data, mimeType }) => ({ data, mimeType })) } : {}),
     ...(steer ? { mode: 'steer' } : {}),
   });
-  if (!ok) { toast(t('app.sendFailed', { msg: 'ws disconnected' }), 'error'); pendingUserText = null; return; }
+  if (!ok) {
+    toast(t('app.sendFailed', { msg: 'ws disconnected' }), 'error');
+    pendingUserText = null; pendingUserImages = null;
+    pendingImages.push(...imgs); renderAttachChips();
+    return;
+  }
+  renderAttachChips();
   input.value = '';
   hidePreview();
   if (state.overrideTopicId) { state.overrideTopicId = null; renderOverrideChip(); }
@@ -2562,6 +2612,24 @@ function bind() {
   $('composerInput').addEventListener('input', onComposerInput);
   $('composerInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(e.altKey ? 'queue' : undefined); }
+  });
+  $('composerInput').addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (files.length) { e.preventDefault(); addPendingImages(files); }
+  });
+  $('attachBtn')?.addEventListener('click', () => $('attachInput').click());
+  $('attachInput')?.addEventListener('change', (e) => {
+    addPendingImages([...(e.target.files || [])]);
+    e.target.value = '';
+  });
+  const composerBox = $('composerBox');
+  composerBox.addEventListener('dragover', (e) => { e.preventDefault(); composerBox.classList.add('dragover'); });
+  composerBox.addEventListener('dragleave', () => composerBox.classList.remove('dragover'));
+  composerBox.addEventListener('drop', (e) => {
+    e.preventDefault();
+    composerBox.classList.remove('dragover');
+    const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (files.length) addPendingImages(files);
   });
   $('compactBtn').addEventListener('click', compactTopic);
   $('modelPill').addEventListener('click', openModelPicker);
