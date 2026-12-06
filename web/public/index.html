@@ -1615,6 +1615,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </label>
         <p class="st-note" data-i18n="settings.taskWriteNote">Off (default): tasks are read-only and get no MCP tools. On: tasks can edit files and use MCP tools; in MCP-enforced workspaces their writes are forced through the MCP server. Persists to config.json.</p>
 
+        <div class="st-label" data-i18n="settings.taskMaxConcurrent">Max concurrent sub-agents</div>
+        <div style="display:flex;gap:8px;align-items:center;font-size:12px">
+          <input type="number" id="taskMaxConcurrentInput" min="1" max="8" style="width:64px;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:4px 6px">
+        </div>
+        <p class="st-note" data-i18n="settings.taskMaxConcurrentNote">How many background tasks run in parallel (1-8, default 1). Concurrent write tasks are kept off each other's files: the first task to write a file claims it, and other running tasks are refused until it finishes. Applies live. Persists to config.json.</p>
+
         <div class="st-label" data-i18n="settings.autoApprove">Tool approvals</div>
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
           <input type="checkbox" id="autoApproveChk"> <span data-i18n="settings.autoApproveLabel">Auto-approve all tools (no permission prompts)</span>

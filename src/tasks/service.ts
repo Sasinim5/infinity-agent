@@ -1,6 +1,7 @@
 import type { SearchConfig, TasksConfig } from "../config";
 import { runAgentLoop } from "../agent/loop";
 import { estimateTokens } from "../util/tokens";
+import { resolve } from "node:path";
 import type { AgentStore } from "../store/db";
 import type { ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
@@ -64,6 +65,7 @@ Rules:
 - You cannot ask the user questions. Make reasonable assumptions and state them explicitly in your result.
 - End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract, (4) OBSERVATIONS: related problems you noticed but did not fix (bugs, inconsistencies, risks) — report them for the dispatcher to decide; never fix them yourself.
 - Anything created as scaffolding — test or verification artifacts, temporary or intermediate/transitional files (temp files, probes, scratch data) — must be fully cleaned up when done, pass or fail; never leave residue in the workspace, and never delete deliverables.
+- You may run CONCURRENTLY with other tasks in the same workspace. Direct writes to a file already claimed by another running task are refused by the runtime; stay strictly within the files your contract names, and if you need a file outside that scope, report the overlap in your result instead of forcing it.
 
 Task contract:
 `;
@@ -115,6 +117,38 @@ export class TaskService {
   private readonly running = new Map<number, AbortController>();
   private schedulerHandle: ReturnType<typeof setInterval> | null = null;
   private readonly processing = new Set<number>();
+  /** Program-enforced file claims for concurrent write tasks: normalized
+      absolute path -> task id of the running task that first wrote it. */
+  private readonly fileClaims = new Map<string, number>();
+
+  private claimKey(path: string): string {
+    const resolved = resolve(path);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
+  /** Write gate handed to each task registry: the first running task to write
+      a path claims it; other running tasks get a hard refusal until it ends. */
+  private makeWriteGate(taskId: number): (absolutePath: string) => void {
+    return (absolutePath) => {
+      const key = this.claimKey(absolutePath);
+      const owner = this.fileClaims.get(key);
+      if (owner !== undefined && owner !== taskId) {
+        throw new Error(
+          `file is claimed by concurrently running task #${owner} — do not modify it; ` +
+            `continue with another part of your scope, or report the overlap in your result`,
+        );
+      }
+      this.fileClaims.set(key, taskId);
+    };
+  }
+
+  private releaseFileClaims(taskId: number): void {
+    for (const [key, owner] of this.fileClaims) {
+      if (owner === taskId) {
+        this.fileClaims.delete(key);
+      }
+    }
+  }
 
   constructor(input: {
     store: AgentStore;
@@ -332,6 +366,8 @@ export class TaskService {
         .catch(() => {})
         .finally(() => {
           this.processing.delete(task.id);
+          // All terminal paths funnel through here (done/failed/cancelled).
+          this.releaseFileClaims(task.id);
         });
     }
   }
@@ -440,6 +476,7 @@ export class TaskService {
       autoApprove,
       readOnlyPaths: this.readOnlyPaths,
       search: this.searchConfig,
+      writeGate: this.makeWriteGate(task.id),
       memoryService: this.memoryService,
       kbService: taskKbService,
       denyPermissionPrompts: true,

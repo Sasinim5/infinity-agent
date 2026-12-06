@@ -56,6 +56,9 @@ export interface ToolRegistryOptions {
   /** Extra directories readable (read/list/glob/grep only) outside cwd. */
   readOnlyPaths?: string[];
   search: SearchConfig;
+  /** Called with the absolute path right before edit_file/write_file writes.
+      Throw to refuse the write (e.g. concurrent-task file claims). */
+  writeGate?: (absolutePath: string) => void;
   confirm: (tool: string, summary: string, args: Record<string, unknown>) => Promise<ConfirmDecision>;
   memoryService?: MemoryService;
   kbService?: KbService;
@@ -273,6 +276,7 @@ export class ToolRegistry {
   private readonly autoApproveMcp: boolean;
   private readonly mcpToolNames = new Set<string>();
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
+  private readonly writeGate?: (absolutePath: string) => void;
   private readonly webClient: WebClient;
   private turnContext: ToolTurnContext | null = null;
   private externalToolObserved = false;
@@ -301,6 +305,7 @@ export class ToolRegistry {
     this.autoApproveAllFn = options.autoApproveAll;
     this.autoApproveMcp = options.autoApproveMcp === true;
     this.onSnapshotFile = options.onSnapshotFile;
+    this.writeGate = options.writeGate;
     this.webClient = new WebClient({
       config: options.search,
       maxOutputChars: options.maxOutputChars,
@@ -1022,6 +1027,7 @@ export class ToolRegistry {
         const replaced = normalizedSource.replace(normalizedOld, normalizedNew);
         const keepCrlf = original.includes("\r\n");
         const nextContent = keepCrlf ? replaced.replace(/\n/g, "\r\n") : replaced;
+        this.writeGate?.(absolutePath);
         await writeFile(absolutePath, nextContent, "utf8");
         this.readHashes.set(absolutePath, toHash(nextContent));
         return `edited ${this.displayPath(absolutePath)}`;
@@ -1067,6 +1073,7 @@ export class ToolRegistry {
           await this.captureSnapshotIfNeeded(absolutePath, null);
           await mkdir(dirname(absolutePath), { recursive: true });
         }
+        this.writeGate?.(absolutePath);
         await writeFile(absolutePath, content, "utf8");
         this.readHashes.set(absolutePath, toHash(content));
         return `wrote ${this.displayPath(absolutePath)} (${content.length} chars)`;

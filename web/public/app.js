@@ -2345,6 +2345,8 @@ async function loadConfig() {
     if (crossWsChk && document.activeElement !== crossWsChk) crossWsChk.checked = pick(c, 'memory.crossWorkspace') === true;
     const taskWriteChk = $('taskWriteChk');
     if (taskWriteChk && document.activeElement !== taskWriteChk) taskWriteChk.checked = pick(c, 'tasks.allowWrite') === true;
+    const taskMaxConcurrentInput = $('taskMaxConcurrentInput');
+    if (taskMaxConcurrentInput && document.activeElement !== taskMaxConcurrentInput) taskMaxConcurrentInput.value = pick(c, 'tasks.maxConcurrent') ?? 1;
     const autoApproveChk = $('autoApproveChk');
     if (autoApproveChk && document.activeElement !== autoApproveChk) autoApproveChk.checked = pick(c, 'tools.autoApproveAll') !== false;
     const subModelAutoChk = $('subModelAutoChk');
@@ -2722,6 +2724,19 @@ function bind() {
       toast(t('toast.taskWriteSaved', { state: allowWrite ? t('toast.taskWriteOn') : t('toast.taskWriteOff') }));
     } catch (err) {
       e.target.checked = !allowWrite;
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
+  $('taskMaxConcurrentInput')?.addEventListener('change', async (e) => {
+    const input = e.target;
+    let maxConcurrent = parseInt(input.value, 10);
+    if (!Number.isFinite(maxConcurrent)) maxConcurrent = 1;
+    maxConcurrent = Math.max(1, Math.min(8, maxConcurrent));
+    try {
+      const r = await api('/api/config/tasks', { method: 'PUT', body: { maxConcurrent } });
+      input.value = r.maxConcurrent;
+      toast(t('toast.taskMaxConcurrentSaved', { n: r.maxConcurrent }));
+    } catch (err) {
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });

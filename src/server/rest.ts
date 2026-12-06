@@ -1149,16 +1149,27 @@ export async function handleRest(
         typeof body?.allowWrite === "boolean" ? body.allowWrite : undefined;
       const modelsAuto =
         typeof body?.modelsAuto === "boolean" ? body.modelsAuto : undefined;
-      if (allowWrite === undefined && modelsAuto === undefined) {
-        return jsonError("allowWrite and/or modelsAuto (boolean) required", 400);
+      const maxConcurrent =
+        typeof body?.maxConcurrent === "number" &&
+        Number.isFinite(body.maxConcurrent) &&
+        body.maxConcurrent >= 1 &&
+        body.maxConcurrent <= 8
+          ? Math.floor(body.maxConcurrent)
+          : undefined;
+      if (allowWrite === undefined && modelsAuto === undefined && maxConcurrent === undefined) {
+        return jsonError("allowWrite and/or modelsAuto (boolean) and/or maxConcurrent (1-8) required", 400);
       }
       // TaskService holds a reference to ctx.config.tasks — new task runs pick
-      // the values up when their registry/model resolution runs.
+      // the values up when their registry/model resolution runs, and the
+      // scheduler reads maxConcurrent every tick (hot).
       if (allowWrite !== undefined) {
         ctx.config.tasks.allowWrite = allowWrite;
       }
       if (modelsAuto !== undefined) {
         ctx.config.tasks.modelsAuto = modelsAuto;
+      }
+      if (maxConcurrent !== undefined) {
+        ctx.config.tasks.maxConcurrent = maxConcurrent;
       }
       await patchConfigFile(ctx, (raw) => {
         const tasks = ensureObject(raw, "tasks");
@@ -1168,11 +1179,15 @@ export async function handleRest(
         if (modelsAuto !== undefined) {
           tasks.modelsAuto = modelsAuto;
         }
+        if (maxConcurrent !== undefined) {
+          tasks.maxConcurrent = maxConcurrent;
+        }
       });
       hub.broadcast({ type: "config.changed", keys: ["tasks", "tasksModels"] });
       return json({
         allowWrite: ctx.config.tasks.allowWrite,
         modelsAuto: ctx.config.tasks.modelsAuto,
+        maxConcurrent: ctx.config.tasks.maxConcurrent,
       });
     }
     if (path === "/api/config/agent" && method === "PUT") {
