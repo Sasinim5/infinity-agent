@@ -1490,7 +1490,14 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           disallowAutoConfirm: this.externalToolObserved,
           evidence: this.turnContext.userMessage,
         });
-        return `saved fact #${saved.id} (${saved.status})`;
+        // Program-driven routing trigger: the moment a correction/preference is
+        // saved is exactly when the model has judged "this is a standing rule" —
+        // remind it to split stable rules into the always-in-context rules file.
+        const routingNote =
+          type === "correction" || type === "preference"
+            ? " Routing check: if this is a stable project-level rule (not a one-off fix), also write it into the workspace rules file — create AGENTS.md yourself if the workspace has none (no need to ask); propose first only when editing an existing rules file. Rules are always in context; memory is retrieval-gated."
+            : "";
+        return `saved fact #${saved.id} (${saved.status}).${routingNote}`;
       },
     });
 
