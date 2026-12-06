@@ -63,6 +63,7 @@ Rules:
 - Preserve all existing behavior and invariants outside the contract.
 - You cannot ask the user questions. Make reasonable assumptions and state them explicitly in your result.
 - End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract, (4) OBSERVATIONS: related problems you noticed but did not fix (bugs, inconsistencies, risks) — report them for the dispatcher to decide; never fix them yourself.
+- Anything created as scaffolding — test artifacts, temporary or intermediate/transitional files (temp files, probes, scratch data) — must be fully cleaned up when done, pass or fail; never leave residue in the workspace, and never delete deliverables.
 
 Task contract:
 `;
