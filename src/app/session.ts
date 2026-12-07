@@ -487,6 +487,12 @@ export class SessionRuntime {
       }
       const previousUser = store.getLastNUserMessages(topic.id, 1)[0] ?? null;
       const excludedChunkIds = store.getRecentChunkIdsForTopic(topic.id, 6);
+      // MI1: exclude chunks whose exchange is already inside this turn's
+      // history window (far more than the recent-6 heuristic) so memory
+      // injection does not duplicate what the model already sees.
+      const historyMessageIds = store
+        .getRecentTopicMessagesWithinBudget(topic.id, config.context.historyTokenBudget)
+        .map((msg) => msg.id);
       const inboxStart = taskService.consumeTopicInbox(topic.id);
       const turnUserMessage = inboxStart
         ? `[Notifications]\n${inboxStart}\n\n${input}`
@@ -504,6 +510,7 @@ export class SessionRuntime {
           userMessage: input,
           previousUserMessage: previousUser?.content ?? null,
           excludeChunkIds: excludedChunkIds,
+          excludeHistoryMessageIds: historyMessageIds,
         }),
         Promise.resolve(kbService.buildInjection({ topicId: topic.id, query: input })),
         shouldWebPreRetrieve

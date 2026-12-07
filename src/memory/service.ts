@@ -558,6 +558,10 @@ export class MemoryService {
     previousUserMessage?: string | null;
     limit?: number;
     excludeChunkIds?: number[];
+    /** Message ids already present in this turn's history window (MI1):
+        chunks built from any of these messages are already in context, so
+        re-injecting them wastes budget and crowds out cross-topic memory. */
+    excludeHistoryMessageIds?: number[];
   }): Promise<MemoryInjectionResult> {
     const queryText =
       input.userMessage.length < 12 && input.previousUserMessage
@@ -583,6 +587,18 @@ export class MemoryService {
     const maxRows = Math.max(1, Math.min(80, input.limit ?? 24));
     const excludeIds = input.excludeChunkIds ?? [];
     const excludeSet = new Set(excludeIds);
+    // MI1: exclude chunks whose source exchange is already in this turn's
+    // history window (the old "recent 6 chunks" heuristic undercounts because
+    // history usually holds far more turns). Ids are validated integers, so
+    // inlining them into the SQL is safe.
+    const historyIds = (input.excludeHistoryMessageIds ?? []).filter(
+      (id) => Number.isInteger(id) && id > 0,
+    );
+    const historyFilter =
+      historyIds.length > 0
+        ? ` AND c.user_message_id NOT IN (${historyIds.join(",")})` +
+          ` AND (c.assistant_message_id IS NULL OR c.assistant_message_id NOT IN (${historyIds.join(",")}))`
+        : "";
 
     type ChunkRow = {
       id: number;
@@ -605,7 +621,7 @@ export class MemoryService {
            JOIN chunks c ON c.id = chunks_fts.rowid
            LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
            WHERE chunks_fts MATCH ?1 AND t.id IS NULL
-             AND (?3 = 0 OR c.cwd = ?4)
+             AND (?3 = 0 OR c.cwd = ?4)${historyFilter}
            ORDER BY bm25(chunks_fts) ASC
            LIMIT ?2`,
         )
@@ -620,7 +636,7 @@ export class MemoryService {
            FROM chunks c
            LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
            WHERE t.id IS NULL AND (${likeWhere})
-             AND (?${likePatterns.length + 2} = 0 OR c.cwd = ?${likePatterns.length + 3})
+             AND (?${likePatterns.length + 2} = 0 OR c.cwd = ?${likePatterns.length + 3})${historyFilter}
            ORDER BY c.id DESC
            LIMIT ?${likePatterns.length + 1}`,
         )
@@ -663,7 +679,7 @@ export class MemoryService {
           `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd
            FROM chunks c
            WHERE c.id IN (${placeholders})
-             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'chunk' AND t.ref_id = c.id)`,
+             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'chunk' AND t.ref_id = c.id)${historyFilter}`,
         )
         .all(...missingChunkIds) as Array<{
         id: number;
