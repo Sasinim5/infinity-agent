@@ -8,8 +8,11 @@ import { tokenizeHybrid, toFtsOrQuery, toHybridSearchText, toLikePatterns } from
 
 type FactType = "correction" | "preference" | "decision" | "fact";
 type FactScope = "user" | "project" | "topic";
-type FactStatus = "proposed" | "confirmed";
-type FactSource = "user_stated" | "agent_saved" | "extracted";
+// CR4/2C.2: 'rejected' (user vetoed / arbitration kept the old entry) and
+// 'not_contradicted' (behavioral auto-confirm ceiling — said, not endorsed)
+// join the value set. The column stays `status`; no rename.
+type FactStatus = "proposed" | "not_contradicted" | "confirmed" | "rejected";
+type FactSource = "user_stated" | "agent_saved" | "subagent_report" | "extracted";
 
 export interface MemoryItem {
   id: number;
@@ -410,6 +413,21 @@ export class MemoryService {
     })();
   }
 
+  /** CR4: the program path to reject a proposed entry (arbitration keep_old,
+      user vetoes a suggestion). Rejected entries never inject: they get
+      status 'rejected' AND a valid_to stamp, so every existing retrieval
+      path (valid_to/tombstone filters) excludes them automatically, while
+      the status preserves that this was a rejection rather than a
+      replacement or a forget. */
+  rejectFact(id: number): void {
+    const ts = nowIso();
+    this.store.db.transaction(() => {
+      this.store.db
+        .query("UPDATE facts SET status = 'rejected', valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL")
+        .run(ts, id);
+    })();
+  }
+
   confirmFact(id: number): void {
     const ts = nowIso();
     const db = this.store.db;
@@ -463,8 +481,12 @@ export class MemoryService {
 
   /** Behavioral confirmation: proposed decisions in this topic that have since
       seen at least `minUserTurns` further user messages (and were never
-      superseded) auto-confirm — continued reliance on a decision without
-      correction is implicit endorsement. Returns the confirmed fact ids. */
+      superseded) are upgraded — but CR4/TR1 cap the upgrade at
+      'not_contradicted': continued reliance without correction only means the
+      entry was not contradicted, never that the user endorsed it. 'confirmed'
+      is reserved for explicit user statements and the arbitration flow.
+      Rejected entries are skipped explicitly (they also carry valid_to, which
+      the query already excludes). Returns the touched fact ids. */
   autoConfirmSettledDecisions(topicId: string, minUserTurns: number): number[] {
     if (minUserTurns <= 0) {
       return [];
@@ -474,6 +496,8 @@ export class MemoryService {
       .query(
         `SELECT f.id FROM facts f
          WHERE f.topic_id = ?1 AND f.type = 'decision' AND f.status = 'proposed' AND f.valid_to IS NULL
+           -- CR4: rejected proposals must never auto-upgrade
+           AND f.status != 'rejected'
            -- skip decisions already replaced by a newer (still valid) entry:
            -- those close when their replacement confirms, confirming them now
            -- would stamp outdated content as endorsed
@@ -488,9 +512,18 @@ export class MemoryService {
       )
       .all(topicId, minUserTurns) as Array<{ id: number }>;
     for (const row of rows) {
-      this.confirmFact(row.id);
+      this.upgradeToNotContradicted(row.id);
     }
     return rows.map((row) => row.id);
+  }
+
+  /** CR4/TR1: the ONLY state change behavioral auto-confirm may perform. */
+  private upgradeToNotContradicted(id: number): void {
+    this.store.db
+      .query(
+        "UPDATE facts SET status = 'not_contradicted' WHERE id = ?1 AND status = 'proposed' AND valid_to IS NULL",
+      )
+      .run(id);
   }
 
   /** Confirm recently proposed non-decision facts in a topic (conventions the

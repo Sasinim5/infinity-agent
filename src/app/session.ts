@@ -852,7 +852,8 @@ export class SessionRuntime {
       }
       // Behavioral confirmation (program-driven, no magic words needed): a
       // decision the conversation has relied on for N further user turns
-      // without correction is endorsed by usage — confirm it.
+      // without correction is NOT contradicted — CR4/TR1 cap the upgrade at
+      // 'not_contradicted' (said, not endorsed); it never becomes 'confirmed'.
       const autoConfirmed = memoryService.autoConfirmSettledDecisions(
         topic.id,
         config.memory.autoConfirmAfterUserTurns,
@@ -863,6 +864,7 @@ export class SessionRuntime {
           topic_id: topic.id,
           fact_ids: autoConfirmed,
           threshold: config.memory.autoConfirmAfterUserTurns,
+          resulting_status: "not_contradicted",
         });
       }
 
