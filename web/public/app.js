@@ -316,6 +316,16 @@ async function onHello(msg) {
   state.routerMode = (msg.config && msg.config.routerMode) || 'off';
   state.busy = {};
   for (const at of msg.activeTurns || []) state.busy[at.sessionId] = at.turnId;
+  // Refreshing mid-turn used to leave the UI blind: state.turns was empty, so
+  // every stream.delta/tool card of the still-running turn was silently dropped
+  // (only a static busy placeholder showed). Rebuild REAL live turn states from
+  // the server's active-turn snapshot so live updates resume immediately.
+  for (const at of msg.activeTurns || []) {
+    if (!state.turns[at.turnId]) {
+      state.turns[at.turnId] = newTurnState(at.sessionId, at.turnId, at.topicId ?? null, null);
+    }
+  }
+  mountLiveTurn();
   // Reconcile local turn state with the server's active-turn snapshot: turns
   // that ended while we were disconnected (server restart, WS drop) never got
   // turn.end — without this they stay !done forever and the composer shows
