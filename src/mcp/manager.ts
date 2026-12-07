@@ -51,6 +51,10 @@ export class McpManager {
       connect and lazily refreshed — enforcement follows the attached project
       instead of a hardcoded workspace list. */
   private readonly attachedProjects = new Map<string, { path: string | null; probedAt: number }>();
+  /** Cooldown for forced re-attach when the auto probe reports no project —
+      the bridge may have attached before the editor ever opened (a stale
+      attach that transport-level reconnect never heals). */
+  private readonly reattachCooldown = new Map<string, number>();
   private static readonly PROBE_TTL_MS = 60000;
 
   constructor(
@@ -272,6 +276,19 @@ export class McpManager {
       path = m ? m[1].replace(/\\\\/g, "\\") : null;
     } catch {
       path = null;
+    }
+    // Stale-attach healing: an auto-bound server reporting NO project may be a
+    // bridge that attached before the editor opened (transport stays healthy,
+    // so the failure-reconnect never fires). Reset the client so its next call
+    // rebuilds the bridge against the now-open editor. Cooldown 2 min: an
+    // editor genuinely closed is also a legitimate state — slow retry, not a
+    // restart loop.
+    if (!path && (entry.config.enforceFor ?? []).some((p) => p.toLowerCase() === "auto")) {
+      const lastReattach = this.reattachCooldown.get(name) ?? 0;
+      if (Date.now() - lastReattach > 120_000) {
+        this.reattachCooldown.set(name, Date.now());
+        void entry.client.reset().catch(() => null);
+      }
     }
     this.attachedProjects.set(name, { path, probedAt: Date.now() });
     return path;
