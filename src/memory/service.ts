@@ -23,6 +23,11 @@ export interface MemoryItem {
   type?: FactType;
   source?: FactSource;
   cwd?: string;
+  /** MI7: display labels — topic title (fall back to id) and, for chunks
+      from another session, that session's name. */
+  topicTitle?: string;
+  sessionId?: string;
+  sessionTitle?: string;
 }
 
 export interface MemoryInjectionResult {
@@ -651,6 +656,11 @@ export class MemoryService {
       topic_id: string;
       cwd: string;
       bm25: number;
+      // MI7: human-readable injection labels need the topic title (and the
+      // owning session's name for cross-session chunks), not just the id.
+      topic_title: string;
+      session_id: string;
+      session_title: string;
     };
     // Workspace isolation (memory.crossWorkspace=false, the default): only
     // chunks recorded under the current cwd are retrievable. User-scope facts
@@ -660,11 +670,14 @@ export class MemoryService {
     if (ftsQuery) {
       rawChunkRows = this.store.db
         .query(
-          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, bm25(chunks_fts) as bm25
+          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, bm25(chunks_fts) as bm25,
+                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title
            FROM chunks_fts
            JOIN chunks c ON c.id = chunks_fts.rowid
-           LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
-           WHERE chunks_fts MATCH ?1 AND t.id IS NULL
+           LEFT JOIN topics t ON t.id = c.topic_id
+           LEFT JOIN sessions s ON s.id = c.session_id
+           LEFT JOIN tombstones tmb ON tmb.kind = 'chunk' AND tmb.ref_id = c.id
+           WHERE chunks_fts MATCH ?1 AND tmb.id IS NULL
              AND (?3 = 0 OR c.cwd = ?4)${historyFilter}
            ORDER BY bm25(chunks_fts) ASC
            LIMIT ?2`,
@@ -676,11 +689,17 @@ export class MemoryService {
         .join(" OR ");
       rawChunkRows = this.store.db
         .query(
-          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, 0 as bm25
+          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, 0 as bm25,
+                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title
            FROM chunks c
-           LEFT JOIN tombstones t ON t.kind = 'chunk' AND t.ref_id = c.id
-           WHERE t.id IS NULL AND (${likeWhere})
+           LEFT JOIN topics t ON t.id = c.topic_id
+           LEFT JOIN sessions s ON s.id = c.session_id
+           LEFT JOIN tombstones tmb ON tmb.kind = 'chunk' AND tmb.ref_id = c.id
+           WHERE tmb.id IS NULL AND (${likeWhere})
              AND (?${likePatterns.length + 2} = 0 OR c.cwd = ?${likePatterns.length + 3})${historyFilter}
+             -- MI9: LIKE cannot use an index — bound the scan to the most
+             -- recent rows instead of walking the whole table.
+             AND c.id > (SELECT COALESCE(MAX(id), 0) - 20000 FROM chunks)
            ORDER BY c.id DESC
            LIMIT ?${likePatterns.length + 1}`,
         )
@@ -729,10 +748,13 @@ export class MemoryService {
       const placeholders = missingChunkIds.map(() => "?").join(", ");
       const vectorChunkRows = this.store.db
         .query(
-          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd
+          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd,
+                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title
            FROM chunks c
+           LEFT JOIN topics t ON t.id = c.topic_id
+           LEFT JOIN sessions s ON s.id = c.session_id
            WHERE c.id IN (${placeholders})
-             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'chunk' AND t.ref_id = c.id)${historyFilter}`,
+             AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'chunk' AND tmb.ref_id = c.id)${historyFilter}`,
         )
         .all(...missingChunkIds) as Array<{
         id: number;
@@ -740,6 +762,9 @@ export class MemoryService {
         created_at: string;
         topic_id: string;
         cwd: string;
+        topic_title: string;
+        session_id: string;
+        session_title: string;
       }>;
       for (const row of vectorChunkRows) {
         if (!sameWorkspaceOnly || row.cwd === scopeCwd) {
@@ -766,6 +791,9 @@ export class MemoryService {
         createdAt: row.created_at,
         topicId: row.topic_id,
         cwd: row.cwd,
+        topicTitle: row.topic_title,
+        sessionId: row.session_id,
+        sessionTitle: row.session_title,
       };
     });
 
@@ -780,18 +808,21 @@ export class MemoryService {
       created_at: string;
       topic_id: string | null;
       bm25: number;
+      topic_title: string;
     };
     let factRows: FactRow[];
     if (ftsQuery) {
       factRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25,
+                  COALESCE(t.title, '') as topic_title
            FROM facts_fts
            JOIN facts f ON f.id = facts_fts.rowid
-           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE facts_fts MATCH ?1
              AND f.valid_to IS NULL
-             AND t.id IS NULL
+             AND tmb.id IS NULL
              AND (
                f.scope = 'user'
                OR (f.scope = 'project' AND f.scope_key = ?2)
@@ -807,17 +838,21 @@ export class MemoryService {
         .join(" OR ");
       factRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25,
+                  COALESCE(t.title, '') as topic_title
            FROM facts f
-           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE f.valid_to IS NULL
-             AND t.id IS NULL
+             AND tmb.id IS NULL
              AND (
                f.scope = 'user'
                OR (f.scope = 'project' AND f.scope_key = ?1)
                OR (f.scope = 'topic' AND f.scope_key = ?2)
              )
              AND (${likeWhere})
+             -- MI9: bound the LIKE scan to the most recent rows.
+             AND f.id > (SELECT COALESCE(MAX(id), 0) - 20000 FROM facts)
            ORDER BY f.id DESC
            LIMIT ?${likePatterns.length + 3}`,
         )
@@ -857,11 +892,13 @@ export class MemoryService {
       const placeholders = missingFactIds.map(() => "?").join(", ");
       const vectorFactRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id,
+                  COALESCE(t.title, '') as topic_title
            FROM facts f
+           LEFT JOIN topics t ON t.id = f.topic_id
            WHERE f.id IN (${placeholders})
              AND f.valid_to IS NULL
-             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'fact' AND t.ref_id = f.id)`,
+             AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'fact' AND tmb.ref_id = f.id)`,
         )
         .all(...missingFactIds) as Array<{
         id: number;
@@ -873,6 +910,7 @@ export class MemoryService {
         scope_key: string;
         created_at: string;
         topic_id: string | null;
+        topic_title: string;
       }>;
       for (const row of vectorFactRows) {
         if (
@@ -924,6 +962,7 @@ export class MemoryService {
       status: row.status,
       type: row.type,
       source: row.source,
+      topicTitle: row.topic_title,
     }));
 
     const merged = [...normalizedChunks, ...normalizedFacts].sort((a, b) => b.score - a.score);
@@ -969,13 +1008,15 @@ export class MemoryService {
     if (ftsQuery) {
       confirmedCandidateRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25,
+                  COALESCE(t.title, '') as topic_title
            FROM facts_fts
            JOIN facts f ON f.id = facts_fts.rowid
-           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE facts_fts MATCH ?1
              AND f.valid_to IS NULL
-             AND t.id IS NULL
+             AND tmb.id IS NULL
              AND f.status = 'confirmed'
              AND f.type IN ${CONFIRMED_TYPES}
              AND (
@@ -993,7 +1034,8 @@ export class MemoryService {
         .join(" OR ");
       confirmedCandidateRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25,
+                  '' as topic_title
            FROM facts f
            LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
            WHERE f.valid_to IS NULL
@@ -1006,6 +1048,8 @@ export class MemoryService {
                OR (f.scope = 'topic' AND f.scope_key = ?2)
              )
              AND (${likeWhere})
+             -- MI9: bound the LIKE scan to the most recent rows.
+             AND f.id > (SELECT COALESCE(MAX(id), 0) - 20000 FROM facts)
            ORDER BY f.id DESC
            LIMIT ?${likePatterns.length + 3}`,
         )
@@ -1024,13 +1068,15 @@ export class MemoryService {
       const placeholders = missingConfirmedIds.map(() => "?").join(", ");
       const vectorConfirmedRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id,
+                  COALESCE(t.title, '') as topic_title
            FROM facts f
+           LEFT JOIN topics t ON t.id = f.topic_id
            WHERE f.id IN (${placeholders})
              AND f.valid_to IS NULL
              AND f.status = 'confirmed'
              AND f.type IN ${CONFIRMED_TYPES}
-             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'fact' AND t.ref_id = f.id)`,
+             AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'fact' AND tmb.ref_id = f.id)`,
         )
         .all(...missingConfirmedIds) as Array<{
         id: number;
@@ -1042,6 +1088,7 @@ export class MemoryService {
         scope_key: string;
         created_at: string;
         topic_id: string | null;
+        topic_title: string;
       }>;
       for (const row of vectorConfirmedRows) {
         if (
@@ -1088,12 +1135,27 @@ export class MemoryService {
       (item) => !(item.kind === "fact" && confirmedIds.has(item.id)),
     );
     const injectedLines = memoryItems.map((item) => {
-      const topicText = item.topicId ? `topic "${item.topicId}"` : "global";
+      // MI7: show the topic TITLE (fall back to the raw id), and for chunks
+      // that belong to another session also that session's name — a bare
+      // topic id is meaningless to the model.
+      const topicText = item.topicTitle
+        ? `topic "${item.topicTitle}"`
+        : item.topicId
+          ? `topic "${item.topicId}"`
+          : "global";
+      const crossSession =
+        item.kind === "chunk" &&
+        item.sessionTitle &&
+        item.sessionId &&
+        input.sessionId &&
+        item.sessionId !== input.sessionId
+          ? ` (session "${item.sessionTitle}")`
+          : "";
       const sourceText =
         item.kind === "fact"
           ? `${item.type}/${item.status}/${item.source ?? "unknown"}`
           : "exchange";
-      return `- [${relativeTimeText(item.createdAt)} · ${topicText} · ${sourceText}] ${item.text}`;
+      return `- [${relativeTimeText(item.createdAt)} · ${topicText}${crossSession} · ${sourceText}] ${item.text}`;
     });
 
     const confirmedLines = confirmed.map(
