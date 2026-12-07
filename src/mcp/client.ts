@@ -335,12 +335,18 @@ class HttpTransport implements McpTransport {
   }
 
   async request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
-    const res = await this.post({ jsonrpc: "2.0", id: this.nextId++, method, params }, timeoutMs);
+    const id = this.nextId++;
+    const res = await this.post({ jsonrpc: "2.0", id, method, params }, timeoutMs);
     if (!res) {
       throw new Error(`mcp http request "${method}" returned no JSON-RPC body`);
     }
     if (res.error) {
       throw new Error(`mcp error ${res.error.code}: ${res.error.message}`);
+    }
+    if (res.id !== undefined && res.id !== id) {
+      throw new Error(
+        `mcp http response id mismatch: expected ${id}, got ${JSON.stringify(res.id)}`,
+      );
     }
     return res.result;
   }
