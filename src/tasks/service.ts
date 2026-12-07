@@ -502,7 +502,9 @@ export class TaskService {
       `2. Rewrite ONE consolidated prompt for the remaining work (mention what other tasks already changed and any conflict points).\n` +
       `3. For each task decide: task_verify(id=N, verdict="accept") to close it; verdict="revise" (feedback required) if its result is substandard; ` +
       `verdict="continue" (your new prompt as feedback) if it was blocked by another task's file claim or needs to proceed on a changed workspace; ` +
-      `or spawn a fresh task if the plan has changed shape. Do not mechanically forward old reports.\n\n` +
+      `or spawn a fresh task if the plan has changed shape. Do not mechanically forward old reports.\n` +
+      `4. AUTONOMY RULE: if the user's overarching goal is NOT yet fully delivered, do not stop at a status report — ` +
+      `accept what is done and dispatch the NEXT batch of work immediately, in this same turn.\n\n` +
       `--- BATCH REPORT ---\n${sections}\n--- END BATCH ---`
     );
   }
