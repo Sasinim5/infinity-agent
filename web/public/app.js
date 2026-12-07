@@ -2139,13 +2139,17 @@ function renderMcpPill() {
   pill.style.display = 'inline-flex';
   const okCount = servers.filter((s) => s.status === 'connected').length;
   const anyConnecting = servers.some((s) => s.status === 'connecting');
-  const allOk = okCount === servers.length;
+  // A connected auto-enforcing server with NO attached project is a dead
+  // enforcement gate — never let it look green (the old "always green while
+  // the editor is disconnected" trap).
+  const unattachedAuto = servers.some((s) => s.status === 'connected' && s.autoEnforce && !s.attachedProject);
+  const allOk = okCount === servers.length && !unattachedAuto;
   pill.className = 'conn-pill ' + (allOk ? 'ok' : 'warn');
   const dot = $('mcpDot');
   dot.className = 'dot ' + (allOk ? 'green' : 'amber');
   dot.style.display = anyConnecting ? 'none' : 'inline-block';
   $('mcpSpin').style.display = anyConnecting ? 'inline-block' : 'none';
-  $('mcpPillText').textContent = allOk ? `MCP ${servers.length}` : `MCP ${okCount}/${servers.length}`;
+  $('mcpPillText').textContent = allOk ? `MCP ${servers.length}` : unattachedAuto && okCount === servers.length ? `MCP ${servers.length} ⚠` : `MCP ${okCount}/${servers.length}`;
 }
 function renderMcpList() {
   const servers = state.mcpServers || [];
@@ -2160,11 +2164,17 @@ function renderMcpList() {
     const meta = s.status === 'connected'
       ? `${s.transport} · ${t('mcp.tools', { n: s.toolCount })}`
       : s.status === 'connecting' ? t('mcp.connecting') : t('mcp.error');
+    const attachNote = s.status === 'connected' && s.autoEnforce
+      ? (s.attachedProject
+        ? `<div style="color:var(--t-3);font-size:11px">⌂ ${esc(s.attachedProject)}</div>`
+        : `<div style="color:var(--amber);font-size:11px">⚠ ${t('mcp.noProject')}</div>`)
+      : '';
     return `<div class="mcp-row">${dot}
       <div class="mcp-body">
         <div><span class="mcp-name">${esc(s.name)}</span> <span class="mcp-meta">${esc(meta)}</span>
         ${s.status === 'error' ? `<button class="mini-btn" style="float:right" onclick="mcpReconnect('${esc(s.name)}')">${t('mcp.reconnect')}</button>` : ''}</div>
         ${s.error ? `<div class="mcp-err">${esc(s.error)}</div>` : ''}
+        ${attachNote}
       </div>
     </div>`;
   }).join('');

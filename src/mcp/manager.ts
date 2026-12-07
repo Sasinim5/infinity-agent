@@ -15,6 +15,11 @@ export interface McpServerState {
   toolCount: number;
   tools: McpToolInfo[];
   error: string | null;
+  /** enforceFor:["auto"] is configured. */
+  autoEnforce: boolean;
+  /** The editor-attached project path, or null when nothing is attached —
+      a green transport with NO project is a silently-dead enforcement gate. */
+  attachedProject: string | null;
 }
 
 const CONNECT_TIMEOUT_MS = 30000;
@@ -76,6 +81,8 @@ export class McpManager {
           toolCount: 0,
           tools: [],
           error: null,
+          autoEnforce: (config.enforceFor ?? []).some((p) => p.toLowerCase() === "auto"),
+          attachedProject: null,
         },
       });
     }
@@ -105,6 +112,8 @@ export class McpManager {
         toolCount: 0,
         tools: [],
         error: null,
+        autoEnforce: (config.enforceFor ?? []).some((p) => p.toLowerCase() === "auto"),
+        attachedProject: null,
       },
     });
     this.emitChange();
@@ -198,10 +207,23 @@ export class McpManager {
   }
 
   listStates(): McpServerState[] {
-    return [...this.servers.values()].map((entry) => ({
-      ...entry.state,
-      tools: entry.state.tools.map((t) => ({ ...t })),
-    }));
+    return [...this.servers.values()].map((entry) => {
+      const autoEnforce = (entry.config.enforceFor ?? []).some((p) => p.toLowerCase() === "auto");
+      // Keep the attached-project cache fresh on status reads (TTL-gated) so
+      // the UI can warn about a green transport with no editor attached.
+      if (autoEnforce && entry.state.status === "connected") {
+        const cached = this.attachedProjects.get(entry.config.name);
+        if (!cached || Date.now() - cached.probedAt >= McpManager.PROBE_TTL_MS) {
+          void this.probeAttachedProject(entry.config.name);
+        }
+      }
+      return {
+        ...entry.state,
+        tools: entry.state.tools.map((t) => ({ ...t })),
+        autoEnforce,
+        attachedProject: this.attachedProjects.get(entry.config.name)?.path ?? null,
+      };
+    });
   }
 
   /** All tools across connected servers, pre-namespaced for the registry. */

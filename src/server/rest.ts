@@ -52,6 +52,8 @@ function mcpServerSummaries(ctx: AppContext): Array<Record<string, unknown>> {
     toolCount: s.toolCount,
     tools: s.tools.map((t) => t.name),
     error: s.error,
+    autoEnforce: s.autoEnforce,
+    attachedProject: s.attachedProject,
   }));
 }
 
