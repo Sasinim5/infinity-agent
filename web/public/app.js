@@ -1687,7 +1687,7 @@ function renderTasks() {
   badge.style.display = active ? '' : 'none';
   $('tasksBadge').style.display = active ? '' : 'none';
   $('tasksBadge').textContent = active;
-  $('taskList').innerHTML = tasks.map((tk) => `<div class="task" ${tk.status === 'done' || tk.status === 'failed' || tk.status === 'canceled' ? 'style="opacity:.75"' : ''}>
+  $('taskList').innerHTML = tasks.map((tk) => `<div class="task" ${tk.status === 'done' || tk.status === 'failed' || tk.status === 'canceled' || tk.status === 'interrupted' ? 'style="opacity:.75"' : ''}>
     <div class="tk-top"><span class="tk-id">#${tk.id}</span><span class="tk-title">${esc(tk.prompt)}</span>
       <span class="st ${esc(tk.status)}">${tk.status === 'running' ? '● ' : ''}${esc(tk.status)}</span></div>
     <div class="tk-meta"><span>${esc(dayOf(tk.createdAt))}</span>

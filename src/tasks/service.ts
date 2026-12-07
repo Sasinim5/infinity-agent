@@ -20,7 +20,7 @@ interface TaskRow {
   parent_topic_id: string;
   topic_id: string;
   prompt: string;
-  status: "queued" | "running" | "pending_review" | "accepted" | "done" | "failed" | "cancelled";
+  status: "queued" | "running" | "pending_review" | "accepted" | "done" | "failed" | "cancelled" | "interrupted";
   result: string | null;
   revision_count: number;
   continue_count: number;
@@ -237,13 +237,30 @@ export class TaskService {
   }
 
   start(): void {
-    // Restart recovery: rows left 'running' by a dead process are zombies —
-    // nothing is executing them and the scheduler only picks 'queued'. Fail
-    // them so the fleet never hangs on phantom work, and batch gating sees the
-    // terminal state for its merged verification.
-    this.store.db
-      .query("UPDATE tasks SET status = 'failed', result = 'interrupted by server restart', updated_at = ?1 WHERE status = 'running' AND updated_at < ?2")
-      .run(nowIso(), this.processStartedAt);
+    // Restart recovery. A row left 'running' by a dead process is a zombie —
+    // but distinguish CONTENT COMPLETE from real interruption:
+    // - its topic already holds a final assistant report → pending_review
+    //   (auto-verification finishes the last mile; work is intact);
+    // - otherwise → 'interrupted' (environmental, NOT a task failure) so the
+    //   dispatcher can re-dispatch the remainder.
+    // Only rows predating THIS process are examined — never live work.
+    const zombies = this.store.db
+      .query("SELECT id, topic_id FROM tasks WHERE status = 'running' AND updated_at < ?1")
+      .all(this.processStartedAt) as Array<{ id: number; topic_id: string }>;
+    for (const z of zombies) {
+      const hasReport = this.store.db
+        .query("SELECT COUNT(*) AS n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
+        .get(z.topic_id) as { n: number };
+      if (hasReport.n > 0) {
+        this.store.db
+          .query("UPDATE tasks SET status = 'pending_review', updated_at = ?1 WHERE id = ?2")
+          .run(nowIso(), z.id);
+      } else {
+        this.store.db
+          .query("UPDATE tasks SET status = 'interrupted', result = 'interrupted by server restart', updated_at = ?1 WHERE id = ?2")
+          .run(nowIso(), z.id);
+      }
+    }
     if (this.schedulerHandle) {
       return;
     }
@@ -466,7 +483,11 @@ export class TaskService {
       return null; // wait for the whole batch
     }
     const toReview = batchmates.filter(
-      (m) => m.status === "pending_review" || m.status === "failed" || m.status === "cancelled",
+      (m) =>
+        m.status === "pending_review" ||
+        m.status === "failed" ||
+        m.status === "cancelled" ||
+        m.status === "interrupted",
     );
     if (toReview.length === 0) {
       return null;
