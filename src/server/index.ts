@@ -1,6 +1,6 @@
 import { join, normalize, resolve, sep } from "node:path";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createAppContext } from "../app/context";
 import { Hub, type WsData } from "./hub";
@@ -88,11 +88,14 @@ const CONTENT_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-async function serveStatic(publicDir: string, pathname: string): Promise<Response> {
+async function serveStatic(publicDir: string, publicDirReal: string, pathname: string): Promise<Response> {
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
   const absolute = normalize(resolve(publicDir, rel));
-  // Path traversal guard: must stay inside web/public.
-  if (absolute !== publicDir && !absolute.startsWith(publicDir + sep)) {
+  // Path traversal guard: compare realpaths (symlinks resolved), lowercased on
+  // Windows where path comparison is case-insensitive (REVIEW_2026-12-07 M8).
+  const absoluteReal = await realpath(absolute).catch(() => absolute);
+  const cmp = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  if (cmp(absoluteReal) !== cmp(publicDirReal) && !cmp(absoluteReal).startsWith(cmp(publicDirReal) + sep)) {
     return new Response("forbidden", { status: 403 });
   }
   const file = Bun.file(absolute);
@@ -193,6 +196,7 @@ async function main(): Promise<void> {
   };
 
   const publicDir = resolve(ctx.startupCwd, "web/public");
+  const publicDirReal = await realpath(publicDir);
   const port = Number(process.env.IA_PORT) || ctx.config.web.port || 8788;
   const { token: authToken, path: tokenPath } = await loadOrCreateToken(ctx.dataDirAbs);
 
@@ -233,7 +237,7 @@ async function main(): Promise<void> {
         return apiResponse;
       }
       if (req.method === "GET") {
-        return serveStatic(publicDir, decodeURIComponent(url.pathname));
+        return serveStatic(publicDir, publicDirReal, decodeURIComponent(url.pathname));
       }
       return new Response("not found", { status: 404 });
     },
