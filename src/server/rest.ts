@@ -359,7 +359,7 @@ export async function handleRest(
         const placeholders = messageIds.map(() => "?").join(",");
         const events = ctx.store.db
           .query(
-            `SELECT user_message_id, step, tool_name, is_error FROM tool_events
+            `SELECT user_message_id, step, tool_name, is_error, arguments, result FROM tool_events
              WHERE topic_id = ?1 AND user_message_id IN (${placeholders}) ORDER BY id ASC`,
           )
           .all(topicId, ...messageIds) as Array<{
@@ -367,13 +367,23 @@ export async function handleRest(
           step: number;
           tool_name: string;
           is_error: number;
+          arguments: string;
+          result: string;
         }>;
         for (const event of events) {
           if (event.user_message_id === null) {
             continue;
           }
           const list = toolEventsByMessage.get(event.user_message_id) ?? [];
-          list.push({ step: event.step, tool: event.tool_name, ok: event.is_error === 0 });
+          list.push({
+            step: event.step,
+            tool: event.tool_name,
+            ok: event.is_error === 0,
+            // History cards were bare (name + ✓ only) because these fields were
+            // never selected — carry truncated/redacted copies for expansion.
+            args: redactSecrets((event.arguments ?? "").replace(/\s+/g, " ").trim()).slice(0, 400),
+            resultPreview: redactSecrets(event.result ?? "").slice(0, 800),
+          });
           toolEventsByMessage.set(event.user_message_id, list);
         }
       }

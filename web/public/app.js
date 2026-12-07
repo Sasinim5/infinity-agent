@@ -732,11 +732,12 @@ function renderHistory(topicId) {
 function histToolGroupHtml(toolEvents) {
   return `<div class="tool-group"><button class="tg-head" onclick="tgToggle(this)" title="${t('tool.toggle')}">
       <span class="chev">▶</span><span class="tg-ico">🔧</span><span class="tg-label">${t('tool.groupCount', { n: toolEvents.length })}</span>
-    </button><div class="tg-body">${toolEvents.map((te) => `<div class="tool static"><div class="tool-head">
+    </button><div class="tg-body">${toolEvents.map((te) => `<div class="tool static"><button class="tool-head" onclick="this.parentElement.classList.toggle('open')" style="cursor:pointer">
       <span class="tool-ico ${TOOL_CLASS[te.tool] || 'read'}">${TOOL_ICON[te.tool] || '⚙'}</span>
       <span class="tool-name">${esc(te.tool)}</span>
+      <span class="tool-arg">${esc((te.args || '').slice(0, 90))}</span>
       <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
-    </div></div>`).join('')}</div></div>`;
+    </button>${te.args || te.resultPreview ? `<div class="tool-body"><div class="out-slot">${te.args ? `<pre style="color:var(--t-3)">${esc(te.args)}</pre>` : ''}${te.resultPreview ? `<pre>${esc(te.resultPreview)}</pre>` : ''}</div></div>` : ''}</div>`).join('')}</div></div>`;
 }
 function renderMessage(m, toolEventsOverride) {
   if (m.role === 'user') {
