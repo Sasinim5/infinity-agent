@@ -63,7 +63,12 @@ export interface ToolRegistryOptions {
   memoryService?: MemoryService;
   kbService?: KbService;
   onWebPageFetched?: (url: string, text: string) => void;
-  onSpawnTask?: (prompt: string, model?: string, batchKey?: string | null) => Promise<string>;
+  onSpawnTask?: (
+    prompt: string,
+    model?: string,
+    batchKey?: string | null,
+    extra?: { userMessageIds?: number[]; verificationCommands?: string[] },
+  ) => Promise<string>;
   /** Sub-agent model list (spec + label) offered to spawn_task's `model` arg. */
   subagentModels?: () => Array<{ spec: string; label: string }>;
   /** Persist a researched capability note for a "provider/model" spec. */
@@ -257,7 +262,12 @@ export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly memoryService?: MemoryService;
   private readonly kbService?: KbService;
-  private readonly onSpawnTask?: (prompt: string, model?: string, batchKey?: string | null) => Promise<string>;
+  private readonly onSpawnTask?: (
+    prompt: string,
+    model?: string,
+    batchKey?: string | null,
+    extra?: { userMessageIds?: number[]; verificationCommands?: string[] },
+  ) => Promise<string>;
   private readonly subagentModels?: () => Array<{ spec: string; label: string }>;
   private readonly onModelNoteSave?: (spec: string, note: string) => string;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
@@ -1169,6 +1179,18 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                   description:
                     "Sub-agent model spec from the pool in the tool description. REQUIRED when a pool exists — judge the task against the labels and choose explicitly.",
                 },
+                user_message_ids: {
+                  type: "array",
+                  items: { type: "integer" },
+                  description:
+                    "Optional: ids of THIS SESSION's user messages whose verbatim text is the real requirement (prevents transcription drift). The runtime inserts their original text into the contract; the sub-agent is instructed to follow it over the contract on conflict. Default: the message that triggered this dispatch.",
+                },
+                verification_commands: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Optional: project-existing check commands (typecheck/build/tests) the RUNTIME executes after the task finishes; results become objective facts for your verification — the sub-agent's own claims stay self-reported.",
+                },
               },
               required: this.subagentModels && this.subagentModels().length > 0
                 ? ["prompt", "model"]
@@ -1194,7 +1216,18 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
               `unknown model "${model}" — choose from the pool: ${pool.map((m) => m.spec).join(", ")}`,
             );
           }
-          return this.onSpawnTask!(prompt, model, this.turnContext?.userMessageId != null ? String(this.turnContext.userMessageId) : null);
+          const userMessageIdsRaw = args.user_message_ids;
+          const userMessageIds = Array.isArray(userMessageIdsRaw)
+            ? userMessageIdsRaw.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0)
+            : [];
+          const verifyCmdsRaw = args.verification_commands;
+          const verificationCommands = Array.isArray(verifyCmdsRaw)
+            ? verifyCmdsRaw.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()).slice(0, 5)
+            : [];
+          return this.onSpawnTask!(prompt, model, this.turnContext?.userMessageId != null ? String(this.turnContext.userMessageId) : null, {
+            ...(userMessageIds.length > 0 ? { userMessageIds } : {}),
+            ...(verificationCommands.length > 0 ? { verificationCommands } : {}),
+          });
         },
       });
     }

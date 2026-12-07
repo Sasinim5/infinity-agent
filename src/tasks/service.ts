@@ -4,6 +4,7 @@ import { estimateTokens } from "../util/tokens";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { exec } from "node:child_process";
 import type { AgentStore } from "../store/db";
 import type { ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
@@ -25,6 +26,7 @@ interface TaskRow {
   continue_count: number;
   batch_id: string | null;
   facts_json: string | null;
+  verify_commands: string | null;
   model_spec: string | null;
   model_name: string | null;
   created_at: string;
@@ -38,6 +40,8 @@ interface TaskFacts {
   files: Array<{ path: string; actions: Array<"read" | "write">; hash: string | null }>;
   claimRefusals: Array<{ path: string; ownerTaskId: number }>;
   observations: string | null;
+  /** F2: runtime-executed verification commands (exit code + output tail). */
+  verificationCommands?: Array<{ cmd: string; exitCode: number; outputTail: string }>;
   builtAt: string;
 }
 
@@ -242,15 +246,15 @@ export class TaskService {
     this.schedulerHandle = null;
   }
 
-  createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null, batchId?: string | null): number {
+  createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null, batchId?: string | null, verifyCommands?: string[] | null): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();
     this.store.db
       .query(
-        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, batch_id, created_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7, ?8)`,
+        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, batch_id, verify_commands, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7, ?8, ?9)`,
       )
-      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, batchId ?? null, ts, ts);
+      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, batchId ?? null, verifyCommands ? JSON.stringify(verifyCommands) : null, ts, ts);
     const row = this.store.db
       .query("SELECT last_insert_rowid() as id")
       .get() as { id: number };
@@ -400,6 +404,14 @@ export class TaskService {
               lines.push(`  BLOCKED BY CLAIM: ${r.path} — owned by task #${r.ownerTaskId} (write refused)`);
             }
           }
+          if (facts.verificationCommands && facts.verificationCommands.length > 0) {
+            for (const vc of facts.verificationCommands) {
+              lines.push(
+                `  CHECK: ${vc.cmd} → exit ${vc.exitCode}` +
+                  (vc.exitCode === 0 ? "" : ` — ${truncate(vc.outputTail.replace(/\s+/g, " ").trim(), 200)}`),
+              );
+            }
+          }
           if (facts.observations) {
             lines.push(`  OBSERVATIONS (verbatim): ${truncate(facts.observations.replace(/\s+/g, " ").trim(), 800)}`);
           }
@@ -523,6 +535,26 @@ export class TaskService {
       .run(continueN, nowIso(), task.id);
     void this.runScheduler();
     return `task #${task.id} continued (${continueN}/${MAX_CONTINUES}) with context update (${changed.length} changed file(s))`;
+  }
+
+  /** F2: execute one contract verification command in the task's cwd and
+      capture exit code + output tail as an objective fact. */
+  private runVerifyCommand(cmd: string, cwd: string): Promise<{ cmd: string; exitCode: number; outputTail: string }> {
+    return new Promise((resolve) => {
+      exec(
+        cmd,
+        { cwd, timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true },
+        (error, stdout, stderr) => {
+          const exitCode = typeof (error as { code?: number } | null)?.code === "number"
+            ? (error as { code: number }).code
+            : error
+              ? 1
+              : 0;
+          const tail = `${stdout}${stderr ? `\n${stderr}` : ""}`.trim().slice(-1500);
+          resolve({ cmd, exitCode, outputTail: tail });
+        },
+      );
+    });
   }
 
   /** 2C/TR2: flip a task's report chunks to a new verification state. */
@@ -931,7 +963,21 @@ export class TaskService {
     // Cancel race guard: if the user cancelled while the loop was finishing,
     // status is already 'cancelled' — the conditional UPDATE hits 0 rows and
     // the cancelled state (and skipped verification) wins.
+    // F2: run the contract's verification commands (project-existing checks)
+    // BEFORE building facts, so pass/fail becomes an objective program fact.
+    let verifyResults: Array<{ cmd: string; exitCode: number; outputTail: string }> = [];
+    if (task.verify_commands) {
+      try {
+        const cmds = JSON.parse(task.verify_commands) as string[];
+        for (const cmd of cmds.slice(0, 5)) {
+          verifyResults.push(await this.runVerifyCommand(cmd, taskCwd));
+        }
+      } catch {
+        // malformed commands never break task completion
+      }
+    }
     const facts = this.buildTaskFacts(taskCwd, topic.id, userMessageId, resultText);
+    facts.verificationCommands = verifyResults;
     const transitioned = this.store.db
       .query(
         "UPDATE tasks SET status = 'pending_review', result = ?1, facts_json = ?2, updated_at = ?3 WHERE id = ?4 AND status = 'running'",

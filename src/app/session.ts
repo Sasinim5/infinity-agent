@@ -219,12 +219,20 @@ export class SessionRuntime {
       onWebWarning: (message) => {
         void logger.log("warning", { source: "web", message });
       },
-      onSpawnTask: async (prompt, model, batchKey) => {
+      onSpawnTask: async (prompt, model, batchKey, extra) => {
         const topic = getTopic();
         if (!topic) {
           return "cannot spawn task without active topic";
         }
-        const taskId = taskService.createTask(session.id, topic.id, prompt, model ?? null, batchKey ?? null);
+        const enriched = this.buildTaskContract(session.id, session.cwd, topic.id, prompt, batchKey, extra);
+        const taskId = taskService.createTask(
+          session.id,
+          topic.id,
+          enriched,
+          model ?? null,
+          batchKey ?? null,
+          extra?.verificationCommands ?? null,
+        );
         return `queued task #${taskId}`;
       },
       onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, session.id, verdict, feedback),
@@ -347,6 +355,66 @@ export class SessionRuntime {
     }
     this.steerInboxes.delete(topicId);
     return list;
+  }
+
+  /** F2: assemble the contract the sub-agent actually receives — ② verbatim
+      user quotes (program-inserted, unrewriteable), ③ relevant confirmed
+      decisions, then the main agent's contract. Verbatim text is
+      authoritative: it kills transcription drift at the dispatch gate. */
+  private buildTaskContract(
+    sessionId: string,
+    sessionCwd: string,
+    topicId: string,
+    prompt: string,
+    batchKey: string | null | undefined,
+    extra?: { userMessageIds?: number[]; verificationCommands?: string[] },
+  ): string {
+    const { store, memoryService } = this.ctx;
+    const ids = extra?.userMessageIds?.length
+      ? extra.userMessageIds
+      : batchKey
+        ? [Number(batchKey)]
+        : [];
+    const quotes: string[] = [];
+    for (const id of ids.slice(0, 6)) {
+      const msg = store.db
+        .query("SELECT role, content, created_at FROM messages WHERE id = ?1 AND session_id = ?2")
+        .get(id, sessionId) as { role: string; content: string; created_at: string } | null;
+      if (msg && msg.role === "user" && !msg.content.startsWith("[System")) {
+        const day = msg.created_at.slice(0, 10);
+        const text = msg.content.replace(/\s+/g, " ").trim().slice(0, 500);
+        quotes.push(`- [${day}] "${text}"`);
+      }
+    }
+    let decisions: string[] = [];
+    try {
+      const facts = memoryService.listFacts(
+        topicId,
+        sessionCwd,
+        prompt.replace(/\s+/g, " ").trim().slice(0, 120),
+        5,
+      );
+      decisions = facts
+        .filter((f) => f.status === "confirmed")
+        .map((f) => `- ${f.content.replace(/\s+/g, " ").trim().slice(0, 200)}`);
+    } catch {
+      decisions = [];
+    }
+    const parts: string[] = [];
+    if (quotes.length > 0) {
+      parts.push(
+        "USER REQUIREMENT (verbatim — authoritative; if the contract below conflicts with it, follow this and report the conflict):\n" +
+          quotes.join("\n"),
+      );
+    }
+    if (decisions.length > 0) {
+      parts.push(
+        "CONFIRMED DECISIONS (relevant — do not contradict without reporting why):\n" +
+          decisions.join("\n"),
+      );
+    }
+    parts.push(prompt);
+    return parts.join("\n\n");
   }
 
   /** 2B.3 arbitration: the aux model judges (adopt_new / keep_old /

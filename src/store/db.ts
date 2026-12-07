@@ -504,6 +504,11 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "chunks", "task_id")) {
     db.exec("ALTER TABLE chunks ADD COLUMN task_id INTEGER NULL");
   }
+  // F2: project-existing check commands the runtime executes after the task
+  // finishes; results become objective facts for verification.
+  if (!hasColumn(db, "tasks", "verify_commands")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN verify_commands TEXT NULL");
+  }
   if (!hasColumn(db, "kb_domains", "build_state")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
   }
