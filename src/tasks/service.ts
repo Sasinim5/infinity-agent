@@ -504,7 +504,8 @@ export class TaskService {
       `verdict="continue" (your new prompt as feedback) if it was blocked by another task's file claim or needs to proceed on a changed workspace; ` +
       `or spawn a fresh task if the plan has changed shape. Do not mechanically forward old reports.\n` +
       `4. AUTONOMY RULE: if the user's overarching goal is NOT yet fully delivered, do not stop at a status report — ` +
-      `accept what is done and dispatch the NEXT batch of work immediately, in this same turn.\n\n` +
+      `accept what is done and dispatch the NEXT batch of work immediately, in this same turn. Ambiguous details are resolved by ` +
+      `best-judgment assumptions (recorded in the result), never by pausing to ask; only a hard blocker may stop the work.\n\n` +
       `--- BATCH REPORT ---\n${sections}\n--- END BATCH ---`
     );
   }
