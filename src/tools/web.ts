@@ -62,24 +62,51 @@ function htmlToReadableText(html: string): string {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/** Cap for response bodies (web pages and search backend responses). */
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+interface TimedResponse {
+  response: Response;
+  /** Disarm the timeout; call exactly once the body is consumed or discarded. */
+  done: () => void;
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   proxyURL?: string | null,
-): Promise<Response> {
+): Promise<TimedResponse> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       ...init,
       ...(proxyURL ? { proxy: proxyURL } : {}),
       signal: controller.signal,
       redirect: init.redirect ?? "follow",
     });
-  } finally {
+    // The timeout stays armed while the body streams: aborting mid-read makes
+    // the body's reader.read() reject, which fetchTextCapped propagates.
+    return { response, done: () => clearTimeout(timeout) };
+  } catch (error) {
     clearTimeout(timeout);
+    throw error;
   }
+}
+
+/** Read at most maxBytes of the body, then disarm the fetch timeout. */
+async function readBodyCapped(timed: TimedResponse, maxBytes: number): Promise<string> {
+  try {
+    return await fetchTextCapped(timed.response, maxBytes);
+  } finally {
+    timed.done();
+  }
+}
+
+async function readJsonCapped(timed: TimedResponse, maxBytes: number): Promise<unknown> {
+  const text = await readBodyCapped(timed, maxBytes);
+  return text ? JSON.parse(text) : null;
 }
 
 async function fetchTextCapped(response: Response, maxBytes: number): Promise<string> {
@@ -276,23 +303,26 @@ export class WebClient {
   async webFetch(url: string): Promise<string> {
     let currentUrl = url;
     let response: Response | null = null;
+    let finishBodyTimeout: (() => void) | null = null;
     for (let hop = 0; hop <= 5; hop += 1) {
       await this.assertUrlAllowed(currentUrl);
-      response = await fetchWithTimeout(
+      const timed = await fetchWithTimeout(
         currentUrl,
         { method: "GET", redirect: "manual" },
         15_000,
         this.config.proxyURL,
       );
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get("location");
+      const { response: res, done } = timed;
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
         try {
-          await response.body?.cancel();
+          await res.body?.cancel();
         } catch {
           // ignore
         }
+        done();
         if (!location) {
-          throw new Error(`fetch failed: ${response.status} redirect without location`);
+          throw new Error(`fetch failed: ${res.status} redirect without location`);
         }
         if (hop === 5) {
           throw new Error("fetch failed: too many redirects");
@@ -300,15 +330,28 @@ export class WebClient {
         currentUrl = new URL(location, currentUrl).toString();
         continue;
       }
+      response = res;
+      finishBodyTimeout = done;
       break;
     }
     if (!response) {
       throw new Error("fetch failed: no response");
     }
     if (!response.ok) {
+      finishBodyTimeout?.();
       throw new Error(`fetch failed: ${response.status} ${response.statusText}`);
     }
-    const raw = await fetchTextCapped(response, 2 * 1024 * 1024);
+    let raw: string;
+    try {
+      raw = await fetchTextCapped(response, MAX_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new Error("fetch timed out while reading the response body");
+      }
+      throw error;
+    } finally {
+      finishBodyTimeout?.();
+    }
     const contentType = response.headers.get("content-type") ?? "";
     const body = contentType.includes("text/html") ? htmlToReadableText(raw) : raw;
     const truncated = truncateChars(body, this.maxOutputChars);
@@ -350,11 +393,12 @@ export class WebClient {
     const cappedLimit = Math.max(1, Math.min(10, Math.floor(limit)));
     if (this.config.backend === "duckduckgo") {
       const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-      const response = await fetchWithTimeout(url, { method: "GET" }, this.config.timeoutMs, this.config.proxyURL);
-      if (!response.ok) {
-        throw new Error(`search failed: ${response.status} ${response.statusText}`);
+      const timed = await fetchWithTimeout(url, { method: "GET" }, this.config.timeoutMs, this.config.proxyURL);
+      if (!timed.response.ok) {
+        timed.done();
+        throw new Error(`search failed: ${timed.response.status} ${timed.response.statusText}`);
       }
-      const html = await response.text();
+      const html = await readBodyCapped(timed, MAX_BODY_BYTES);
       const matches = [...html.matchAll(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="result__snippet"[^>]*>|<div[^>]*class="result__snippet"[^>]*>)([\s\S]*?)(?:<\/a>|<\/div>)/gi)];
       const results: SearchResult[] = [];
       for (const match of matches.slice(0, cappedLimit)) {
@@ -369,11 +413,12 @@ export class WebClient {
     if (this.config.backend === "searxng") {
       const root = this.config.searxngURL.replace(/\/+$/, "");
       const url = `${root}/search?q=${encodeURIComponent(query)}&format=json`;
-      const response = await fetchWithTimeout(url, { method: "GET" }, this.config.timeoutMs, this.config.proxyURL);
-      if (!response.ok) {
-        throw new Error(`search failed: ${response.status} ${response.statusText}`);
+      const timed = await fetchWithTimeout(url, { method: "GET" }, this.config.timeoutMs, this.config.proxyURL);
+      if (!timed.response.ok) {
+        timed.done();
+        throw new Error(`search failed: ${timed.response.status} ${timed.response.statusText}`);
       }
-      const payload = (await response.json()) as {
+      const payload = (await readJsonCapped(timed, MAX_BODY_BYTES)) as {
         results?: Array<{ title?: string; url?: string; content?: string }>;
       };
       return (payload.results ?? []).slice(0, cappedLimit).map((row) => ({
@@ -388,7 +433,7 @@ export class WebClient {
         throw new Error("BRAVE_API_KEY is not set");
       }
       const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${cappedLimit}`;
-      const response = await fetchWithTimeout(
+      const timed = await fetchWithTimeout(
         url,
         {
           method: "GET",
@@ -400,10 +445,11 @@ export class WebClient {
         this.config.timeoutMs,
         this.config.proxyURL,
       );
-      if (!response.ok) {
-        throw new Error(`search failed: ${response.status} ${response.statusText}`);
+      if (!timed.response.ok) {
+        timed.done();
+        throw new Error(`search failed: ${timed.response.status} ${timed.response.statusText}`);
       }
-      const payload = (await response.json()) as {
+      const payload = (await readJsonCapped(timed, MAX_BODY_BYTES)) as {
         web?: {
           results?: Array<{ title?: string; url?: string; description?: string }>;
         };
@@ -418,7 +464,7 @@ export class WebClient {
     if (!key) {
       throw new Error("TAVILY_API_KEY is not set");
     }
-    const response = await fetchWithTimeout(
+    const timed = await fetchWithTimeout(
       "https://api.tavily.com/search",
       {
         method: "POST",
@@ -434,10 +480,11 @@ export class WebClient {
       this.config.timeoutMs,
       this.config.proxyURL,
     );
-    if (!response.ok) {
-      throw new Error(`search failed: ${response.status} ${response.statusText}`);
+    if (!timed.response.ok) {
+      timed.done();
+      throw new Error(`search failed: ${timed.response.status} ${timed.response.statusText}`);
     }
-    const payload = (await response.json()) as {
+    const payload = (await readJsonCapped(timed, MAX_BODY_BYTES)) as {
       results?: Array<{ title?: string; url?: string; content?: string }>;
     };
     return (payload.results ?? []).slice(0, cappedLimit).map((row) => ({
