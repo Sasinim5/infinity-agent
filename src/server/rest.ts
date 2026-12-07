@@ -904,17 +904,22 @@ export async function handleRest(
           return jsonError(result, 400);
         }
       }
-      const auxSpec = aux ?? ctx.currentMainModel;
-      const [auxProvider, auxModel] = auxSpec.split("/");
-      if (auxProvider && auxModel) {
-        ctx.config.models.aux.provider = auxProvider;
-        ctx.config.models.aux.model = auxModel;
-        await patchConfigFile(ctx, (raw) => {
-          const models = ensureObject(raw, "models");
-          const auxEntry = ensureObject(models, "aux");
-          auxEntry.provider = auxProvider;
-          auxEntry.model = auxModel;
-        });
+      // Only touch aux when the caller EXPLICITLY provides it. The old code
+      // defaulted aux to the current main model on every PUT — so a main-model
+      // switch silently overwrote the user's aux selection (which is why your
+      // aux choice kept reverting after restarts/switches).
+      if (aux) {
+        const [auxProvider, auxModel] = aux.split("/");
+        if (auxProvider && auxModel) {
+          ctx.config.models.aux.provider = auxProvider;
+          ctx.config.models.aux.model = auxModel;
+          await patchConfigFile(ctx, (raw) => {
+            const models = ensureObject(raw, "models");
+            const auxEntry = ensureObject(models, "aux");
+            auxEntry.provider = auxProvider;
+            auxEntry.model = auxModel;
+          });
+        }
       }
       hub.broadcast({ type: "config.changed", keys: ["models"] });
       return json({
