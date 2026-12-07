@@ -407,6 +407,9 @@ async function runTurn(
         totalTokens: info.tokenEstimate,
       });
     },
+    onTodosChanged: (topicId) => {
+      hub.broadcast({ type: "todos.changed", sessionId, topicId });
+    },
     onStatus: (line) => {
       statusLine = line;
     },

@@ -61,6 +61,8 @@ export interface TurnEvents {
   onToolEvent?(event: ToolCallEventInfo): void | Promise<void>;
   onRouteDecided(info: RouteDecidedInfo): void;
   onMemoryInjected(info: MemoryInjectedInfo): void;
+  /** A todo_write just changed this topic's todos — push a UI refresh. */
+  onTodosChanged?(topicId: string): void;
   onStatus(line: string): void;
   /** Steer messages queued while the turn ran but never consumed (turn ended first). */
   onSteerLeftover?(texts: string[]): void;
@@ -273,6 +275,7 @@ export class SessionRuntime {
           return;
         }
         topicService.setTopicTodos(topic.id, todos);
+        getEvents()?.onTodosChanged?.(topic.id);
         const refreshed = store.getTopic(topic.id);
         if (refreshed && this.state.currentTopic?.id === topic.id) {
           this.state.currentTopic = refreshed;
@@ -1059,10 +1062,22 @@ export class SessionRuntime {
         });
       }
 
+      // Todo closure guard (program-driven): a finished turn must not leave
+      // silent in_progress items — remind so the next action closes them or
+      // records the blocker (paired with the Working-norms closure rule).
+      if (answer.trim()) {
+        const openTodos = topicService
+          .getTopicTodos(topic.id)
+          .filter((t) => t.status === "in_progress" || t.status === "pending");
+        if (openTodos.length > 0) {
+          events.onNotice(
+            `${openTodos.length} 条 todo 未关闭——若已完成请 todo_write 收尾；若未完成，请在条目中注明阻塞原因，不要静默离场。`,
+          );
+        }
+      }
       await topicService.refreshTopicRepresentation(topic.id);
       topicService.scheduleTopicCardUpdate(topic.id);
       topicService.maybeStartBackgroundCompaction(topic.id);
-
       const latestTopic = store.getTopic(topic.id);
       if (latestTopic && !parallel) {
         state.currentTopic = latestTopic;

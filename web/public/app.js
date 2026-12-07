@@ -297,6 +297,10 @@ function dispatch(msg) {
       return;
     case 'task.tool.start': return onTaskToolStart(msg);
     case 'task.tool.end': return onTaskToolEnd(msg);
+    case 'todos.changed': {
+      if (msg.topicId && msg.topicId === curTopicId()) void loadTodos();
+      return;
+    }
     case 'task.stream.delta': return onTaskStreamDelta(msg);
     case 'toast': return toast(esc(msg.text), msg.level);
   }
