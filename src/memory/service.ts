@@ -352,7 +352,18 @@ export class MemoryService {
     const db = this.store.db;
     let insertedId = 0;
     db.transaction(() => {
-      if (input.supersedesId && status === "confirmed" && input.type === "decision") {
+      // CR3: the old save-time closure ran only for confirmed DECISIONS, but
+      // decisions are always saved 'proposed' — the branch was dead code. Any
+      // entry saved already-confirmed (autoConfirm / remember-intent paths,
+      // any type) now closes its superseded predecessor in the same
+      // transaction, under the same scope-compatibility guard as confirmFact.
+      if (input.supersedesId && status === "confirmed") {
+        const old = db
+          .query("SELECT scope FROM facts WHERE id = ?1 LIMIT 1")
+          .get(input.supersedesId) as { scope: string } | null;
+        if (old) {
+          assertSupersedeCompatible(parsedScope.scope, old.scope);
+        }
         db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(
           createdAt,
           input.supersedesId,
