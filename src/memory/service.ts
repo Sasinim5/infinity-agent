@@ -115,6 +115,23 @@ function parseScope(
   return { scope: "topic", scopeKey: topicId };
 }
 
+/** CR2: supersede-chain compatibility. A narrower-scope entry must never
+    invalidate a broader one (e.g. a project-scope fact replacing a
+    user-scope fact) — otherwise one workspace could silently revoke a
+    global user rule. Throws on violation so the caller can surface the
+    refusal instead of writing an inconsistent chain. */
+const SCOPE_RANK: Record<FactScope, number> = { topic: 1, project: 2, user: 3 };
+
+function assertSupersedeCompatible(newScope: string, oldScope: string): void {
+  const newRank = SCOPE_RANK[newScope as FactScope] ?? 0;
+  const oldRank = SCOPE_RANK[oldScope as FactScope] ?? 0;
+  if (oldRank > newRank) {
+    throw new Error(
+      `incompatible supersede: a ${newScope}-scope entry cannot replace a ${oldScope}-scope entry`,
+    );
+  }
+}
+
 function relativeTimeText(iso: string): string {
   const then = Date.parse(iso);
   if (!Number.isFinite(then)) {
@@ -387,10 +404,21 @@ export class MemoryService {
     const db = this.store.db;
     db.transaction(() => {
       const current = db
-        .query("SELECT supersedes_id, type FROM facts WHERE id = ?1 LIMIT 1")
-        .get(id) as { supersedes_id: number | null; type: string } | null;
+        .query("SELECT supersedes_id, type, scope FROM facts WHERE id = ?1 LIMIT 1")
+        .get(id) as { supersedes_id: number | null; type: string; scope: string } | null;
+      // CR2: confirming an entry closes its superseded predecessor for ALL
+      // fact types (previously only decisions), with a scope guard so a
+      // narrower-scope entry cannot invalidate a broader one.
+      if (current?.supersedes_id) {
+        const old = db
+          .query("SELECT scope FROM facts WHERE id = ?1 LIMIT 1")
+          .get(current.supersedes_id) as { scope: string } | null;
+        if (old) {
+          assertSupersedeCompatible(current.scope, old.scope);
+        }
+      }
       db.query("UPDATE facts SET status = 'confirmed' WHERE id = ?1 AND valid_to IS NULL").run(id);
-      if (current?.type === "decision" && current.supersedes_id) {
+      if (current?.supersedes_id) {
         db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(
           ts,
           current.supersedes_id,
