@@ -200,18 +200,21 @@ function timeWindowBoost(createdAt: string, windowDays: number | null): number {
   return 0.4 * ratio;
 }
 
-function normalizeBm25<T extends { bm25: number }>(rows: T[]): Array<T & { bm25Norm: number }> {
-  if (rows.length === 0) {
-    return [];
-  }
-  const values = rows.map((row) => row.bm25);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const range = max - min;
-  return rows.map((row) => ({
-    ...row,
-    bm25Norm: range <= 1e-9 ? 1 : (max - row.bm25) / range,
-  }));
+/** MI4: candidate-set-independent monotone mapping of FTS5 bm25 scores.
+    SQLite bm25 is non-positive and lower = better; s = max(0, -bm25) makes
+    larger = better, and s/(s+k) saturates gently so scores stay comparable
+    across chunks and facts. Min-max per-candidate normalization forced the
+    worst candidate to 0 (instantly dropped by the relative floor even when
+    relevant) and a lone candidate to 1 (weak match injected). k = 5.0 because
+    typical good matches have |bm25| in the 1-20 range: k=5 keeps
+    discrimination among weak matches while strong ones saturate instead of
+    dominating. */
+const BM25_SATURATION_K = 5.0;
+function saturateBm25<T extends { bm25: number }>(rows: T[]): Array<T & { bm25Norm: number }> {
+  return rows.map((row) => {
+    const s = Math.max(0, -row.bm25);
+    return { ...row, bm25Norm: s / (s + BM25_SATURATION_K) };
+  });
 }
 
 function hasPhrase(text: string, phrases: string[]): boolean {
@@ -662,8 +665,17 @@ export class MemoryService {
 
     const filteredChunkRows = rawChunkRows.filter((row) => !excludeSet.has(row.id));
     const chunkBm25Map = new Map<number, number>();
-    for (const row of normalizeBm25(filteredChunkRows)) {
-      chunkBm25Map.set(row.id, row.bm25Norm);
+    if (ftsQuery) {
+      for (const row of saturateBm25(filteredChunkRows)) {
+        chunkBm25Map.set(row.id, row.bm25Norm);
+      }
+    } else {
+      // LIKE fallback: a substring hit is already a binary relevance signal —
+      // treat every hit as fully relevant (what the old all-equal min-max
+      // produced), ranked by overlap/scope/recency boosts alone.
+      for (const row of filteredChunkRows) {
+        chunkBm25Map.set(row.id, 1);
+      }
     }
 
     const chunkVectorScores = new Map<number, number>();
@@ -784,8 +796,15 @@ export class MemoryService {
     }
 
     const factBm25Map = new Map<number, number>();
-    for (const row of normalizeBm25(factRows)) {
-      factBm25Map.set(row.id, row.bm25Norm);
+    if (ftsQuery) {
+      for (const row of saturateBm25(factRows)) {
+        factBm25Map.set(row.id, row.bm25Norm);
+      }
+    } else {
+      // LIKE fallback: binary relevance — see the chunk branch above.
+      for (const row of factRows) {
+        factBm25Map.set(row.id, 1);
+      }
     }
     const factVectorScores = new Map<number, number>();
     if (this.vectorStore?.enabled) {
@@ -879,14 +898,26 @@ export class MemoryService {
     }));
 
     const merged = [...normalizedChunks, ...normalizedFacts].sort((a, b) => b.score - a.score);
-    // Relative relevance floor: drop tail items scoring below topScore × ratio
-    // (0 disables). Weak matches waste budget and tempt the model to overuse them.
+    // MI4 floors. Absolute: a lone weak candidate (~0 base score) must not be
+    // injected just because it is the only one. Relative (topScore × ratio):
+    // only meaningful with ≥3 candidates — with 2, a strong+decent pair would
+    // see the decent one zeroed for no reason.
+    const ABSOLUTE_SCORE_FLOOR = 0.05;
     const topScore = merged[0]?.score ?? 0;
-    const minScore = this.config.injectMinScoreRatio > 0 ? topScore * this.config.injectMinScoreRatio : 0;
+    // Absolute floor always applies (a zero-signal candidate set must not
+    // flood the budget; a lone weak candidate must not be injected just for
+    // being alone). The relative floor (topScore × ratio) only kicks in with
+    // ≥3 candidates — with 2, a strong+decent pair would see the decent one
+    // zeroed for no reason.
+    const relativeFloor =
+      this.config.injectMinScoreRatio > 0 && merged.length >= 3
+        ? topScore * this.config.injectMinScoreRatio
+        : 0;
+    const minScore = Math.max(ABSOLUTE_SCORE_FLOOR, relativeFloor);
     const items: MemoryItem[] = [];
     let usedTokens = 0;
     for (const row of merged) {
-      if (minScore > 0 && row.score < minScore) {
+      if (row.score < minScore) {
         break; // sorted desc — everything after is below the floor too
       }
       const estimate = estimateTokens(row.text);
