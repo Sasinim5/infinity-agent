@@ -1153,8 +1153,21 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["memory"] });
       return json({ crossWorkspace });
     }
-    if (path === "/api/config/tasks" && method === "PUT") {
+    if (path === "/api/config/web" && method === "PUT") {
       const body = await readJsonBody(req);
+      const rememberToken = typeof body?.rememberToken === "boolean" ? body.rememberToken : undefined;
+      if (rememberToken === undefined) {
+        return jsonError("rememberToken (boolean) required", 400);
+      }
+      ctx.config.web.rememberToken = rememberToken;
+      await patchConfigFile(ctx, (raw) => {
+        const web = ensureObject(raw, "web");
+        web.rememberToken = rememberToken;
+      });
+      hub.broadcast({ type: "config.changed", keys: ["web"] });
+      return json({ rememberToken: ctx.config.web.rememberToken });
+    }
+    if (path === "/api/config/tasks" && method === "PUT") {      const body = await readJsonBody(req);
       const allowWrite =
         typeof body?.allowWrite === "boolean" ? body.allowWrite : undefined;
       const modelsAuto =

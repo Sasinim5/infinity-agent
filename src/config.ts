@@ -141,6 +141,10 @@ export interface ToolsConfig {
 export interface WebConfig {
   allowPrivateUrls: boolean;
   port: number;
+  /** Opt-in convenience for development: persist the auth token in browser
+      localStorage so page refreshes/hot-reloads skip the token gate. Default
+      false = memory-only (M6 secure default). */
+  rememberToken: boolean;
 }
 
 export interface RulesConfig {
@@ -309,6 +313,7 @@ const defaults: AgentConfig = {
   },
   web: {
     allowPrivateUrls: false,
+    rememberToken: false,
     port: 8788,
   },
   rules: {
@@ -778,6 +783,10 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof webInput.port === "number" && Number.isInteger(webInput.port) && webInput.port > 0
           ? webInput.port
           : defaults.web.port,
+      rememberToken:
+        typeof webInput.rememberToken === "boolean"
+          ? webInput.rememberToken
+          : defaults.web.rememberToken,
     },
     rules: {
       enabled:

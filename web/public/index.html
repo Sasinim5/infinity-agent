@@ -1621,6 +1621,12 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </div>
         <p class="st-note" data-i18n="settings.taskMaxConcurrentNote">How many background tasks run in parallel (1-8, default 1). Concurrent write tasks are kept off each other's files: the first task to write a file claims it, and other running tasks are refused until it finishes. Applies live. Persists to config.json.</p>
 
+        <div class="st-label" data-i18n="settings.rememberToken">Remember token in this browser</div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="rememberTokenChk"> <span data-i18n="settings.rememberTokenLabel">Skip the token gate on refresh (development convenience)</span>
+        </label>
+        <p class="st-note" data-i18n="settings.rememberTokenNote">On: the auth token is stored in this browser (localStorage) so refreshes and hot-reloads skip the token gate — convenient for development on your own machine. Off (default): memory-only, the gate asks again after each refresh. Anyone with browser access could control the agent, so only enable on a machine you trust.</p>
+
         <div class="st-label" data-i18n="settings.taskLiveness">Sub-agent silence timeout (liveness)</div>
         <div style="display:flex;gap:8px;align-items:center;font-size:12px">
           <input type="number" id="taskLivenessInput" min="0" max="3600" step="30" style="width:80px;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:4px 6px">

@@ -97,7 +97,10 @@ let authToken = (() => {
       return fromUrl;
     }
   } catch { }
-  return '';
+  // Opt-in (Settings → General → remember token): localStorage is only read as
+  // a fallback when the URL carries no token. The setting itself is enforced
+  // after the first authenticated hello — off wipes any stored copy.
+  try { return localStorage.getItem('ia.token') || ''; } catch { return ''; }
 })();
 function showTokenGate(invalid) {
   const g = $('tokenGate');
@@ -359,6 +362,14 @@ async function onHello(msg) {
   }
   else renderStreamEmpty(t('empty.noSessions'));
   updateComposerState();
+  // Token persistence policy (opt-in): remember in this browser ↔ memory-only.
+  try {
+    if (state.rememberToken) {
+      if (authToken) localStorage.setItem('ia.token', authToken);
+    } else {
+      localStorage.removeItem('ia.token');
+    }
+  } catch { }
   refreshTopbarChips(null);
   mountBusyPlaceholders();
 }
@@ -2333,6 +2344,9 @@ async function loadConfig() {
   try {
     const c = await api('/api/config');
     const pick = (obj, path) => path.split('.').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), obj);
+    state.rememberToken = pick(c, 'web.rememberToken') === true;
+    const rememberTokenChk = $('rememberTokenChk');
+    if (rememberTokenChk && document.activeElement !== rememberTokenChk) rememberTokenChk.checked = state.rememberToken;
     const rows = [
       ['embedding.backend', pick(c, 'embedding.backend')],
       ['router.mode', pick(c, 'router.mode')],
@@ -2762,6 +2776,21 @@ function bind() {
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }
   });
+  $('rememberTokenChk')?.addEventListener('change', async (e) => {
+    const rememberToken = e.target.checked;
+    try {
+      await api('/api/config/web', { method: 'PUT', body: { rememberToken } });
+      // Apply immediately: on = persist the in-memory token now; off = wipe it.
+      try {
+        if (rememberToken && authToken) localStorage.setItem('ia.token', authToken);
+        if (!rememberToken) localStorage.removeItem('ia.token');
+      } catch { }
+      toast(t('toast.rememberTokenSaved', { state: rememberToken ? t('toast.on') : t('toast.off') }));
+    } catch (err) {
+      e.target.checked = !rememberToken;
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
   $('autoApproveChk')?.addEventListener('change', async (e) => {
     const autoApproveAll = e.target.checked;
     try {
@@ -2794,6 +2823,9 @@ function bind() {
     // alive and reconnect: the server re-sends hello on WS open, driving the
     // full initial load.
     authToken = value;
+    // Opt-in: persist immediately on successful gate submit too (the hello that
+    // follows would do it anyway, but this survives a failed reconnect).
+    try { if (state.rememberToken) localStorage.setItem('ia.token', value); } catch { }
     const g = $('tokenGate');
     if (g) g.style.display = 'none';
     ensureFreshConnection();
