@@ -2350,6 +2350,8 @@ async function loadConfig() {
     if (taskWriteChk && document.activeElement !== taskWriteChk) taskWriteChk.checked = pick(c, 'tasks.allowWrite') === true;
     const taskMaxConcurrentInput = $('taskMaxConcurrentInput');
     if (taskMaxConcurrentInput && document.activeElement !== taskMaxConcurrentInput) taskMaxConcurrentInput.value = pick(c, 'tasks.maxConcurrent') ?? 1;
+    const taskLivenessInput = $('taskLivenessInput');
+    if (taskLivenessInput && document.activeElement !== taskLivenessInput) taskLivenessInput.value = pick(c, 'tasks.livenessTimeoutSeconds') ?? 300;
     const autoApproveChk = $('autoApproveChk');
     if (autoApproveChk && document.activeElement !== autoApproveChk) autoApproveChk.checked = pick(c, 'tools.autoApproveAll') !== false;
     const subModelAutoChk = $('subModelAutoChk');
@@ -2739,6 +2741,19 @@ function bind() {
       const r = await api('/api/config/tasks', { method: 'PUT', body: { maxConcurrent } });
       input.value = r.maxConcurrent;
       toast(t('toast.taskMaxConcurrentSaved', { n: r.maxConcurrent }));
+    } catch (err) {
+      toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
+    }
+  });
+  $('taskLivenessInput')?.addEventListener('change', async (e) => {
+    const input = e.target;
+    let secs = parseInt(input.value, 10);
+    if (!Number.isFinite(secs)) secs = 300;
+    secs = Math.max(0, Math.min(3600, secs));
+    try {
+      const r = await api('/api/config/tasks', { method: 'PUT', body: { livenessTimeoutSeconds: secs } });
+      input.value = r.livenessTimeoutSeconds;
+      toast(t('toast.taskLivenessSaved', { n: r.livenessTimeoutSeconds }));
     } catch (err) {
       toast(t('app.restFailed', { msg: esc(err.message) }), 'error');
     }

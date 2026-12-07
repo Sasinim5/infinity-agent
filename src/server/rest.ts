@@ -1166,8 +1166,15 @@ export async function handleRest(
         body.maxConcurrent <= 8
           ? Math.floor(body.maxConcurrent)
           : undefined;
-      if (allowWrite === undefined && modelsAuto === undefined && maxConcurrent === undefined) {
-        return jsonError("allowWrite and/or modelsAuto (boolean) and/or maxConcurrent (1-8) required", 400);
+      const livenessTimeoutSeconds =
+        typeof body?.livenessTimeoutSeconds === "number" &&
+        Number.isFinite(body.livenessTimeoutSeconds) &&
+        body.livenessTimeoutSeconds >= 0 &&
+        body.livenessTimeoutSeconds <= 3600
+          ? Math.floor(body.livenessTimeoutSeconds)
+          : undefined;
+      if (allowWrite === undefined && modelsAuto === undefined && maxConcurrent === undefined && livenessTimeoutSeconds === undefined) {
+        return jsonError("allowWrite and/or modelsAuto (boolean) and/or maxConcurrent (1-8) and/or livenessTimeoutSeconds (0-3600) required", 400);
       }
       // TaskService holds a reference to ctx.config.tasks — new task runs pick
       // the values up when their registry/model resolution runs, and the
@@ -1181,6 +1188,9 @@ export async function handleRest(
       if (maxConcurrent !== undefined) {
         ctx.config.tasks.maxConcurrent = maxConcurrent;
       }
+      if (livenessTimeoutSeconds !== undefined) {
+        ctx.config.tasks.livenessTimeoutSeconds = livenessTimeoutSeconds;
+      }
       await patchConfigFile(ctx, (raw) => {
         const tasks = ensureObject(raw, "tasks");
         if (allowWrite !== undefined) {
@@ -1192,12 +1202,16 @@ export async function handleRest(
         if (maxConcurrent !== undefined) {
           tasks.maxConcurrent = maxConcurrent;
         }
+        if (livenessTimeoutSeconds !== undefined) {
+          tasks.livenessTimeoutSeconds = livenessTimeoutSeconds;
+        }
       });
       hub.broadcast({ type: "config.changed", keys: ["tasks", "tasksModels"] });
       return json({
         allowWrite: ctx.config.tasks.allowWrite,
         modelsAuto: ctx.config.tasks.modelsAuto,
         maxConcurrent: ctx.config.tasks.maxConcurrent,
+        livenessTimeoutSeconds: ctx.config.tasks.livenessTimeoutSeconds,
       });
     }
     if (path === "/api/config/agent" && method === "PUT") {
