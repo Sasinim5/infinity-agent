@@ -1848,7 +1848,9 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     if (this.snapshotPaths.has(path)) {
       return;
     }
-    this.snapshotPaths.add(path);
+    // Mark the path only after the snapshot succeeds. If the snapshot fails,
+    // the error propagates and the write is refused: a modification we cannot
+    // roll back must never land in the first place.
     await this.onSnapshotFile({
       sessionId: this.turnContext.sessionId,
       topicId: this.turnContext.topicId,
@@ -1856,5 +1858,6 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       path,
       content: current,
     });
+    this.snapshotPaths.add(path);
   }
 }
