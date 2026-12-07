@@ -103,6 +103,10 @@ interface TopicServiceOptions {
   store: AgentStore;
   similarity: UnifiedSimilarityBackend;
   model: ModelPort | null;
+  /** Fallback when the aux model is unavailable (e.g. provider key missing) —
+      compaction and card generation degrade to the main model instead of
+      silently doing nothing. */
+  fallbackModel?: ModelPort | null;
   memoryConfig: MemoryConfig;
   showWarnings?: (text: string) => void;
 }
@@ -112,6 +116,7 @@ export class TopicService {
   private readonly similarity: UnifiedSimilarityBackend;
   private readonly model: ModelPort | null;
   private readonly memoryConfig: MemoryConfig;
+  private readonly fallbackModel?: ModelPort | null;
   private readonly showWarnings?: (text: string) => void;
   private readonly compactionRunning = new Set<string>();
   private readonly pendingCompactionNotice = new Map<string, number>();
@@ -121,6 +126,7 @@ export class TopicService {
     this.similarity = options.similarity;
     this.model = options.model;
     this.memoryConfig = options.memoryConfig;
+    this.fallbackModel = options.fallbackModel;
     this.showWarnings = options.showWarnings;
   }
 
@@ -160,7 +166,7 @@ export class TopicService {
   private readonly cardRunning = new Set<string>();
 
   scheduleTopicCardUpdate(topicId: string): void {
-    if (!this.model || !this.model.available) {
+    if (!this.resolveModel()?.available) {
       return;
     }
     if (this.cardRunning.has(topicId)) {
@@ -200,7 +206,7 @@ export class TopicService {
   /** Task topics start as contract truncations ("SYSTEM CONTRACT: ..."); once
       the task produces a result, re-title from what was actually done. */
   refineTaskTitle(topicId: string, taskPrompt: string, result: string): void {
-    if (!this.model || !this.model.available) {
+    if (!this.resolveModel()?.available) {
       return;
     }
     if (this.cardRunning.has(topicId)) {
@@ -241,7 +247,7 @@ ${taskText}
 
 Result (excerpt):
 ${result.slice(0, 800)}`;
-    const res = await this.model!.complete([{ role: "user", content: prompt }]);
+    const res = await this.resolveModel()!.complete([{ role: "user", content: prompt }]);
     const jsonText = extractFirstJsonObject(res.text);
     if (!jsonText) {
       return;
@@ -286,7 +292,7 @@ ${result.slice(0, 800)}`;
     if (!this.memoryConfig.compaction.enabled) {
       return;
     }
-    if (!this.model?.available) {
+    if (!this.resolveModel()?.available) {
       return;
     }
     if (this.compactionRunning.has(topicId)) {
@@ -336,6 +342,12 @@ ${result.slice(0, 800)}`;
     return parseTopicTodos(topic);
   }
 
+  /** Aux first; when the aux model is unavailable, fall back to the main model
+      so background work (compaction, cards) still happens. */
+  private resolveModel(): ModelPort | null {
+    return this.model?.available ? this.model : this.fallbackModel ?? null;
+  }
+
   async compactNow(topicId: string): Promise<{
     ok: boolean;
     reason?: string;
@@ -345,8 +357,8 @@ ${result.slice(0, 800)}`;
     if (!this.memoryConfig.compaction.enabled) {
       return { ok: false, reason: "compaction disabled", compactedMessages: 0, factsExtracted: 0 };
     }
-    if (!this.model?.available) {
-      return { ok: false, reason: "aux model unavailable", compactedMessages: 0, factsExtracted: 0 };
+    if (!this.resolveModel()?.available) {
+      return { ok: false, reason: "aux model unavailable (and no main-model fallback)", compactedMessages: 0, factsExtracted: 0 };
     }
     if (this.compactionRunning.has(topicId)) {
       return { ok: false, reason: "already running", compactedMessages: 0, factsExtracted: 0 };
@@ -387,7 +399,7 @@ Output JSON only:
 
 Conversation:
 ${text}`;
-    const result = await this.model!.complete([{ role: "user", content: prompt }]);
+    const result = await this.resolveModel()!.complete([{ role: "user", content: prompt }]);
     const jsonText = extractFirstJsonObject(result.text);
     if (!jsonText) {
       return;
@@ -426,7 +438,7 @@ ${text}`;
     topicId: string,
     compactCandidates: Array<{ id: number; role: string; content: string }>,
   ): Promise<{ ok: boolean; compactedMessages: number; factsExtracted: number }> {
-    if (!this.model?.available) {
+    if (!this.resolveModel()?.available) {
       return { ok: false, compactedMessages: 0, factsExtracted: 0 };
     }
     const topic = this.store.getTopic(topicId);
@@ -453,7 +465,7 @@ ${text}`;
       "Conversation segment to compact:",
       transcript,
     ].join("\n\n");
-    const completion = await this.model.complete([{ role: "user", content: prompt }]);
+    const completion = await this.resolveModel()!.complete([{ role: "user", content: prompt }]);
     const jsonText = extractFirstJsonObject(completion.text);
     if (!jsonText) {
       return { ok: false, compactedMessages: 0, factsExtracted: 0 };

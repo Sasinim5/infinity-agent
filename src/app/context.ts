@@ -413,6 +413,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     store,
     similarity,
     model: auxModel,
+    fallbackModel: initialMainModelInfo.model,
     memoryConfig: config.memory,
     showWarnings: (m) => {
       process.stdout.write(`${m}\n`);
