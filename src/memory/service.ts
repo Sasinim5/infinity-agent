@@ -26,6 +26,9 @@ export interface MemoryItem {
 }
 
 export interface MemoryInjectionResult {
+  /** The query actually used for retrieval (widened with topic title /
+      previous-message keywords, MI6) — surfaced in /debug memory. */
+  retrievalQuery: string;
   injectedBlock: string;
   confirmedBlock: string;
   items: MemoryItem[];
@@ -578,17 +581,43 @@ export class MemoryService {
         re-injecting them wastes budget and crowds out cross-topic memory. */
     excludeHistoryMessageIds?: number[];
   }): Promise<MemoryInjectionResult> {
-    const queryText =
+    // MI6: the retrieval query widens beyond the literal message. Long but
+    // referential messages ("switch it to Postgres") miss the entities they
+    // point at, so FTS recall additionally uses the topic title and the
+    // previous user message's keywords. The overlap boost and the vector
+    // query stay on the bare current message — its words keep the weight.
+    const coreQuery =
       input.userMessage.length < 12 && input.previousUserMessage
         ? `${input.previousUserMessage}\n${input.userMessage}`
         : input.userMessage;
+    const auxTerms: string[] = [];
+    const pushAux = (text: string | null | undefined, cap: number): void => {
+      if (!text) {
+        return;
+      }
+      for (const term of tokenizeHybrid(text)) {
+        if (auxTerms.length >= cap) {
+          break;
+        }
+        if (term.length >= 2 && !auxTerms.includes(term)) {
+          auxTerms.push(term);
+        }
+      }
+    };
+    pushAux(input.topic.title, 8);
+    if (input.userMessage.length >= 12 && input.previousUserMessage) {
+      // already prepended wholesale in the <12-char case above
+      pushAux(input.previousUserMessage, 20);
+    }
+    const queryText = auxTerms.length > 0 ? `${coreQuery}\n${auxTerms.join(" ")}` : coreQuery;
     const scopeCwd = normalizeProjectScopeKey(input.sessionCwd);
     const ftsQuery = toFtsOrQuery(queryText);
     // Queries with no FTS-searchable terms (e.g. "1+1=3", "4.6.1") fall back
     // to substring matching so numeric/symbol content stays retrievable.
-    const likePatterns = ftsQuery ? [] : toLikePatterns(queryText);
+    const likePatterns = ftsQuery ? [] : toLikePatterns(coreQuery);
     if (!ftsQuery && likePatterns.length === 0) {
       return {
+        retrievalQuery: queryText,
         injectedBlock: "",
         confirmedBlock: "",
         items: [],
@@ -597,7 +626,7 @@ export class MemoryService {
         tokenEstimate: 0,
       };
     }
-    const queryTokens = tokenizeHybrid(queryText);
+    const queryTokens = tokenizeHybrid(coreQuery);
     const windowDays = resolveTimeWindowDays(queryText);
     const maxRows = Math.max(1, Math.min(80, input.limit ?? 24));
     const excludeIds = input.excludeChunkIds ?? [];
@@ -680,7 +709,7 @@ export class MemoryService {
 
     const chunkVectorScores = new Map<number, number>();
     if (this.vectorStore?.enabled) {
-      const topVectors = await this.vectorStore.searchChunks(queryText, maxRows);
+      const topVectors = await this.vectorStore.searchChunks(coreQuery, maxRows);
       for (const row of topVectors) {
         chunkVectorScores.set(row.id, row.score);
       }
@@ -808,7 +837,7 @@ export class MemoryService {
     }
     const factVectorScores = new Map<number, number>();
     if (this.vectorStore?.enabled) {
-      const topVectors = await this.vectorStore.searchFacts(queryText, maxRows);
+      const topVectors = await this.vectorStore.searchFacts(coreQuery, maxRows);
       for (const row of topVectors) {
         factVectorScores.set(row.id, row.score);
       }
@@ -1100,6 +1129,7 @@ export class MemoryService {
     }
 
     return {
+      retrievalQuery: queryText,
       injectedBlock,
       confirmedBlock,
       items: [...memoryItems, ...confirmed],

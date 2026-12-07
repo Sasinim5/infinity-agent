@@ -525,10 +525,7 @@ export class SessionRuntime {
         label: item.text.replace(/\s+/g, " ").trim().slice(0, 120),
       }));
       state.lastMemoryDebug = {
-        query:
-          input.length < 12 && previousUser
-            ? `${previousUser.content}\n${input}`
-            : input,
+        query: memoryInjection.retrievalQuery,
         items: injectedItems,
         conflictCheckCount: memoryInjection.conflictCheckCount,
         tokenEstimate: memoryInjection.tokenEstimate,
