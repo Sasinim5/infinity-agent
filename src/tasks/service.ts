@@ -298,6 +298,7 @@ export class TaskService {
       running.abort();
       this.running.delete(id);
     }
+    this.setReportVerification(id, "revised");
     this.store.db
       .query("UPDATE tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2 AND session_id = ?3")
       .run(nowIso(), id, sessionId);
@@ -524,6 +525,15 @@ export class TaskService {
     return `task #${task.id} continued (${continueN}/${MAX_CONTINUES}) with context update (${changed.length} changed file(s))`;
   }
 
+  /** 2C/TR2: flip a task's report chunks to a new verification state. */
+  private setReportVerification(taskId: number, verification: "accepted" | "revised"): void {
+    const from =
+      verification === "accepted" ? "verification = 'unreviewed'" : "verification IN ('unreviewed', 'accepted')";
+    this.store.db
+      .query(`UPDATE chunks SET verification = ?1 WHERE task_id = ?2 AND ${from}`)
+      .run(verification, taskId);
+  }
+
   verifyTask(id: number, sessionId: string, verdict: "accept" | "revise" | "continue", feedback?: string): string {
     const task = this.getTask(id, sessionId);
     if (!task) {
@@ -533,6 +543,7 @@ export class TaskService {
       return `task #${id} is ${task.status}, not awaiting verification`;
     }
     if (verdict === "accept") {
+      this.setReportVerification(id, "accepted");
       this.store.db
         .query("UPDATE tasks SET status = 'accepted', updated_at = ?1 WHERE id = ?2")
         .run(nowIso(), id);
@@ -554,6 +565,9 @@ export class TaskService {
       return `task #${id} already used ${MAX_REVISIONS} revisions; accept it or handle it manually`;
     }
     const feedbackMessage = `REVIEW FEEDBACK (revision ${revision}/${MAX_REVISIONS}):\n${text}\n\nAddress this feedback and produce an updated result. You must still satisfy the original SYSTEM CONTRACT and ACCEPTANCE CRITERIA; report what changed and how each criterion is now met.`;
+    // TR2: the superseded report is marked revised (excluded from injection);
+    // the new run writes a fresh unreviewed report chunk.
+    this.setReportVerification(id, "revised");
     this.store.addMessage({
       sessionId: task.session_id,
       topicId: task.topic_id,
@@ -869,6 +883,7 @@ export class TaskService {
         return;
       }
       resultText = `task failed: ${error instanceof Error ? error.message : String(error)}`;
+      this.setReportVerification(task.id, "revised");
       const failedTransition = this.store.db
         .query(
           "UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
@@ -905,6 +920,11 @@ export class TaskService {
       userText: task.prompt,
       assistantText: resultText,
       cwd: taskCwd,
+      // 2C/TR2: the report chunk carries provenance so retrieval can label it
+      // [子任务 #N 报告 · status] and revised reports stay out of injection.
+      source: "subagent_report",
+      verification: "unreviewed",
+      taskId: task.id,
     });
     // Replace the contract-truncation topic title with a result-based one.
     this.refineTaskTitle?.(topic.id, task.prompt, resultText);

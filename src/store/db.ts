@@ -493,6 +493,17 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "facts_json")) {
     db.exec("ALTER TABLE tasks ADD COLUMN facts_json TEXT NULL");
   }
+  // 2C/TR2: task-report chunks carry provenance so retrieval can show
+  // [子任务 #N 报告 · unreviewed/revised/accepted] and exclude rejected reports.
+  if (!hasColumn(db, "chunks", "source")) {
+    db.exec("ALTER TABLE chunks ADD COLUMN source TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn(db, "chunks", "verification")) {
+    db.exec("ALTER TABLE chunks ADD COLUMN verification TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn(db, "chunks", "task_id")) {
+    db.exec("ALTER TABLE chunks ADD COLUMN task_id INTEGER NULL");
+  }
   if (!hasColumn(db, "kb_domains", "build_state")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
   }

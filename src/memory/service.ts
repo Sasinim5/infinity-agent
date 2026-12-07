@@ -31,6 +31,9 @@ export interface MemoryItem {
   topicTitle?: string;
   sessionId?: string;
   sessionTitle?: string;
+  /** 2C/TR2: prebuilt provenance label for task-report chunks, e.g.
+      "[子任务 #12 报告 · unreviewed]". */
+  taskReport?: string;
 }
 
 export interface MemoryInjectionResult {
@@ -309,7 +312,11 @@ export class MemoryService {
     userText: string;
     assistantText: string;
     cwd: string;
-  }): void {
+    /** 2C/TR2: provenance for task reports (source/verification/task id). */
+    source?: string;
+    verification?: string;
+    taskId?: number | null;
+  }): number {
     const user = redactSecrets(input.userText);
     const assistant = redactSecrets(input.assistantText);
     const exchangeText = `user: ${user}\nassistant: ${assistant}`;
@@ -319,6 +326,7 @@ export class MemoryService {
     // sessions of one project retrieve each other's chunks.
     const scopeCwd = normalizeProjectScopeKey(input.cwd);
     const db = this.store.db;
+    let lastChunkId = 0;
     db.transaction(() => {
       if (totalLen < 40) {
         const last = db
@@ -334,6 +342,7 @@ export class MemoryService {
             last.id,
             toHybridSearchText(merged),
           );
+          lastChunkId = last.id;
           return;
         }
       }
@@ -341,8 +350,8 @@ export class MemoryService {
       const parts = splitLongText(exchangeText, 2000);
       for (const part of parts) {
         db.query(
-          `INSERT INTO chunks(session_id, topic_id, user_message_id, assistant_message_id, text, created_at, cwd)
-           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+          `INSERT INTO chunks(session_id, topic_id, user_message_id, assistant_message_id, text, created_at, cwd, source, verification, task_id)
+           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
         ).run(
           input.sessionId,
           input.topicId,
@@ -351,8 +360,12 @@ export class MemoryService {
           part,
           ts,
           scopeCwd,
+          input.source ?? "",
+          input.verification ?? "",
+          input.taskId ?? null,
         );
         const row = db.query("SELECT last_insert_rowid() as id").get() as { id: number };
+        lastChunkId = row.id;
         db.query("INSERT INTO chunks_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
           row.id,
           toHybridSearchText(part),
@@ -362,6 +375,7 @@ export class MemoryService {
         }
       }
     })();
+    return lastChunkId;
   }
 
   saveFact(input: MemorySaveInput): { id: number; status: FactStatus } {
@@ -929,6 +943,9 @@ export class MemoryService {
       topic_title: string;
       session_id: string;
       session_title: string;
+      /** 2C/TR2: task-report provenance (0/NULL for ordinary exchanges). */
+      task_id: number | null;
+      verification: string;
     };
     // Workspace isolation (memory.crossWorkspace=false, the default): only
     // chunks recorded under the current cwd are retrievable. User-scope facts
@@ -939,13 +956,15 @@ export class MemoryService {
       rawChunkRows = this.store.db
         .query(
           `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, bm25(chunks_fts) as bm25,
-                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title
+                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title,
+                  c.task_id, COALESCE(c.verification, '') as verification
            FROM chunks_fts
            JOIN chunks c ON c.id = chunks_fts.rowid
            LEFT JOIN topics t ON t.id = c.topic_id
            LEFT JOIN sessions s ON s.id = c.session_id
            LEFT JOIN tombstones tmb ON tmb.kind = 'chunk' AND tmb.ref_id = c.id
            WHERE chunks_fts MATCH ?1 AND tmb.id IS NULL
+             AND COALESCE(c.verification, '') != 'revised'
              AND (?3 = 0 OR c.cwd = ?4)${historyFilter}
            ORDER BY bm25(chunks_fts) ASC
            LIMIT ?2`,
@@ -958,12 +977,14 @@ export class MemoryService {
       rawChunkRows = this.store.db
         .query(
           `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd, 0 as bm25,
-                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title
+                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title,
+                  c.task_id, COALESCE(c.verification, '') as verification
            FROM chunks c
            LEFT JOIN topics t ON t.id = c.topic_id
            LEFT JOIN sessions s ON s.id = c.session_id
            LEFT JOIN tombstones tmb ON tmb.kind = 'chunk' AND tmb.ref_id = c.id
            WHERE tmb.id IS NULL AND (${likeWhere})
+             AND COALESCE(c.verification, '') != 'revised'
              AND (?${likePatterns.length + 2} = 0 OR c.cwd = ?${likePatterns.length + 3})${historyFilter}
              -- MI9: LIKE cannot use an index — bound the scan to the most
              -- recent rows instead of walking the whole table.
@@ -1017,11 +1038,13 @@ export class MemoryService {
       const vectorChunkRows = this.store.db
         .query(
           `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd,
-                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title
+                  COALESCE(t.title, '') as topic_title, c.session_id, COALESCE(s.title, '') as session_title,
+                  c.task_id, COALESCE(c.verification, '') as verification
            FROM chunks c
            LEFT JOIN topics t ON t.id = c.topic_id
            LEFT JOIN sessions s ON s.id = c.session_id
            WHERE c.id IN (${placeholders})
+             AND COALESCE(c.verification, '') != 'revised'
              AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'chunk' AND tmb.ref_id = c.id)${historyFilter}`,
         )
         .all(...missingChunkIds) as Array<{
@@ -1033,6 +1056,8 @@ export class MemoryService {
         topic_title: string;
         session_id: string;
         session_title: string;
+        task_id: number | null;
+        verification: string;
       }>;
       for (const row of vectorChunkRows) {
         if (!sameWorkspaceOnly || row.cwd === scopeCwd) {
@@ -1062,6 +1087,9 @@ export class MemoryService {
         topicTitle: row.topic_title,
         sessionId: row.session_id,
         sessionTitle: row.session_title,
+        taskReport: row.task_id
+          ? `[子任务 #${row.task_id} 报告${row.verification ? ` · ${row.verification}` : ""}]`
+          : undefined,
       };
     });
 
@@ -1423,7 +1451,8 @@ export class MemoryService {
         item.kind === "fact"
           ? `${item.type}/${item.status}/${item.source ?? "unknown"}`
           : "exchange";
-      return `- [${relativeTimeText(item.createdAt)} · ${topicText}${crossSession} · ${sourceText}] ${item.text}`;
+      const taskPrefix = item.kind === "chunk" && item.taskReport ? `${item.taskReport} ` : "";
+      return `- [${relativeTimeText(item.createdAt)} · ${topicText}${crossSession} · ${sourceText}] ${taskPrefix}${item.text}`;
     });
 
     const confirmedLines = confirmed.map(
