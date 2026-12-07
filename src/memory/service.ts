@@ -972,16 +972,16 @@ export class MemoryService {
     // see the decent one zeroed for no reason.
     const ABSOLUTE_SCORE_FLOOR = 0.05;
     const topScore = merged[0]?.score ?? 0;
-    // Absolute floor always applies (a zero-signal candidate set must not
-    // flood the budget; a lone weak candidate must not be injected just for
-    // being alone). The relative floor (topScore × ratio) only kicks in with
-    // ≥3 candidates — with 2, a strong+decent pair would see the decent one
-    // zeroed for no reason.
+    // Both floors only kick in with ≥3 candidates. Small sets: flood risk is
+    // nil and tiny corpora (idf≈0 → scores near zero, e.g. a brand-new
+    // workspace) would otherwise get NO injection at all — their only
+    // relevant memory must still surface (MI4 fresh-corpus edge).
     const relativeFloor =
       this.config.injectMinScoreRatio > 0 && merged.length >= 3
         ? topScore * this.config.injectMinScoreRatio
         : 0;
-    const minScore = Math.max(ABSOLUTE_SCORE_FLOOR, relativeFloor);
+    const absoluteFloor = merged.length >= 3 ? ABSOLUTE_SCORE_FLOOR : 0;
+    const minScore = Math.max(absoluteFloor, relativeFloor);
     const items: MemoryItem[] = [];
     let usedTokens = 0;
     for (const row of merged) {
