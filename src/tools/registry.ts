@@ -1781,6 +1781,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       cwd,
       env: buildShellEnv(),
       stdio: ["ignore", "pipe", "pipe"],
+      // Own process group so a timeout can kill the whole tree (POSIX).
+      ...(isWin ? {} : { detached: true }),
     });
     let stdout = "";
     let stderr = "";
@@ -1795,8 +1797,33 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 1500);
+      if (isWin) {
+        // child.kill() only ends the shell itself; taskkill /T /F takes the
+        // whole process tree (builds, tests, services it may have spawned).
+        // taskkill owns the kill: killing the shell first would orphan its
+        // children and make taskkill fail with "PID not found".
+        if (child.pid) {
+          // Note: stdio "ignore" makes taskkill fail with exit 128 on
+          // Windows/Bun — keep its stdout/stderr piped.
+          const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          killer.stdout?.resume();
+          killer.stderr?.resume();
+          killer.on("error", () => child.kill());
+          killer.unref();
+        } else {
+          child.kill();
+        }
+      } else if (child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
     }, timeoutMs);
 
     const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
