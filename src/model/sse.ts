@@ -23,7 +23,9 @@ function parseBlock(raw: string): SSEEvent | null {
     if (line.startsWith("event:")) {
       event = line.slice(6).trim();
     } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trimStart());
+      // SSE spec: strip at most ONE optional space after "data:".
+      const value = line.slice(5);
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
     }
   }
   if (dataLines.length === 0) {
