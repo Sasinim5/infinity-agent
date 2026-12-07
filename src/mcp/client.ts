@@ -16,6 +16,56 @@ export interface McpToolInfo {
   inputSchema?: Record<string, unknown>;
 }
 
+/** Cap MCP-returned images: per-image base64 payload, count, and total budget. */
+export const MCP_IMAGE_MAX_COUNT = 4;
+export const MCP_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
+export const MCP_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+
+const MCP_IMAGE_OMITTED_NOTE = "[image omitted: exceeds size/count limit]";
+
+export interface McpContentBlock {
+  type?: string;
+  text?: string;
+  data?: string;
+  mimeType?: string;
+}
+
+/**
+ * Extract text and image content from a tools/call response, capping images:
+ * at most MCP_IMAGE_MAX_COUNT images, each at most MCP_IMAGE_MAX_BYTES of base64,
+ * and at most MCP_IMAGE_MAX_TOTAL_BYTES across all attached images. Images beyond
+ * the limits are not attached; a text note is appended to the returned text instead.
+ */
+export function extractMcpResult(blocks: McpContentBlock[]): { text: string; images: ImageContent[] } {
+  const text = blocks
+    .filter((block) => block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text as string)
+    .join("\n");
+  const images: ImageContent[] = [];
+  const notes: string[] = [];
+  let totalBytes = 0;
+  for (const block of blocks) {
+    if (block.type !== "image" || typeof block.data !== "string" || block.data.length === 0) continue;
+    const overSize = block.data.length > MCP_IMAGE_MAX_BYTES;
+    const overCount = images.length >= MCP_IMAGE_MAX_COUNT;
+    const overTotal = totalBytes + block.data.length > MCP_IMAGE_MAX_TOTAL_BYTES;
+    if (overSize || overCount || overTotal) {
+      notes.push(MCP_IMAGE_OMITTED_NOTE);
+      continue;
+    }
+    images.push({
+      data: block.data,
+      mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/png",
+    });
+    totalBytes += block.data.length;
+  }
+  const parts = [text, ...notes].filter((part) => part.length > 0);
+  return {
+    text: parts.length > 0 ? parts.join("\n") : images.length > 0 ? "" : "(tool returned no content)",
+    images,
+  };
+}
+
 /** Canonical shape lives in config.ts (mcp.servers entries). */
 export type McpServerConfig = McpServerEntry;
 
@@ -431,24 +481,12 @@ export class McpClient {
     const result = (await transport.request("tools/call", { name, arguments: args }, timeoutMs)) as
       | { content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>; isError?: boolean }
       | undefined;
-    const blocks = result?.content ?? [];
-    const text = blocks
-      .filter((block) => block.type === "text" && typeof block.text === "string")
-      .map((block) => block.text as string)
-      .join("\n");
-    const images: ImageContent[] = blocks
-      .filter((block) => block.type === "image" && typeof block.data === "string" && block.data.length > 0)
-      .map((block) => ({
-        data: block.data as string,
-        mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/png",
-      }));
+    const blocks = (result?.content ?? []) as McpContentBlock[];
+    const { text, images } = extractMcpResult(blocks);
     if (result?.isError) {
       throw new Error(text ? text.slice(0, 400) : "mcp tool reported an error");
     }
-    return {
-      text: text || (images.length > 0 ? "" : "(tool returned no content)"),
-      images,
-    };
+    return { text, images };
   }
 
   /** Drop the transport so the next call re-spawns/re-connects and re-initializes. */
