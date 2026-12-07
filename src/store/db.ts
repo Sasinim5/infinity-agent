@@ -750,8 +750,8 @@ ORDER BY t.last_active_at DESC
 
   updateTopicCard(topicId: string, card: TopicCard): void {
     this.db
-      .query("UPDATE topics SET card_json = ?1 WHERE id = ?2")
-      .run(JSON.stringify(card), topicId);
+      .query("UPDATE topics SET card_json = ?1, last_active_at = ?2 WHERE id = ?3")
+      .run(JSON.stringify(card), nowIso(), topicId);
   }
 
   updateTopicTodos(topicId: string, todosJson: string | null): void {

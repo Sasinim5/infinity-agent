@@ -434,6 +434,11 @@ ${text}`;
       return { ok: false, compactedMessages: 0, factsExtracted: 0 };
     }
     const card = parseTopicCard(topic);
+    // Version signal for the write transaction below: any new message
+    // (touchTopic), task-title refine or card update (renameTopic /
+    // updateTopicCard) bumps last_active_at while the model is compacting;
+    // a mismatch means this result is stale and must not clobber newer state.
+    const baseActiveAt = topic.last_active_at;
     const transcript = compactCandidates
       .map((msg) => `${msg.role}: ${msg.content}`)
       .join("\n");
@@ -493,7 +498,16 @@ ${text}`;
         )
       : [];
     const ts = new Date().toISOString();
+    let stale = false;
     this.store.db.transaction(() => {
+      const latest = this.store.getTopic(topic.id);
+      if (!latest || latest.last_active_at !== baseActiveAt) {
+        // The topic changed while the compaction model call was in flight
+        // (new turn, card update, task-title refine). Discard the stale
+        // result entirely rather than clobbering newer state.
+        stale = true;
+        return;
+      }
       if (!card.titleLocked && nextCard.title !== topic.title) {
         this.store.renameTopic(topic.id, nextCard.title);
       }
@@ -524,6 +538,9 @@ ${text}`;
           .run(inserted.id, toHybridSearchText(redactSecrets(fact.content)));
       }
     })();
+    if (stale) {
+      return { ok: false, compactedMessages: 0, factsExtracted: 0 };
+    }
     this.pendingCompactionNotice.set(topicId, facts.length);
     return {
       ok: true,
