@@ -6,6 +6,7 @@ import { randomBytes, createHash } from "node:crypto";
 import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
+import { estimateTokens } from "../util/tokens";
 import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
 import { detectSystemProxy } from "../util/sysproxy";
 import {
@@ -437,10 +438,59 @@ export async function handleRest(
       if (!topic) {
         return jsonError("topic not found", 404);
       }
+      // Record the compaction as a SYSTEM TASK (collapsible system/tasks group
+      // + tasks panel): a durable, openable trail instead of a transient toast.
+      // Program-driven status transitions — no model loop, so the scheduler
+      // never picks it up (it only runs 'queued' rows).
+      const sessionId = topic.session_id;
+      const sysTopic = ctx.store.createTopic(sessionId, `系统 · 压缩「${topic.title}」`);
+      const startTs = new Date().toISOString();
+      ctx.store.db
+        .query(
+          `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, model_name, created_at, updated_at)
+           VALUES(?1, ?1, ?2, ?3, 'running', NULL, 'system', 'system', ?4, ?4)`,
+        )
+        .run(sessionId, sysTopic.id, `[system:compact] 压缩话题「${topic.title}」的历史消息`, startTs);
+      const sysTaskId = (ctx.store.db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
+      ctx.taskService.onTaskEvent?.({ sessionId, taskId: sysTaskId, state: "running" });
+      hub.broadcast({ type: "topics.changed", sessionId });
       void ctx.topicService
         .compactNow(topicId)
-        .then((result) => {
-          const runtime = ctx.runtimes.get(topic.session_id);
+        .then(async (result) => {
+          const outcomeText = result.ok
+            ? `压缩完成：${result.compactedMessages} 条消息${result.factsExtracted > 0 ? `，提取 ${result.factsExtracted} 条记忆` : ""}`
+            : `未执行压缩：${result.reason ?? "unknown"}`;
+          await ctx.logger.log("compaction", {
+            session_id: sessionId,
+            topic_id: topicId,
+            ok: result.ok,
+            reason: result.reason ?? null,
+            compacted_messages: result.compactedMessages,
+            facts_extracted: result.factsExtracted,
+            system_task_id: sysTaskId,
+          });
+          // Write the outcome into the system task + its topic (durable record).
+          ctx.store.db
+            .query("UPDATE tasks SET status = ?1, result = ?2, updated_at = ?3 WHERE id = ?4")
+            .run(result.ok ? "done" : "failed", outcomeText, new Date().toISOString(), sysTaskId);
+          ctx.store.addMessage({
+            sessionId,
+            topicId: sysTopic.id,
+            role: "assistant",
+            content: outcomeText,
+            tokenEstimate: estimateTokens(outcomeText),
+          });
+          ctx.taskService.onTaskEvent?.({
+            sessionId,
+            taskId: sysTaskId,
+            state: result.ok ? "done" : "failed",
+          });
+          hub.broadcast({
+            type: "toast",
+            level: result.ok ? "info" : "warn",
+            text: `${outcomeText}（已记入系统话题）`,
+          });
+          const runtime = ctx.runtimes.get(sessionId);
           if (runtime?.state.currentTopic?.id === topicId) {
             const refreshed = ctx.store.getTopic(topicId);
             if (refreshed) {
@@ -450,9 +500,9 @@ export async function handleRest(
               runtime.state.coreMemoryTopicId = null;
             }
           }
-          hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+          hub.broadcast({ type: "topics.changed", sessionId });
           if (result.ok) {
-            hub.broadcast({ type: "memory.changed", sessionId: topic.session_id });
+            hub.broadcast({ type: "memory.changed", sessionId });
           }
         })
         .catch(() => {});
