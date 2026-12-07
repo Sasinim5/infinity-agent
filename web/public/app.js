@@ -365,6 +365,13 @@ async function onHello(msg) {
   renderApprovalDock();
   await refreshSessions();           // also loads topics for current session
   await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels(), loadMcpConfig(), loadQuotas()]);
+  // Live turn shells are created EARLY in onHello (before model data loads) —
+  // currentModelLabel() then fell back to a bare "assistant". Now that model
+  // data is in, fix every live turn's header label.
+  for (const ts of Object.values(state.turns)) {
+    const who = ts.assistantEl?.querySelector('.who');
+    if (who) who.textContent = currentModelLabel();
+  }
   if (state.currentSessionId) {
     const want = state.viewTopic[state.currentSessionId];
     const valid = want && curTopics().some((tp) => tp.id === want) ? want : mostRecentTopicId();
@@ -726,7 +733,13 @@ function renderHistory(topicId) {
   let pendingToolEvents = null; // tool events live on the user row; render them inside the assistant reply (live-view position)
   const flushPendingTools = () => {
     if (pendingToolEvents) {
-      html += `<div class="tool-group-row">${histToolGroupHtml(pendingToolEvents)}</div>`;
+      // In-flight turn guard: the running turn's assistant message is not
+      // persisted yet, so flushing would render its tools TWICE — once as an
+      // orphan group with no assistant shell, once inside the live turn.
+      const hasLiveTurn = Object.values(state.turns).some((ts) => !ts.done && ts.topicId === topicId);
+      if (!hasLiveTurn) {
+        html += `<div class="tool-group-row">${histToolGroupHtml(pendingToolEvents)}</div>`;
+      }
       pendingToolEvents = null;
     }
   };
