@@ -189,6 +189,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
               ).toFixed(1)}k chars)`,
             );
           },
+          options.signal,
         );
       }
       let output = result.output;

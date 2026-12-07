@@ -142,7 +142,14 @@ export class TaskService {
     text?: string;
   }) => void;
   private readonly running = new Map<number, AbortController>();
+  /** Liveness heartbeat: epoch ms of the last output/tool activity per running
+      task. Silence past livenessTimeoutSeconds = dead (wedged connection or
+      hung tool), regardless of wall-clock age. */
+  private readonly lastLive = new Map<number, number>();
   private schedulerHandle: ReturnType<typeof setInterval> | null = null;
+  /** This process's birth time — restart recovery must only touch tasks that
+      were running BEFORE it, never work started by the current process. */
+  private readonly processStartedAt = nowIso();
   private readonly processing = new Set<number>();
   /** Program-enforced file claims for concurrent write tasks: normalized
       absolute path -> task id of the running task that first wrote it. */
@@ -230,6 +237,13 @@ export class TaskService {
   }
 
   start(): void {
+    // Restart recovery: rows left 'running' by a dead process are zombies —
+    // nothing is executing them and the scheduler only picks 'queued'. Fail
+    // them so the fleet never hangs on phantom work, and batch gating sees the
+    // terminal state for its merged verification.
+    this.store.db
+      .query("UPDATE tasks SET status = 'failed', result = 'interrupted by server restart', updated_at = ?1 WHERE status = 'running' AND updated_at < ?2")
+      .run(nowIso(), this.processStartedAt);
     if (this.schedulerHandle) {
       return;
     }
@@ -643,10 +657,34 @@ export class TaskService {
   }
 
   private async runScheduler(): Promise<void> {
-    // Batch timeout (REVIEW F1 guardrail): a task stuck running past the
-    // configured limit fails — so a batch with a hung member cannot hold the
-    // merged verification hostage forever.
-    const timeoutMin = this.config.batchTimeoutMinutes ?? 30;
+    // Liveness dead-detection (replaces the wall-clock default): any output or
+    // tool activity refreshes lastLive. A running task silent past
+    // livenessTimeoutSeconds is wedged (dead model connection / hung tool) —
+    // abort it and fail it. Slow-but-progressing tasks never trip this.
+    const liveTimeoutSec = this.config.livenessTimeoutSeconds ?? 300;
+    if (liveTimeoutSec > 0) {
+      const nowMs = Date.now();
+      for (const id of [...this.running.keys()]) {
+        const last = this.lastLive.get(id) ?? 0;
+        if (last > 0 && nowMs - last > liveTimeoutSec * 1000) {
+          const row = this.store.db
+            .query("SELECT session_id FROM tasks WHERE id = ?1")
+            .get(id) as { session_id: string } | null;
+          this.running.get(id)?.abort();
+          this.running.delete(id);
+          this.lastLive.delete(id);
+          if (row) {
+            this.store.db
+              .query("UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'")
+              .run(`dead: no output or tool activity for ${liveTimeoutSec}s (liveness timeout)`, nowIso(), id);
+            this.onTaskEvent?.({ sessionId: row.session_id, taskId: id, state: "failed" });
+          }
+        }
+      }
+    }
+    // Optional hard cap (opt-in): batchTimeoutMinutes > 0 adds a wall-clock
+    // limit on top of liveness, for alive-but-too-long tasks.
+    const timeoutMin = this.config.batchTimeoutMinutes ?? 0;
     if (timeoutMin > 0) {
       const cutoffIso = new Date(Date.now() - timeoutMin * 60_000).toISOString();
       const stale = this.store.db
@@ -681,6 +719,7 @@ export class TaskService {
           this.processing.delete(task.id);
           // All terminal paths funnel through here (done/failed/cancelled).
           this.releaseFileClaims(task.id);
+          this.lastLive.delete(task.id);
         });
     }
   }
@@ -690,6 +729,8 @@ export class TaskService {
     kind: "tool.start" | "tool.end" | "content.delta",
     payload: Record<string, unknown>,
   ): void {
+    // Liveness heartbeat: ANY live output proves the task is still working.
+    this.lastLive.set(task.id, Date.now());
     try {
       this.onTaskLive?.({
         sessionId: task.session_id,
@@ -721,6 +762,7 @@ export class TaskService {
     }
     const controller = new AbortController();
     this.running.set(task.id, controller);
+    this.lastLive.set(task.id, Date.now());
     this.store.db
       .query("UPDATE tasks SET status = 'running', updated_at = ?1 WHERE id = ?2")
       .run(nowIso(), task.id);
@@ -867,6 +909,7 @@ export class TaskService {
           this.emitLive(task, "content.delta", { text });
         },
         onReasoning: (text) => {
+          this.lastLive.set(task.id, Date.now());
           finalReasoning += text;
         },
         onToolStart: (info) => {

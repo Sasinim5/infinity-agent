@@ -103,9 +103,13 @@ export interface TasksConfig {
   /** When the list is empty, auto-derive fast-model candidates from connected
       providers instead of following the main model. Default false. */
   modelsAuto: boolean;
-  /** A task still running after this many minutes is failed as 'batch
-      timeout' so a batch with a hung member cannot hold merged verification
-      hostage. 0 disables. */
+  /** Liveness dead-detection: a running task with NO output or tool activity
+      for this many seconds is aborted and failed (wedged connection/hung
+      tool). Progressing tasks never trip it, regardless of duration.
+      0 disables. Default 300. */
+  livenessTimeoutSeconds: number;
+  /** Optional hard wall-clock cap ON TOP of liveness (alive-but-too-long
+      tasks). 0 = off (default). */
   batchTimeoutMinutes: number;
 }
 
@@ -279,7 +283,8 @@ const defaults: AgentConfig = {
     autoVerify: true,
     models: [],
     modelsAuto: false,
-    batchTimeoutMinutes: 30,
+    livenessTimeoutSeconds: 300,
+    batchTimeoutMinutes: 0,
   },
   search: {
     backend: "duckduckgo",
@@ -689,6 +694,11 @@ function mergeConfig(partial: unknown): AgentConfig {
         tasksInput.batchTimeoutMinutes >= 0
           ? Math.floor(tasksInput.batchTimeoutMinutes)
           : defaults.tasks.batchTimeoutMinutes,
+      livenessTimeoutSeconds:
+        typeof tasksInput.livenessTimeoutSeconds === "number" &&
+        tasksInput.livenessTimeoutSeconds >= 0
+          ? Math.floor(tasksInput.livenessTimeoutSeconds)
+          : defaults.tasks.livenessTimeoutSeconds,
     },
     search: {
       backend:

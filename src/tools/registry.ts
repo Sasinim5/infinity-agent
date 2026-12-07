@@ -105,6 +105,9 @@ export interface ToolRegistryOptions {
 
 interface ToolContext {
   cwd: string;
+  /** Turn/task abort signal — in-flight process tools (shell) listen to it so
+      stop/cancel/liveness kills the process tree immediately. */
+  signal?: AbortSignal;
 }
 
 interface ToolTurnContext {
@@ -475,6 +478,7 @@ export class ToolRegistry {
   async run(
     request: ToolCallRequest,
     onTrace?: (event: ToolTraceEvent) => void,
+    signal?: AbortSignal,
   ): Promise<ToolCallResult> {
     const started = Date.now();
     this.syncMcpTools();
@@ -663,7 +667,7 @@ export class ToolRegistry {
     }
 
     try {
-      const rawResult = await tool.run(parsedArgs, { cwd: this.cwd });
+      const rawResult = await tool.run(parsedArgs, { cwd: this.cwd, signal });
       const rawOutput = typeof rawResult === "string" ? rawResult : rawResult.text;
       const images = typeof rawResult === "string" ? undefined : rawResult.images;
       let output = truncateOutput(rawOutput, this.maxOutputChars);
@@ -1113,7 +1117,7 @@ export class ToolRegistry {
           throw new Error("command is required");
         }
         const timeoutSec = this.readInteger(args, "timeoutSec") ?? 120;
-        const result = await this.runShell(command, timeoutSec, ctx.cwd);
+        const result = await this.runShell(command, timeoutSec, ctx.cwd, ctx.signal);
         return [
           `exit_code: ${result.exitCode}`,
           "stdout:",
@@ -1800,10 +1804,39 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     }
   }
 
+  /** Kill a shell's whole process tree (Windows: taskkill owns the kill so
+      children aren't orphaned; POSIX: kill the detached process group). */
+  private killShellTree(child: ReturnType<typeof spawn>, isWin: boolean): void {
+    if (isWin) {
+      if (child.pid) {
+        // Note: stdio "ignore" makes taskkill fail with exit 128 on
+        // Windows/Bun — keep its stdout/stderr piped.
+        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        killer.stdout?.resume();
+        killer.stderr?.resume();
+        killer.on("error", () => child.kill());
+        killer.unref();
+      } else {
+        child.kill();
+      }
+    } else if (child.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    } else {
+      child.kill("SIGKILL");
+    }
+  }
+
   private async runShell(
     command: string,
     timeoutSec: number,
     cwd: string,
+    signal?: AbortSignal,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const isWin = platform() === "win32";
     const executable = isWin ? "powershell" : "bash";
@@ -1828,44 +1861,37 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
 
     const timeoutMs = Math.max(1, timeoutSec) * 1000;
     let timedOut = false;
+    let aborted = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      if (isWin) {
-        // child.kill() only ends the shell itself; taskkill /T /F takes the
-        // whole process tree (builds, tests, services it may have spawned).
-        // taskkill owns the kill: killing the shell first would orphan its
-        // children and make taskkill fail with "PID not found".
-        if (child.pid) {
-          // Note: stdio "ignore" makes taskkill fail with exit 128 on
-          // Windows/Bun — keep its stdout/stderr piped.
-          const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
-            stdio: ["ignore", "pipe", "pipe"],
-          });
-          killer.stdout?.resume();
-          killer.stderr?.resume();
-          killer.on("error", () => child.kill());
-          killer.unref();
-        } else {
-          child.kill();
-        }
-      } else if (child.pid) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      } else {
-        child.kill("SIGKILL");
-      }
+      this.killShellTree(child, isWin);
     }, timeoutMs);
+    // Abort propagation: stop/cancel (turn abort, task cancel, liveness
+    // dead-detection) kills the in-flight process tree immediately instead of
+    // waiting for the next loop step boundary.
+    const onAbort = () => {
+      aborted = true;
+      this.killShellTree(child, isWin);
+    };
+    if (signal?.aborted) {
+      onAbort();
+    } else {
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }
 
     const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
       child.on("error", rejectExit);
       child.on("close", (code) => resolveExit(code ?? -1));
-    }).finally(() => clearTimeout(timer));
+    }).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    });
 
     if (timedOut) {
       stderr += `\n[timeout after ${timeoutSec}s]`;
+    }
+    if (aborted) {
+      stderr += `\n[aborted — process tree killed]`;
     }
     return { exitCode, stdout, stderr };
   }
