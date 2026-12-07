@@ -75,6 +75,8 @@ export function buildMcpChildEnv(
 }
 
 export interface McpTransport {
+  /** True once the transport can no longer serve requests (e.g. stdio server exited or was killed). */
+  readonly dead: boolean;
   request(method: string, params: unknown, timeoutMs: number): Promise<unknown>;
   notify(method: string, params?: unknown): Promise<void>;
   close(): Promise<void>;
@@ -94,6 +96,10 @@ class StdioTransport implements McpTransport {
   /** Tail of stderr, surfaced in error states for diagnosis. */
   stderrTail = "";
 
+  get dead(): boolean {
+    return this.exited;
+  }
+
   constructor(config: McpServerConfig) {
     const [cmd, ...args] = config.command ?? [];
     this.child = spawn(cmd, args, {
@@ -101,6 +107,8 @@ class StdioTransport implements McpTransport {
       cwd: config.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      // Own process group so a timeout kill can take the whole tree (POSIX).
+      ...(process.platform === "win32" ? {} : { detached: true }),
     });
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
@@ -127,6 +135,50 @@ class StdioTransport implements McpTransport {
       }
       this.pending.clear();
     });
+  }
+
+  /**
+   * Force-kill the server process (and its tree). Used when a request times
+   * out: a wedged server must not keep serving later calls, and a write that
+   * only lands after the timeout must not execute against a "dead" client.
+   */
+  private killProcessTree(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    const err = new Error("mcp server process killed after request timeout");
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    const pid = this.child.pid;
+    if (process.platform === "win32") {
+      if (pid) {
+        // taskkill owns the kill (tree-wide): killing the child first would
+        // orphan grandchildren and make taskkill fail with "PID not found".
+        // Note: stdio "ignore" makes taskkill fail with exit 128 on
+        // Windows/Bun — keep its stdout/stderr piped.
+        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        killer.stdout?.resume();
+        killer.stderr?.resume();
+        killer.on("error", () => this.child.kill());
+        killer.unref();
+      } else {
+        this.child.kill();
+      }
+    } else if (pid) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        this.child.kill("SIGKILL");
+      }
+    } else {
+      this.child.kill("SIGKILL");
+    }
   }
 
   private onData(chunk: string): void {
@@ -175,6 +227,10 @@ class StdioTransport implements McpTransport {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`mcp request "${method}" timed out after ${timeoutMs}ms`));
+        // A wedged server must not keep serving later calls, and a write that
+        // only lands after the timeout must not execute — kill it so the
+        // client re-spawns and re-initializes on the next call.
+        this.killProcessTree();
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(`${payload}\n`, (error) => {
@@ -229,6 +285,7 @@ function parseSseJsonRpc(raw: string): JsonRpcMessage | null {
 }
 
 class HttpTransport implements McpTransport {
+  readonly dead = false;
   private sessionId: string | null = null;
   private nextId = 1;
 
@@ -313,6 +370,14 @@ export class McpClient {
   }
 
   private ensureTransport(): McpTransport {
+    if (this.transport?.dead) {
+      // Transport died (e.g. stdio server killed after a request timeout):
+      // drop it so the next call re-spawns/re-connects and re-initializes.
+      const stale = this.transport;
+      this.transport = null;
+      this.initialized = false;
+      void stale.close().catch(() => null);
+    }
     if (!this.transport) {
       this.transport = this.config.url
         ? new HttpTransport(this.config.url, this.config.headers ?? {}, this.proxyURL)
