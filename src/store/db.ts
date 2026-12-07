@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { shortId } from "../util/id";
 import { redactSecrets } from "../util/redact";
@@ -399,6 +400,39 @@ function getTableSql(db: Database, table: string): string {
   return row?.sql ?? "";
 }
 
+const PROJECT_ROOT_MARKERS = [".git", ".p4config", "P4CONFIG"];
+
+/** Workspace scope key (REVIEW_2026-12-07 MI5): memory is scoped to the
+    PROJECT, not the raw cwd, so sessions opened in sibling subdirectories of
+    one repository share chunks and project facts. The key is the nearest
+    ancestor directory containing a VCS/config marker, realpath-resolved,
+    lowercased on Windows, without trailing separators. The same function is
+    used at write time, query time, and by the one-time migration below, so
+    all three always agree. User-scope facts (scope_key = '') are untouched. */
+export function normalizeProjectScopeKey(cwd: string): string {
+  let dir = cwd;
+  try {
+    dir = realpathSync(dir);
+  } catch {
+    // the directory may no longer exist; fall back to the literal path
+  }
+  for (;;) {
+    if (PROJECT_ROOT_MARKERS.some((marker) => existsSync(join(dir, marker)))) {
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      break;
+    }
+    dir = parent;
+  }
+  let key = dir.replace(/[\\/]+$/, "");
+  if (process.platform === "win32") {
+    key = key.toLowerCase();
+  }
+  return key;
+}
+
 function needsFtsRebuild(sql: string): boolean {
   return /\bcontent\s*=/.test(sql);
 }
@@ -476,6 +510,35 @@ function applyMigrations(db: Database): void {
     db.exec("DROP TABLE facts_fts");
     db.exec("CREATE VIRTUAL TABLE facts_fts USING fts5(tokenized_text, tokenize='unicode61')");
     rebuildFactsFts(db);
+  }
+  // MI5: recompute workspace scope keys as normalized project roots. Rows
+  // already normalized are skipped, so this converges after one run. Only
+  // project-scope facts and chunks are touched; user-scope facts keep
+  // scope_key = '' and topic-scope facts keep their topic id.
+  const chunkScopeRows = db.query("SELECT id, cwd FROM chunks").all() as Array<{
+    id: number;
+    cwd: string;
+  }>;
+  if (chunkScopeRows.length > 0) {
+    const update = db.query("UPDATE chunks SET cwd = ?1 WHERE id = ?2");
+    for (const row of chunkScopeRows) {
+      const normalized = normalizeProjectScopeKey(row.cwd);
+      if (normalized !== row.cwd) {
+        update.run(normalized, row.id);
+      }
+    }
+  }
+  const factScopeRows = db
+    .query("SELECT id, scope_key FROM facts WHERE scope = 'project'")
+    .all() as Array<{ id: number; scope_key: string }>;
+  if (factScopeRows.length > 0) {
+    const update = db.query("UPDATE facts SET scope_key = ?1 WHERE id = ?2");
+    for (const row of factScopeRows) {
+      const normalized = normalizeProjectScopeKey(row.scope_key);
+      if (normalized !== row.scope_key) {
+        update.run(normalized, row.id);
+      }
+    }
   }
 }
 

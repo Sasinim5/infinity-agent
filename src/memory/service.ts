@@ -1,5 +1,6 @@
 import type { MemoryConfig } from "../config";
 import type { AgentStore, MessageRow, TopicRow } from "../store/db";
+import { normalizeProjectScopeKey } from "../store/db";
 import type { VectorStore } from "./vectors";
 import { estimateTokens } from "../util/tokens";
 import { redactSecrets } from "../util/redact";
@@ -99,7 +100,9 @@ function parseScope(
     return { scope: "user", scopeKey: "" };
   }
   if (resolved === "project") {
-    return { scope: "project", scopeKey: cwd };
+    // MI5: project facts are keyed by the normalized project root, not the
+    // raw cwd, so sibling subdirectories of one repository share them.
+    return { scope: "project", scopeKey: normalizeProjectScopeKey(cwd) };
   }
   return { scope: "topic", scopeKey: topicId };
 }
@@ -244,6 +247,9 @@ export class MemoryService {
     const exchangeText = `user: ${user}\nassistant: ${assistant}`;
     const totalLen = user.length + assistant.length;
     const ts = nowIso();
+    // MI5: store the workspace scope as the normalized project root so all
+    // sessions of one project retrieve each other's chunks.
+    const scopeCwd = normalizeProjectScopeKey(input.cwd);
     const db = this.store.db;
     db.transaction(() => {
       if (totalLen < 40) {
@@ -276,7 +282,7 @@ export class MemoryService {
           input.assistantMessageId,
           part,
           ts,
-          input.cwd,
+          scopeCwd,
         );
         const row = db.query("SELECT last_insert_rowid() as id").get() as { id: number };
         db.query("INSERT INTO chunks_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
@@ -487,7 +493,7 @@ export class MemoryService {
          ORDER BY c.id DESC
          LIMIT ?2`,
       )
-      .all(sessionCwd, cleanedLimit) as Array<{
+      .all(normalizeProjectScopeKey(sessionCwd), cleanedLimit) as Array<{
       id: number;
       topicId: string;
       topicTitle: string;
@@ -505,6 +511,7 @@ export class MemoryService {
     content: string;
   }> {
     const cleanedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const scopeCwd = normalizeProjectScopeKey(sessionCwd);
     if (!query || !query.trim()) {
       return this.store.db
         .query(
@@ -514,7 +521,7 @@ export class MemoryService {
            ORDER BY id DESC
            LIMIT ?3`,
         )
-        .all(topicId, sessionCwd, cleanedLimit) as Array<{
+        .all(topicId, scopeCwd, cleanedLimit) as Array<{
         id: number;
         type: string;
         status: string;
@@ -540,7 +547,7 @@ export class MemoryService {
          ORDER BY bm25(facts_fts) ASC
          LIMIT ?4`,
       )
-      .all(ftsQuery, topicId, sessionCwd, cleanedLimit) as Array<{
+      .all(ftsQuery, topicId, scopeCwd, cleanedLimit) as Array<{
       id: number;
       type: string;
       status: string;
@@ -567,7 +574,7 @@ export class MemoryService {
       input.userMessage.length < 12 && input.previousUserMessage
         ? `${input.previousUserMessage}\n${input.userMessage}`
         : input.userMessage;
-    const scopeCwd = input.sessionCwd;
+    const scopeCwd = normalizeProjectScopeKey(input.sessionCwd);
     const ftsQuery = toFtsOrQuery(queryText);
     // Queries with no FTS-searchable terms (e.g. "1+1=3", "4.6.1") fall back
     // to substring matching so numeric/symbol content stays retrievable.
@@ -1009,8 +1016,12 @@ export class MemoryService {
     }
 
     // A confirmed fact now lives only in the conflict-check block, never twice.
+    // (Ids collide across the separate chunks/facts sequences, so match kind
+    // as well — chunk #1 must not be removed because fact #1 was confirmed.)
     const confirmedIds = new Set(confirmed.map((item) => item.id));
-    const memoryItems = items.filter((item) => !confirmedIds.has(item.id));
+    const memoryItems = items.filter(
+      (item) => !(item.kind === "fact" && confirmedIds.has(item.id)),
+    );
     const injectedLines = memoryItems.map((item) => {
       const topicText = item.topicId ? `topic "${item.topicId}"` : "global";
       const sourceText =
