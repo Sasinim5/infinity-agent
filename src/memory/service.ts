@@ -179,7 +179,12 @@ function recencyDecay(createdAt: string): number {
   }
   const days = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
   const halfLife = 30;
-  return Math.pow(0.5, days / halfLife);
+  // MI3 floor: without it a 90-day-old chunk keeps only 12.5% of its score
+  // and loses to any weak recent match once the relative relevance floor
+  // applies — the opposite of "never forget". Relevance still dominates
+  // (a strong old match scores ~0.5× vs a weak new one ~1× of a much smaller
+  // base), age only stops being a near-total veto.
+  return Math.max(0.5, Math.pow(0.5, days / halfLife));
 }
 
 function timeWindowBoost(createdAt: string, windowDays: number | null): number {
