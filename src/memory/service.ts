@@ -650,19 +650,32 @@ export class MemoryService {
     for (const row of filteredChunkRows) {
       chunkRowsById.set(row.id, row);
     }
-    for (const id of chunkVectorScores.keys()) {
-      if (chunkRowsById.has(id) || excludeSet.has(id)) {
-        continue;
-      }
-      const row = this.store.db
+    // Vector back-lookup: fetch all missed hits in ONE query (not N+1) and
+    // apply the same tombstone filter as the FTS branch — without it,
+    // `/memory forget`-deleted content would still be injected via vectors.
+    const missingChunkIds = [...chunkVectorScores.keys()].filter(
+      (id) => !chunkRowsById.has(id) && !excludeSet.has(id),
+    );
+    if (missingChunkIds.length > 0) {
+      const placeholders = missingChunkIds.map(() => "?").join(", ");
+      const vectorChunkRows = this.store.db
         .query(
-          "SELECT id, text, created_at, topic_id, cwd FROM chunks WHERE id = ?1 LIMIT 1",
+          `SELECT c.id, c.text, c.created_at, c.topic_id, c.cwd
+           FROM chunks c
+           WHERE c.id IN (${placeholders})
+             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'chunk' AND t.ref_id = c.id)`,
         )
-        .get(id) as
-        | { id: number; text: string; created_at: string; topic_id: string; cwd: string }
-        | null;
-      if (row && (!sameWorkspaceOnly || row.cwd === scopeCwd)) {
-        chunkRowsById.set(id, { ...row, bm25: 0 });
+        .all(...missingChunkIds) as Array<{
+        id: number;
+        text: string;
+        created_at: string;
+        topic_id: string;
+        cwd: string;
+      }>;
+      for (const row of vectorChunkRows) {
+        if (!sameWorkspaceOnly || row.cwd === scopeCwd) {
+          chunkRowsById.set(row.id, { ...row, bm25: 0 });
+        }
       }
     }
 
@@ -757,39 +770,44 @@ export class MemoryService {
     for (const row of factRows) {
       factRowsById.set(row.id, row);
     }
-    for (const id of factVectorScores.keys()) {
-      if (factRowsById.has(id)) {
-        continue;
-      }
-      const row = this.store.db
+    // Same back-lookup consolidation as chunks: one IN(...) query, with the
+    // tombstone filter the FTS branch applies (valid_to alone is not enough —
+    // forgetFact writes a tombstone AND stamps valid_to, but other paths may
+    // tombstone without valid_to).
+    const missingFactIds = [...factVectorScores.keys()].filter(
+      (id) => !factRowsById.has(id),
+    );
+    if (missingFactIds.length > 0) {
+      const placeholders = missingFactIds.map(() => "?").join(", ");
+      const vectorFactRows = this.store.db
         .query(
-          `SELECT id, type, content, status, source, scope, scope_key, created_at, topic_id
-           FROM facts WHERE id = ?1 AND valid_to IS NULL LIMIT 1`,
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id
+           FROM facts f
+           WHERE f.id IN (${placeholders})
+             AND f.valid_to IS NULL
+             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'fact' AND t.ref_id = f.id)`,
         )
-        .get(id) as
-        | {
-            id: number;
-            type: FactType;
-            content: string;
-            status: FactStatus;
-            source: FactSource;
-            scope: FactScope;
-            scope_key: string;
-            created_at: string;
-            topic_id: string | null;
-          }
-        | null;
-      if (!row) {
-        continue;
+        .all(...missingFactIds) as Array<{
+        id: number;
+        type: FactType;
+        content: string;
+        status: FactStatus;
+        source: FactSource;
+        scope: FactScope;
+        scope_key: string;
+        created_at: string;
+        topic_id: string | null;
+      }>;
+      for (const row of vectorFactRows) {
+        if (
+          row.scope !== "user" &&
+          !(row.scope === "project" && row.scope_key === scopeCwd) &&
+          !(row.scope === "topic" && row.scope_key === input.topic.id)
+        ) {
+          continue;
+        }
+        factRowsById.set(row.id, { ...row, bm25: 0 });
       }
-      if (
-        row.scope !== "user" &&
-        !(row.scope === "project" && row.scope_key === scopeCwd) &&
-        !(row.scope === "topic" && row.scope_key === input.topic.id)
-      ) {
-        continue;
-      }
-      factRowsById.set(id, { ...row, bm25: 0 });
     }
 
     const normalizedFacts = [...factRowsById.values()].map((row) => {
