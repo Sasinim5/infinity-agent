@@ -63,7 +63,7 @@ export interface ToolRegistryOptions {
   memoryService?: MemoryService;
   kbService?: KbService;
   onWebPageFetched?: (url: string, text: string) => void;
-  onSpawnTask?: (prompt: string, model?: string) => Promise<string>;
+  onSpawnTask?: (prompt: string, model?: string, batchKey?: string | null) => Promise<string>;
   /** Sub-agent model list (spec + label) offered to spawn_task's `model` arg. */
   subagentModels?: () => Array<{ spec: string; label: string }>;
   /** Persist a researched capability note for a "provider/model" spec. */
@@ -257,7 +257,7 @@ export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly memoryService?: MemoryService;
   private readonly kbService?: KbService;
-  private readonly onSpawnTask?: (prompt: string, model?: string) => Promise<string>;
+  private readonly onSpawnTask?: (prompt: string, model?: string, batchKey?: string | null) => Promise<string>;
   private readonly subagentModels?: () => Array<{ spec: string; label: string }>;
   private readonly onModelNoteSave?: (spec: string, note: string) => string;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
@@ -1194,7 +1194,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
               `unknown model "${model}" — choose from the pool: ${pool.map((m) => m.spec).join(", ")}`,
             );
           }
-          return this.onSpawnTask!(prompt, model);
+          return this.onSpawnTask!(prompt, model, this.turnContext?.userMessageId != null ? String(this.turnContext.userMessageId) : null);
         },
       });
     }
@@ -1206,12 +1206,12 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           function: {
             name: "task_verify",
             description:
-              "Verify a finished background task against its ACCEPTANCE CRITERIA. verdict 'accept' closes the task; verdict 'revise' with concrete feedback sends it back to the sub-agent for another pass (max 3 revisions). You MUST call this for every task that reports awaiting verification before relying on its result.",
+              "Verify a finished background task against its ACCEPTANCE CRITERIA. verdict 'accept' closes it. verdict 'revise' (concrete quality feedback required) sends it back as a FAILED review — counts toward its 3-revision cap. verdict 'continue' is NOT a failure: use it when the task was blocked by another task's file claim or the workspace changed since it ran — pass a freshly rewritten prompt for its remaining work as feedback; it resumes in its own topic with a program-computed list of changed files and does not count toward revisions. When several tasks were dispatched in one batch you receive ONE merged verification after ALL of them finish: collect every task's changes, rewrite consolidated prompts for the remaining work, then apply the right verdict per task (or spawn fresh tasks).",
             parameters: {
               type: "object",
               properties: {
                 id: { type: "integer" },
-                verdict: { type: "string", enum: ["accept", "revise"] },
+                verdict: { type: "string", enum: ["accept", "revise", "continue"] },
                 feedback: {
                   type: "string",
                   description:

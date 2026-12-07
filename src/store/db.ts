@@ -447,6 +447,18 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "model_name")) {
     db.exec("ALTER TABLE tasks ADD COLUMN model_name TEXT NULL");
   }
+  // Batch machinery (REVIEW_2026-12-07 F1/F3): tasks spawned in the same main
+  // turn share batch_id; facts_json holds program-generated facts (files
+  // touched + end hashes, claim refusals, OBSERVATIONS) built at completion.
+  if (!hasColumn(db, "tasks", "batch_id")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN batch_id TEXT NULL");
+  }
+  if (!hasColumn(db, "tasks", "continue_count")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN continue_count INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!hasColumn(db, "tasks", "facts_json")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN facts_json TEXT NULL");
+  }
   if (!hasColumn(db, "kb_domains", "build_state")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
   }

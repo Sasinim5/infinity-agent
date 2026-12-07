@@ -2,6 +2,8 @@ import type { SearchConfig, TasksConfig } from "../config";
 import { runAgentLoop } from "../agent/loop";
 import { estimateTokens } from "../util/tokens";
 import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import type { AgentStore } from "../store/db";
 import type { ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
@@ -20,13 +22,27 @@ interface TaskRow {
   status: "queued" | "running" | "pending_review" | "accepted" | "done" | "failed" | "cancelled";
   result: string | null;
   revision_count: number;
+  continue_count: number;
+  batch_id: string | null;
+  facts_json: string | null;
   model_spec: string | null;
   model_name: string | null;
   created_at: string;
   updated_at: string;
 }
 
+/** Program-generated task facts (REVIEW_2026-12-07 F3): what the task touched,
+    claim refusals it hit, and its OBSERVATIONS — recorded without model
+    transcription and never truncated away. */
+interface TaskFacts {
+  files: Array<{ path: string; actions: Array<"read" | "write">; hash: string | null }>;
+  claimRefusals: Array<{ path: string; ownerTaskId: number }>;
+  observations: string | null;
+  builtAt: string;
+}
+
 const MAX_REVISIONS = 3;
+const MAX_CONTINUES = 2;
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -34,6 +50,13 @@ function nowIso(): string {
 
 function truncate(text: string, max: number): string {
   return text.length <= max ? text : text.slice(0, max);
+}
+
+function indentLines(text: string, prefix: string): string {
+  return text
+    .split("\n")
+    .map((line) => prefix + line)
+    .join("\n");
 }
 
 // Default (non-allowWrite) task toolset: filesystem/web reads plus the KB
@@ -219,15 +242,15 @@ export class TaskService {
     this.schedulerHandle = null;
   }
 
-  createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null): number {
+  createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null, batchId?: string | null): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();
     this.store.db
       .query(
-        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, created_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7)`,
+        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, batch_id, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7, ?8)`,
       )
-      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, ts, ts);
+      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, batchId ?? null, ts, ts);
     const row = this.store.db
       .query("SELECT last_insert_rowid() as id")
       .get() as { id: number };
@@ -282,7 +305,226 @@ export class TaskService {
     return `task #${id} cancelled`;
   }
 
-  verifyTask(id: number, sessionId: string, verdict: "accept" | "revise", feedback?: string): string {
+  /** Build program facts for a finished task run: files touched (from
+      tool_events of this run) with end-of-run content hashes, claim refusals
+      (files blocked by other concurrent tasks), and the OBSERVATIONS section
+      extracted from the report so it survives result truncation. */
+  private buildTaskFacts(
+    taskCwd: string,
+    topicId: string,
+    userMessageId: number,
+    resultText: string,
+  ): TaskFacts {
+    const events = this.store.db
+      .query(
+        "SELECT tool_name, arguments, result, is_error FROM tool_events WHERE topic_id = ?1 AND user_message_id = ?2 AND tool_name IN ('read_file','edit_file','write_file','list_dir','glob','grep')",
+      )
+      .all(topicId, userMessageId) as Array<{ tool_name: string; arguments: string; result: string; is_error: number }>;
+    const fileMap = new Map<string, { actions: Set<"read" | "write"> }>();
+    const claimRefusals: Array<{ path: string; ownerTaskId: number }> = [];
+    for (const ev of events) {
+      // Arguments are stored secret-redacted, which can mangle JSON structure
+      // ({"a":"b"} -> {a:b}) — extract the path with a regex instead of
+      // JSON.parse so facts survive redaction.
+      const m = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(ev.arguments);
+      const path = m ? m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\") : null;
+      if (path) {
+        const abs = resolve(taskCwd, path);
+        const entry = fileMap.get(abs) ?? { actions: new Set<"read" | "write">() };
+        if (ev.tool_name === "read_file") {
+          entry.actions.add("read");
+        }
+        if (ev.tool_name === "edit_file" || ev.tool_name === "write_file") {
+          // A refused write still counts as "touched" so continue can detect
+          // that the file changed meanwhile.
+          entry.actions.add("write");
+        }
+        fileMap.set(abs, entry);
+      }
+      if (ev.is_error && ev.result.includes("claimed by concurrently running task")) {
+        const owner = /task #(\d+)/.exec(ev.result)?.[1];
+        const refusedPath = path ? resolve(taskCwd, path) : null;
+        if (owner && refusedPath) {
+          claimRefusals.push({ path: refusedPath, ownerTaskId: Number(owner) });
+        }
+      }
+    }
+    const files = [...fileMap.entries()].map(([abs, entry]) => {
+      let hash: string | null = null;
+      try {
+        hash = createHash("sha256").update(readFileSync(abs)).digest("hex").slice(0, 16);
+      } catch {
+        hash = null; // deleted or unreadable
+      }
+      return { path: abs, actions: [...entry.actions], hash };
+    });
+    const obsMatch = /OBSERVATIONS[:\s]/i.exec(resultText);
+    let observations: string | null = null;
+    if (obsMatch) {
+      let tail = resultText.slice(obsMatch.index + obsMatch[0].length).trim();
+      // Stop at a following numbered section like "(5) CONFLICTS".
+      const next = /\n\(\d+\)\s+[A-Z]/.exec(tail);
+      if (next) {
+        tail = tail.slice(0, next.index);
+      }
+      observations = tail.trim() || null;
+    }
+    return { files, claimRefusals, observations, builtAt: nowIso() };
+  }
+
+  /** Decides what (if anything) the auto-verification turn should receive when
+      a task reaches a terminal state. Same-dispatch batches (same batch_id)
+      verify ONCE after ALL members finish; the merged text carries program
+      facts per member. Returns null while batchmates are still running. */
+  batchVerificationText(input: { taskId: number; sessionId: string }): string | null {
+    const task = this.getTask(input.taskId, input.sessionId);
+    if (!task || task.status === "accepted" || task.status === "done") {
+      return null;
+    }
+    const renderFacts = (t: TaskRow): string[] => {
+      const lines: string[] = [];
+      if (t.facts_json) {
+        try {
+          const facts = JSON.parse(t.facts_json) as TaskFacts;
+          if (facts.files.length > 0) {
+            lines.push(
+              "  FILES TOUCHED: " +
+                facts.files
+                  .map((f) => `${f.path.replace(/^.*[\\/]/, "")} (${f.actions.join("+")})`)
+                  .join(", "),
+            );
+          }
+          if (facts.claimRefusals.length > 0) {
+            for (const r of facts.claimRefusals) {
+              lines.push(`  BLOCKED BY CLAIM: ${r.path} — owned by task #${r.ownerTaskId} (write refused)`);
+            }
+          }
+          if (facts.observations) {
+            lines.push(`  OBSERVATIONS (verbatim): ${truncate(facts.observations.replace(/\s+/g, " ").trim(), 800)}`);
+          }
+        } catch {
+          // malformed facts never break verification
+        }
+      }
+      return lines;
+    };
+    const renderTask = (t: TaskRow): string => {
+      const body = (t.result ?? "").slice(0, 4000);
+      const truncatedNote = (t.result ?? "").length > 4000 ? " (truncated at 4000 chars)" : "";
+      return [
+        `TASK #${t.id} · ${t.status} · model ${t.model_name ?? "?"} · revisions ${t.revision_count ?? 0}/${MAX_REVISIONS}`,
+        ...renderFacts(t),
+        `  RESULT${truncatedNote}:`,
+        indentLines(body, "    "),
+      ].join("\n");
+    };
+
+    if (!task.batch_id) {
+      // Standalone / single dispatch: verify immediately (previous behavior,
+      // enriched with program facts).
+      const text =
+        `[System] Background task #${task.id} finished and is pending your verification. ` +
+        `Review the result below against the ACCEPTANCE CRITERIA in the original task prompt, ` +
+        `then call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="..."). ` +
+        `Use verdict="continue" ONLY when the workspace changed since the task ran (another task or an external edit) and it should finish its remaining scope with a fresh prompt you write.\n\n` +
+        `--- TASK REPORT ---\n${renderTask(task)}\n--- END ---`;
+      return text;
+    }
+
+    const batchmates = this.store.db
+      .query("SELECT * FROM tasks WHERE batch_id = ?1 ORDER BY id")
+      .all(task.batch_id) as TaskRow[];
+    const unfinished = batchmates.filter((m) => m.status === "queued" || m.status === "running");
+    if (unfinished.length > 0) {
+      return null; // wait for the whole batch
+    }
+    const toReview = batchmates.filter(
+      (m) => m.status === "pending_review" || m.status === "failed" || m.status === "cancelled",
+    );
+    if (toReview.length === 0) {
+      return null;
+    }
+    const sections = toReview.map(renderTask).join("\n\n");
+    const ids = toReview.map((m) => `#${m.id}`).join(", ");
+    return (
+      `[System] Batch complete: tasks ${ids} (dispatched together) have ALL finished. ` +
+      `Below is the per-task program-recorded report (files touched, claim blocks, OBSERVATIONS) plus each result.\n\n` +
+      `YOUR JOB — the dispatcher's judgment:\n` +
+      `1. Collect ALL changes above and reconstruct the current workspace state.\n` +
+      `2. Rewrite ONE consolidated prompt for the remaining work (mention what other tasks already changed and any conflict points).\n` +
+      `3. For each task decide: task_verify(id=N, verdict="accept") to close it; verdict="revise" (feedback required) if its result is substandard; ` +
+      `verdict="continue" (your new prompt as feedback) if it was blocked by another task's file claim or needs to proceed on a changed workspace; ` +
+      `or spawn a fresh task if the plan has changed shape. Do not mechanically forward old reports.\n\n` +
+      `--- BATCH REPORT ---\n${sections}\n--- END BATCH ---`
+    );
+  }
+
+  private continueWithPrompt(task: TaskRow, text: string): string {
+    // Program guardrail (REVIEW F1): continue means "environment changed, keep
+    // going" — refuse it when nothing the task touched actually changed.
+    let facts: TaskFacts | null = null;
+    if (task.facts_json) {
+      try {
+        facts = JSON.parse(task.facts_json) as TaskFacts;
+      } catch {
+        facts = null;
+      }
+    }
+    const sessionRow = this.store.getSession(task.session_id);
+    const cwd = sessionRow?.cwd ?? process.cwd();
+    const changed: Array<{ path: string; by: string }> = [];
+    if (facts) {
+      for (const file of facts.files) {
+        let nowHash: string | null = null;
+        try {
+          nowHash = createHash("sha256").update(readFileSync(file.path)).digest("hex").slice(0, 16);
+        } catch {
+          nowHash = null;
+        }
+        const changedNow = nowHash !== file.hash;
+        if (changedNow) {
+          const refusal = facts.claimRefusals.find((r) => r.path === file.path);
+          changed.push({
+            path: file.path,
+            by: refusal ? `task #${refusal.ownerTaskId}` : "external edit",
+          });
+        }
+      }
+    }
+    if (changed.length === 0) {
+      return (
+        `refused: no environment change detected on any file task #${task.id} touched ` +
+        `(nothing changed since its last run). continue is only for changed-workspace situations — ` +
+        `use verdict="revise" for quality feedback or "accept" to close.`
+      );
+    }
+    const continueN = (task.continue_count ?? 0) + 1;
+    if (continueN > MAX_CONTINUES) {
+      return `task #${task.id} already used ${MAX_CONTINUES} continues; accept it or handle it manually`;
+    }
+    const fileLines = changed.map((c) => `- ${c.path} (${c.by})`).join("\n");
+    const contextUpdate =
+      `[CONTEXT UPDATE] 自你上次运行以来，工作区已被其他任务修改。\n` +
+      `你历史中读到的文件内容和制定的计划可能已经过时：\n${fileLines}\n` +
+      `- 修改任何文件前必须重新读取，不要沿用历史中的文件内容\n` +
+      `- 如果原计划已不适用，先说明原因，再按新情况调整，或报告无法继续\n\n` +
+      `你之前的结果没有问题——这不是审查不通过。请基于以下提示词继续完成剩余工作：\n${text}\n\n` +
+      `结束前仍按执行者守则报告：做了什么、每条验收标准的进展（上次部分满足的标注变化）、偏差、以及新的 OBSERVATIONS（与上次相同的不要重复）。`;
+    this.store.addMessage({
+      sessionId: task.session_id,
+      topicId: task.topic_id,
+      role: "user",
+      content: contextUpdate,
+      tokenEstimate: estimateTokens(contextUpdate),
+    });
+    this.store.db
+      .query("UPDATE tasks SET status = 'queued', continue_count = ?1, updated_at = ?2 WHERE id = ?3")
+      .run(continueN, nowIso(), task.id);
+    void this.runScheduler();
+    return `task #${task.id} continued (${continueN}/${MAX_CONTINUES}) with context update (${changed.length} changed file(s))`;
+  }
+
+  verifyTask(id: number, sessionId: string, verdict: "accept" | "revise" | "continue", feedback?: string): string {
     const task = this.getTask(id, sessionId);
     if (!task) {
       return `task #${id} not found`;
@@ -295,6 +537,13 @@ export class TaskService {
         .query("UPDATE tasks SET status = 'accepted', updated_at = ?1 WHERE id = ?2")
         .run(nowIso(), id);
       return `task #${id} accepted`;
+    }
+    if (verdict === "continue") {
+      const text = feedback?.trim();
+      if (!text) {
+        return "feedback (a freshly rewritten prompt for the remaining work) is required when verdict is continue";
+      }
+      return this.continueWithPrompt(task, text);
     }
     const text = feedback?.trim();
     if (!text) {
@@ -348,6 +597,24 @@ export class TaskService {
   }
 
   private async runScheduler(): Promise<void> {
+    // Batch timeout (REVIEW F1 guardrail): a task stuck running past the
+    // configured limit fails — so a batch with a hung member cannot hold the
+    // merged verification hostage forever.
+    const timeoutMin = this.config.batchTimeoutMinutes ?? 30;
+    if (timeoutMin > 0) {
+      const cutoffIso = new Date(Date.now() - timeoutMin * 60_000).toISOString();
+      const stale = this.store.db
+        .query("SELECT id, session_id FROM tasks WHERE status = 'running' AND updated_at < ?1")
+        .all(cutoffIso) as Array<{ id: number; session_id: string }>;
+      for (const row of stale) {
+        this.running.get(row.id)?.abort();
+        this.running.delete(row.id);
+        this.store.db
+          .query("UPDATE tasks SET status = 'failed', result = 'batch timeout', updated_at = ?1 WHERE id = ?2 AND status = 'running'")
+          .run(nowIso(), row.id);
+        this.onTaskEvent?.({ sessionId: row.session_id, taskId: row.id, state: "failed" });
+      }
+    }
     const runningCount = this.running.size;
     if (runningCount >= this.config.maxConcurrent) {
       return;
@@ -644,11 +911,12 @@ export class TaskService {
     // Cancel race guard: if the user cancelled while the loop was finishing,
     // status is already 'cancelled' — the conditional UPDATE hits 0 rows and
     // the cancelled state (and skipped verification) wins.
+    const facts = this.buildTaskFacts(taskCwd, topic.id, userMessageId, resultText);
     const transitioned = this.store.db
       .query(
-        "UPDATE tasks SET status = 'pending_review', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+        "UPDATE tasks SET status = 'pending_review', result = ?1, facts_json = ?2, updated_at = ?3 WHERE id = ?4 AND status = 'running'",
       )
-      .run(resultText, nowIso(), task.id);
+      .run(resultText, JSON.stringify(facts), nowIso(), task.id);
     if (transitioned.changes === 0) {
       this.running.delete(task.id);
       return;

@@ -103,6 +103,10 @@ export interface TasksConfig {
   /** When the list is empty, auto-derive fast-model candidates from connected
       providers instead of following the main model. Default false. */
   modelsAuto: boolean;
+  /** A task still running after this many minutes is failed as 'batch
+      timeout' so a batch with a hung member cannot hold merged verification
+      hostage. 0 disables. */
+  batchTimeoutMinutes: number;
 }
 
 export interface SearchConfig {
@@ -275,6 +279,7 @@ const defaults: AgentConfig = {
     autoVerify: true,
     models: [],
     modelsAuto: false,
+    batchTimeoutMinutes: 30,
   },
   search: {
     backend: "duckduckgo",
@@ -679,6 +684,11 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof tasksInput.modelsAuto === "boolean"
           ? tasksInput.modelsAuto
           : defaults.tasks.modelsAuto,
+      batchTimeoutMinutes:
+        typeof tasksInput.batchTimeoutMinutes === "number" &&
+        tasksInput.batchTimeoutMinutes >= 0
+          ? Math.floor(tasksInput.batchTimeoutMinutes)
+          : defaults.tasks.batchTimeoutMinutes,
     },
     search: {
       backend:

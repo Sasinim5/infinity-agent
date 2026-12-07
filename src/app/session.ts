@@ -211,12 +211,12 @@ export class SessionRuntime {
       onWebWarning: (message) => {
         void logger.log("warning", { source: "web", message });
       },
-      onSpawnTask: async (prompt, model) => {
+      onSpawnTask: async (prompt, model, batchKey) => {
         const topic = getTopic();
         if (!topic) {
           return "cannot spawn task without active topic";
         }
-        const taskId = taskService.createTask(session.id, topic.id, prompt, model ?? null);
+        const taskId = taskService.createTask(session.id, topic.id, prompt, model ?? null, batchKey ?? null);
         return `queued task #${taskId}`;
       },
       onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, session.id, verdict, feedback),

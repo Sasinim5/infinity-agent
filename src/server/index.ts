@@ -136,34 +136,26 @@ async function main(): Promise<void> {
     if (event.state === "running") {
       hub.broadcast({ type: "topics.changed", sessionId: event.sessionId });
     }
-    // tasks.autoVerify: a finished task triggers a main-agent verification turn
-    // in the parent topic (when the session is idle; otherwise the inbox
-    // notice waits for the next natural turn). The revise loop stays bounded
-    // by MAX_REVISIONS inside verifyTask.
-    if (event.state === "done" && event.inboxTopicId && ctx.config.tasks.autoVerify) {
-      // The verifier runs in the PARENT topic and has no tool to read the task
-      // topic — hand it the full (bounded) result, or it can only judge the
-      // 260-char inbox excerpt and burns revisions demanding compression.
-      const doneTask = ctx.taskService.getTask(event.taskId, event.sessionId);
-      const fullResult = (doneTask?.result ?? "").slice(0, 6000);
-      const truncatedNote =
-        doneTask?.result && doneTask.result.length > 6000 ? " (truncated at 6000 chars)" : "";
-      const verifyText =
-        `[System] Background task #${event.taskId} finished and is pending your verification. ` +
-        `Review the result below against the ACCEPTANCE CRITERIA in the original task prompt ` +
-        `(full work history is in the task topic), then call task_verify(id=${event.taskId}, verdict="accept") ` +
-        `or task_verify(id=${event.taskId}, verdict="revise", feedback="...").\n\n` +
-        `--- TASK RESULT${truncatedNote} ---\n${fullResult}\n--- END RESULT ---\n\n` +
-        `Perform the verification now — judge the CONTENT against the acceptance criteria. ` +
-        `Do not ask the executor to shorten or reformat the result for your convenience.`;
-      void tryAutoTaskVerifyTurn(
-        ctx,
-        hub,
-        approvals,
-        event.sessionId,
-        event.inboxTopicId,
-        verifyText,
-      );
+    // tasks.autoVerify: a task reaching a terminal state triggers a main-agent
+    // verification turn in the parent topic — but tasks spawned in the SAME
+    // dispatch (same batch_id) verify ONCE, after ALL batch members finish
+    // (REVIEW_2026-12-07 F1): the scheduler emits for done/failed/canceled and
+    // TaskService returns null while batchmates are still running.
+    if (
+      (event.state === "done" || event.state === "failed" || event.state === "canceled") &&
+      ctx.config.tasks.autoVerify
+    ) {
+      const verifyText = ctx.taskService.batchVerificationText({
+        taskId: event.taskId,
+        sessionId: event.sessionId,
+      });
+      if (verifyText) {
+        const doneTask = ctx.taskService.getTask(event.taskId, event.sessionId);
+        const parentTopicId = doneTask?.parent_topic_id ?? event.inboxTopicId ?? null;
+        if (parentTopicId) {
+          void tryAutoTaskVerifyTurn(ctx, hub, approvals, event.sessionId, parentTopicId, verifyText);
+        }
+      }
     }
   };
 
