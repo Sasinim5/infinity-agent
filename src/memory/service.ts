@@ -57,6 +57,38 @@ export interface LastInjectionDebug {
   tokenEstimate: number;
 }
 
+/** 2B.3: a confirmed entry the main agent flagged as conflicting — the
+    arbiter's per-entry verdict applies to one of these. */
+export interface ConflictedFactEntry {
+  id: number;
+  type: FactType;
+  scope: FactScope;
+  scope_key: string;
+  content: string;
+  topic_id: string | null;
+  status: string;
+}
+
+/** 2B.3: a still-open proposal linked to a conflicted entry (usually via
+    supersedes_id) that the arbitration may adopt or reject. */
+export interface RelatedProposal {
+  id: number;
+  type: string;
+  content: string;
+  supersedes_id: number | null;
+  status: string;
+}
+
+export type ArbitrationVerdictValue = "adopt_new" | "keep_old" | "undecided";
+
+export interface ArbitrationVerdict {
+  id: number;
+  verdict: ArbitrationVerdictValue;
+  /** adopt_new without a linked proposal: the canonical wording of the new
+      position, as stated by the arbiter model. */
+  canonicalWording?: string;
+}
+
 export interface MemorySaveInput {
   type: FactType;
   content: string;
@@ -426,6 +458,170 @@ export class MemoryService {
         .query("UPDATE facts SET status = 'rejected', valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL")
         .run(ts, id);
     })();
+  }
+
+  /** 2B.3: fetch the conflicted confirmed entries verbatim (skipping any that
+      were closed or forgotten in the meantime) for the arbiter prompt. */
+  getConflictedFacts(ids: number[]): ConflictedFactEntry[] {
+    const cleanIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+    if (cleanIds.length === 0) {
+      return [];
+    }
+    const placeholders = cleanIds.map(() => "?").join(", ");
+    return this.store.db
+      .query(
+        `SELECT f.id, f.type, f.scope, f.scope_key, f.content, f.topic_id, f.status
+         FROM facts f
+         WHERE f.id IN (${placeholders})
+           AND f.valid_to IS NULL
+           AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'fact' AND tmb.ref_id = f.id)`,
+      )
+      .all(...cleanIds) as ConflictedFactEntry[];
+  }
+
+  /** 2B.3: still-open proposals in this topic that claim to replace one of
+      the conflicted entries (the "new side" of each conflict). */
+  findRelatedProposals(topicId: string, conflictedIds: number[]): RelatedProposal[] {
+    const cleanIds = [...new Set(conflictedIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (cleanIds.length === 0) {
+      return [];
+    }
+    const placeholders = cleanIds.map(() => "?").join(", ");
+    return this.store.db
+      .query(
+        `SELECT id, type, content, supersedes_id, status
+         FROM facts
+         WHERE topic_id = ?1
+           AND status IN ('proposed', 'not_contradicted')
+           AND valid_to IS NULL
+           AND supersedes_id IN (${placeholders})`,
+      )
+      .all(topicId, ...cleanIds) as RelatedProposal[];
+  }
+
+  /** 2B.3 step 4 (execution by the program, in ONE transaction):
+      - adopt_new → confirm the linked proposal (or create one from the
+        canonical wording, source user_stated) and set valid_to on the old
+        entry — for ALL fact types;
+      - keep_old → reject the related proposals and reconfirm the old entry
+        (recording the renewed endorsement in use_count/last_used_at);
+      - undecided → nothing; the entry stays in remainingFactIds so the
+        runtime retries on the user's next message (give-up after 2 rounds
+        happens in the caller).
+      Every call that decides anything also writes the CR5 resolution record
+      (a confirmed 'decision' fact quoting the user — facts participate in
+      retrieval automatically, no new table). Returns user-facing status
+      lines plus the still-undecided entry ids. */
+  applyArbitration(input: {
+    topicId: string;
+    sessionCwd: string;
+    entries: ConflictedFactEntry[];
+    verdicts: ArbitrationVerdict[];
+    userReply: string;
+  }): { lines: string[]; remainingFactIds: number[] } {
+    const db = this.store.db;
+    const ts = nowIso();
+    const lines: string[] = [];
+    const remaining: number[] = [];
+    const decided: Array<{ oldId: number; verdict: "adopt_new" | "keep_old"; newId: number | null }> = [];
+    const verdictById = new Map(input.verdicts.map((v) => [v.id, v]));
+    const quote = redactSecrets(input.userReply.trim()).slice(0, 200);
+
+    db.transaction(() => {
+      for (const entry of input.entries) {
+        const verdict = verdictById.get(entry.id);
+        if (!verdict || verdict.verdict === "undecided") {
+          remaining.push(entry.id);
+          continue;
+        }
+        if (verdict.verdict === "keep_old") {
+          const proposals = db
+            .query(
+              "SELECT id FROM facts WHERE supersedes_id = ?1 AND status IN ('proposed', 'not_contradicted') AND valid_to IS NULL",
+            )
+            .all(entry.id) as Array<{ id: number }>;
+          for (const proposal of proposals) {
+            db.query("UPDATE facts SET status = 'rejected', valid_to = ?1 WHERE id = ?2").run(ts, proposal.id);
+          }
+          db.query(
+            "UPDATE facts SET status = 'confirmed', use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2 AND valid_to IS NULL",
+          ).run(ts, entry.id);
+          decided.push({ oldId: entry.id, verdict: "keep_old", newId: null });
+          lines.push(
+            `↻ 冲突裁决：保留 #${entry.id}` +
+              (proposals.length > 0 ? `，驳回提议 ${proposals.map((p) => `#${p.id}`).join("、")}` : ""),
+          );
+          continue;
+        }
+        // adopt_new: prefer the newest still-open linked proposal.
+        const proposal = db
+          .query(
+            "SELECT id FROM facts WHERE supersedes_id = ?1 AND status IN ('proposed', 'not_contradicted') AND valid_to IS NULL ORDER BY id DESC LIMIT 1",
+          )
+          .get(entry.id) as { id: number } | null;
+        let newId: number;
+        if (proposal) {
+          newId = proposal.id;
+          db.query(
+            "UPDATE facts SET status = 'confirmed', source = 'user_stated', evidence = ?1 WHERE id = ?2 AND valid_to IS NULL",
+          ).run(quote, newId);
+          db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(ts, entry.id);
+        } else {
+          const wording = verdict.canonicalWording?.trim();
+          if (!wording) {
+            // adopt_new with nothing to adopt — treat as undecided and retry.
+            remaining.push(entry.id);
+            continue;
+          }
+          const cleaned = redactSecrets(wording);
+          db.query(
+            `INSERT INTO facts(
+                scope, scope_key, type, content, status, source, evidence, topic_id, related_files,
+                valid_from, valid_to, supersedes_id, use_count, last_used_at, created_at
+              ) VALUES(?1, ?2, ?3, ?4, 'confirmed', 'user_stated', ?5, ?6, '[]', ?7, NULL, ?8, 0, NULL, ?7)`,
+          ).run(entry.scope, entry.scope_key, entry.type, cleaned, quote, input.topicId, ts, entry.id);
+          newId = (db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
+          db.query("INSERT INTO facts_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
+            newId,
+            toHybridSearchText(cleaned),
+          );
+          if (this.vectorStore?.enabled) {
+            this.vectorStore.enqueueFact(newId, cleaned);
+          }
+          db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(ts, entry.id);
+        }
+        decided.push({ oldId: entry.id, verdict: "adopt_new", newId });
+        lines.push(`↻ 冲突裁决：#${entry.id} 被 #${newId} 取代`);
+      }
+
+      // CR5 resolution record — one per arbitration call that decided anything.
+      if (decided.length > 0) {
+        const summary = decided
+          .map((d) =>
+            d.verdict === "adopt_new" && d.newId !== null
+              ? `#${d.oldId} 被 #${d.newId} 取代`
+              : `#${d.oldId} 被保留`,
+          )
+          .join("；");
+        const content = `冲突裁决记录（${ts}）：${summary}。用户原话："${quote.slice(0, 120)}"`;
+        db.query(
+          `INSERT INTO facts(
+              scope, scope_key, type, content, status, source, evidence, topic_id, related_files,
+              valid_from, valid_to, supersedes_id, use_count, last_used_at, created_at
+            ) VALUES('topic', ?1, 'decision', ?2, 'confirmed', 'user_stated', ?3, ?1, '[]', ?4, NULL, NULL, 0, NULL, ?4)`,
+        ).run(input.topicId, content, quote, ts);
+        const recordId = (db.query("SELECT last_insert_rowid() as id").get() as { id: number }).id;
+        db.query("INSERT INTO facts_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
+          recordId,
+          toHybridSearchText(content),
+        );
+        if (this.vectorStore?.enabled) {
+          this.vectorStore.enqueueFact(recordId, content);
+        }
+      }
+    })();
+
+    return { lines, remainingFactIds: remaining };
   }
 
   confirmFact(id: number): void {

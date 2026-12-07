@@ -1,10 +1,11 @@
 import { buildMainContext } from "../context/builder";
 import { loadRulesForSession, type LoadedRules } from "../context/rules";
 import type { ImageContent, Usage } from "../model/port";
+import type { ArbitrationVerdict } from "../memory/service";
 import type { SessionRow, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { redactSecrets } from "../util/redact";
-import { endsWithQuestion, normalizeText } from "../util/text";
+import { endsWithQuestion, extractFirstJsonObject, normalizeText } from "../util/text";
 import { formatStatusLine } from "../cli/status";
 import { parseTopicTodos } from "../topics/topics";
 import { ToolRegistry, type ConfirmDecision } from "../tools";
@@ -113,6 +114,13 @@ export class SessionRuntime {
   private turnEvents: TurnEvents | null = null;
   /** Abort controllers of parallel (explicit-topic) turns, keyed by topicId. */
   private readonly parallelAborts = new Map<string, AbortController>();
+  /** 2B.3: conflicts the main agent flagged in its answer, awaiting the user's
+      reply (per topic). In-memory only — a restart simply re-surfaces the
+      conflict on the next flagged answer. */
+  private readonly pendingArbitration = new Map<
+    string,
+    { factIds: number[]; markerText: string; rounds: number }
+  >();
 
   private constructor(
     private readonly ctx: AppContext,
@@ -339,6 +347,95 @@ export class SessionRuntime {
     }
     this.steerInboxes.delete(topicId);
     return list;
+  }
+
+  /** 2B.3 arbitration: the aux model judges (adopt_new / keep_old /
+      undecided per conflicted entry), the program executes the verdicts in
+      one transaction and writes the CR5 resolution record. Undecided entries
+      retry on the user's next message, giving up after 2 rounds. */
+  private async runConflictArbitration(
+    topicId: string,
+    session: SessionRow,
+    userReply: string,
+    events: TurnEvents,
+  ): Promise<void> {
+    const pending = this.pendingArbitration.get(topicId);
+    if (!pending) {
+      return;
+    }
+    const { memoryService, logger } = this.ctx;
+    const entries = memoryService.getConflictedFacts(pending.factIds);
+    if (entries.length === 0) {
+      this.pendingArbitration.delete(topicId);
+      return;
+    }
+    const proposals = memoryService.findRelatedProposals(
+      topicId,
+      entries.map((e) => e.id),
+    );
+    const entryLines = entries.map((e) => `- (${e.id}) [${e.type}/${e.status}] ${e.content}`).join("\n");
+    const proposalLines = proposals.length
+      ? proposals.map((p) => `- (#${p.id} claims to replace #${p.supersedes_id}) ${p.content}`).join("\n")
+      : "(none)";
+    const prompt = [
+      "You arbitrate conflicts between previously confirmed decisions and the user's latest reply.",
+      "",
+      "Confirmed entries the main agent flagged as conflicting:",
+      entryLines,
+      "",
+      "Main agent's conflict note (from its last answer):",
+      pending.markerText.slice(0, 1200),
+      "",
+      "User's latest reply (verbatim):",
+      userReply.slice(0, 1200),
+      "",
+      "Still-open proposals claiming to replace one of the entries:",
+      proposalLines,
+      "",
+      'For EACH flagged entry output exactly one verdict: "adopt_new" (the reply supersedes it — provide the canonical wording of the new position, unless one of the proposals above already matches), "keep_old" (the user kept the original), or "undecided" (the reply does not address it).',
+      "",
+      'Reply with ONLY JSON: {"verdicts":[{"id":<entry id>,"verdict":"adopt_new|keep_old|undecided","canonicalWording":"..."}]}',
+    ].join("\n");
+    let parsed: { verdicts?: ArbitrationVerdict[] } | null = null;
+    try {
+      const result = await this.ctx.auxModel.complete(
+        [{ role: "user", content: prompt }],
+        { maxTokens: 1500 },
+      );
+      parsed = extractFirstJsonObject(result.text) as { verdicts?: ArbitrationVerdict[] } | null;
+    } catch {
+      return; // transient aux failure — retry on the user's next message
+    }
+    const verdicts = parsed?.verdicts;
+    if (!Array.isArray(verdicts) || verdicts.length === 0) {
+      return;
+    }
+    const applied = memoryService.applyArbitration({
+      topicId,
+      sessionCwd: session.cwd,
+      entries,
+      verdicts,
+      userReply,
+    });
+    await logger.log("conflict_resolution", {
+      session_id: session.id,
+      topic_id: topicId,
+      decided: verdicts.length - applied.remainingFactIds.length,
+      remaining: applied.remainingFactIds,
+      round: pending.rounds + 1,
+    });
+    for (const line of applied.lines) {
+      events.onNotice(line);
+    }
+    if (applied.remainingFactIds.length === 0 || pending.rounds + 1 >= 2) {
+      this.pendingArbitration.delete(topicId);
+    } else {
+      this.pendingArbitration.set(topicId, {
+        factIds: applied.remainingFactIds,
+        markerText: pending.markerText,
+        rounds: pending.rounds + 1,
+      });
+    }
   }
 
   async handleUserMessage(
@@ -615,6 +712,14 @@ export class SessionRuntime {
         meta: userImages.length > 0 ? { images: userImages } : undefined,
       });
       store.attachMessageToRouteDecision(decisionId, userMessageId);
+      // 2B.3 trigger: a conflict flagged in an earlier turn of this topic is
+      // answered by THIS user message — arbitrate in the background. Judgment
+      // by the aux model, execution by the program; never blocks this turn.
+      if (!parallel && this.pendingArbitration.has(topic.id)) {
+        void this.runConflictArbitration(topic.id, session, input, events).catch(() => {
+          // arbitration failure must never break the user's turn
+        });
+      }
       // Name default-titled topics from the very first user message instead of
       // waiting for the (possibly long) first reply to finish.
       topicService.scheduleTopicCardUpdate(topic.id);
@@ -849,6 +954,24 @@ export class SessionRuntime {
         // Approval also confirms recently proposed conventions/facts (the
         // agent's autonomous choices the user just endorsed).
         memoryService.confirmRecentTopicProposedFacts(topic.id, allTopicMessages);
+      }
+      // 2B.3 capture: the answer flagged a conflict with injected confirmed
+      // decisions — queue an arbitration that runs when the user's reply
+      // arrives (triggered at the start of the next turn in this topic).
+      if (!parallel) {
+        const markerAt = answer.indexOf("⚠ Possible conflict with earlier decisions");
+        if (markerAt >= 0) {
+          const conflictedIds = memoryInjection.items
+            .filter((item) => item.kind === "fact" && item.status === "confirmed")
+            .map((item) => item.id);
+          if (conflictedIds.length > 0) {
+            this.pendingArbitration.set(topic.id, {
+              factIds: conflictedIds,
+              markerText: answer.slice(markerAt, markerAt + 2000),
+              rounds: 0,
+            });
+          }
+        }
       }
       // Behavioral confirmation (program-driven, no magic words needed): a
       // decision the conversation has relied on for N further user turns
