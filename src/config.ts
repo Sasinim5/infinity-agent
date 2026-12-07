@@ -201,7 +201,8 @@ export interface AgentConfig {
   providers: Record<string, ProviderConfig>;
   models: {
     main: ModelSelectionConfig;
-    aux: ModelSelectionConfig;
+    /** When absent, aux follows the main model (createModel falls back). */
+    aux?: ModelSelectionConfig;
   };
   embedding: EmbeddingConfig;
   router: RouterConfig;
@@ -500,9 +501,14 @@ function mergeConfig(partial: unknown): AgentConfig {
     modelsInput.main,
     legacy?.modelsMain ?? defaults.models.main,
   );
-  const auxSelection = normalizeModelSelection(modelsInput.aux, mainSelection);
+  // Absent aux must stay ABSENT: materializing it here made the "aux follows
+  // the main model" branch in createModel dead code (the object was always
+  // truthy, so aux got a default/legacy model instead of the real main).
+  const auxSelection = modelsInput.aux
+    ? normalizeModelSelection(modelsInput.aux, mainSelection)
+    : undefined;
 
-  for (const selection of [mainSelection, auxSelection]) {
+  for (const selection of [mainSelection, auxSelection].filter((s): s is ModelSelectionConfig => !!s)) {
     const provider = resolveProviderConfig(selection.provider, providerMap);
     if (!provider) {
       selection.provider = defaults.models.main.provider;

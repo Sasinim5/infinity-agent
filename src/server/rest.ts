@@ -596,7 +596,7 @@ export async function handleRest(
       }
       return json({
         main: ctx.currentMainModel,
-        aux: `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}`,
+        aux: ctx.config.models.aux ? `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}` : null,
         groups: [...groups.values()],
       });
     }
@@ -889,7 +889,7 @@ export async function handleRest(
       return json({
         main: ctx.currentMainModel,
         aux:
-          ctx.config.models.aux.provider && ctx.config.models.aux.model
+          ctx.config.models.aux?.provider && ctx.config.models.aux?.model
             ? `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}`
             : null,
       });
@@ -911,8 +911,7 @@ export async function handleRest(
       if (aux) {
         const [auxProvider, auxModel] = aux.split("/");
         if (auxProvider && auxModel) {
-          ctx.config.models.aux.provider = auxProvider;
-          ctx.config.models.aux.model = auxModel;
+          ctx.config.models.aux = { provider: auxProvider, model: auxModel };
           await patchConfigFile(ctx, (raw) => {
             const models = ensureObject(raw, "models");
             const auxEntry = ensureObject(models, "aux");
@@ -920,11 +919,20 @@ export async function handleRest(
             auxEntry.model = auxModel;
           });
         }
+      } else if (body && Object.prototype.hasOwnProperty.call(body, "aux")) {
+        // Explicit aux:null = "same as main": CLEAR the aux entry so it follows
+        // the main model (previously null was ignored and a stale explicit aux
+        // entry survived forever, which is why 'same as main' never saved).
+        delete ctx.config.models.aux;
+        await patchConfigFile(ctx, (raw) => {
+          const models = ensureObject(raw, "models");
+          delete models.aux;
+        });
       }
       hub.broadcast({ type: "config.changed", keys: ["models"] });
       return json({
         main: ctx.currentMainModel,
-        aux: `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}`,
+        aux: ctx.config.models.aux ? `${ctx.config.models.aux.provider}/${ctx.config.models.aux.model}` : null,
         note: aux ? "aux model change takes effect after restart" : undefined,
       });
     }
