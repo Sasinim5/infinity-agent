@@ -1679,8 +1679,6 @@ details.args-fold>summary:hover{color:var(--t-1)}
 
 <div class="toast" id="toast"></div>
 
-<script src="i18n.js"></script>
-<script src="app.js"></script>
   <div id="tokenGate" style="display:none;position:fixed;inset:0;background:var(--bg-0);z-index:200;align-items:center;justify-content:center">
     <div style="display:flex;flex-direction:column;gap:12px;align-items:center;max-width:420px;padding:24px">
       <div style="font-size:16px;font-weight:600" data-i18n="auth.title">Authentication required</div>
@@ -1690,8 +1688,13 @@ details.args-fold>summary:hover{color:var(--t-1)}
                style="flex:1;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:13px;padding:8px 10px;font-family:var(--mono)">
         <button class="mini-btn primary" id="tokenSubmit" data-i18n="auth.submit">Connect</button>
       </div>
-      <div id="tokenError" style="color:var(--red);font-size:11px;display:none" data-i18n="auth.invalid">Invalid token — check the server console for the current one</div>
+      <div id="tokenError" style="color:var(--red);font-size:11px;display:none" data-i18n="auth.invalid">Invalid token — read the current one from data/server-token</div>
     </div>
   </div>
+<!-- Scripts MUST come after ALL markup: the token gate used to sit after the
+     script tags, so bind() ran while tokenInput/tokenSubmit did not exist yet
+     and `?.addEventListener` silently never attached — a dead Connect button. -->
+<script src="i18n.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
