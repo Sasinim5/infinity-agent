@@ -67,7 +67,10 @@ export interface MemoryConfig {
   /** Behavioral confirmation: a proposed decision auto-confirms once this many
       further user messages arrive in the same topic without it being superseded
       (continued reliance = implicit endorsement; phrase-based confirmation still
-      works). 0 disables. Default 3. */
+      works). 0 disables. Default 0: continued reliance only proves
+      "not contradicted", never "user endorsed" (review REVIEW_2026-12-07 §2C
+      TR1) — confirmation must come from the user's explicit signal or the
+      conflict-resolution step, not from message count. */
   autoConfirmAfterUserTurns: number;
   compaction: MemoryCompactionConfig;
 }
@@ -253,7 +256,7 @@ const defaults: AgentConfig = {
     injectTokenBudget: 4000,
     crossWorkspace: false,
     injectMinScoreRatio: 0.2,
-    autoConfirmAfterUserTurns: 3,
+    autoConfirmAfterUserTurns: 0,
     compaction: {
       enabled: true,
       contextBudgetTokens: 24000,
