@@ -265,11 +265,14 @@ async function main(): Promise<void> {
   });
 
   const launchUrl = `http://127.0.0.1:${server.port}/?token=${authToken}`;
+  // The token itself is never printed: console output ends up in screenshots and
+  // logs, and the token grants full control of the agent (REVIEW_2026-12-07 M6).
+  // The browser is opened with the launch link; if it isn't, open the printed
+  // URL and paste the token from the persisted token file.
   process.stdout.write(
     `Infinity Agent web server: http://127.0.0.1:${server.port} (ws: /ws)\n` +
-      `Auth token: ${authToken}\n` +
-      `Open: ${launchUrl}\n` +
-      `(token persisted at ${tokenPath}; delete it to rotate)\n`,
+      `Web UI opened in your browser (the launch link carries the auth token; it is not printed here).\n` +
+      `(token persisted at ${tokenPath}; paste it into the web UI if prompted — delete it to rotate)\n`,
   );
   openBrowser(launchUrl);
 

@@ -83,19 +83,21 @@ function toastAction(html, actionLabel, onAction) {
   toastActionTimer = setTimeout(() => el.classList.remove('show'), 8000);
 }
 
-/* Auth token: URL ?token= (launch link) → localStorage; gates /api/* + WS. */
-const authToken = (() => {
+/* Auth token: launch link ?token= → kept in memory only, never in localStorage
+   (browser storage would outlive the session and is readable by any script).
+   The token is stripped from the address bar immediately. After a plain reload
+   the token gate asks for it again — recover it from data/server-token. */
+let authToken = (() => {
   try {
     const u = new URL(location.href);
     const fromUrl = u.searchParams.get('token');
     if (fromUrl) {
-      localStorage.setItem('ia.token', fromUrl);
       u.searchParams.delete('token');
       history.replaceState(null, '', u.pathname + (u.searchParams.toString() ? '?' + u.searchParams.toString() : ''));
       return fromUrl;
     }
-    return localStorage.getItem('ia.token') || '';
-  } catch { return ''; }
+  } catch { }
+  return '';
 })();
 function showTokenGate(invalid) {
   const g = $('tokenGate');
@@ -2768,8 +2770,16 @@ function bind() {
   $('tokenSubmit')?.addEventListener('click', () => {
     const value = $('tokenInput').value.trim();
     if (!value) return;
-    try { localStorage.setItem('ia.token', value); } catch { }
-    location.reload();
+    // Token lives only in memory, so reloading would lose it — keep the page
+    // alive and reconnect: the server re-sends hello on WS open, driving the
+    // full initial load.
+    authToken = value;
+    const g = $('tokenGate');
+    if (g) g.style.display = 'none';
+    ensureFreshConnection();
+    // Probe so a wrong token re-shows the gate with the invalid error instead
+    // of failing silently in the reconnect loop.
+    api('/api/config').catch(() => { /* 401 handler shows the gate */ });
   });
   $('tokenInput')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') $('tokenSubmit')?.click();
