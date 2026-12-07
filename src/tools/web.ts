@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import type { SearchConfig } from "../config";
 import { estimateTokens } from "../util/tokens";
 import { Context7Client } from "./context7";
@@ -166,6 +167,32 @@ function isBlockedIp(address: string): boolean {
   return true;
 }
 
+/** Lazily cached addresses of this machine's network interfaces. */
+let localInterfaceIps: Set<string> | null = null;
+
+function getLocalInterfaceIps(): Set<string> {
+  if (!localInterfaceIps) {
+    localInterfaceIps = new Set();
+    for (const infos of Object.values(networkInterfaces())) {
+      for (const info of infos ?? []) {
+        // Strip any "%scope" suffix (link-local IPv6) before comparing.
+        localInterfaceIps.add(info.address.toLowerCase().split("%")[0]);
+      }
+    }
+  }
+  return localInterfaceIps;
+}
+
+/**
+ * True if the address belongs to this machine itself. Defense in depth for
+ * SSRF: the local agent services bind loopback (already blocked above), but
+ * this also stops a rebound DNS answer from reaching anything else listening
+ * on this machine via its LAN/public IPs.
+ */
+function isLocalInterfaceIp(address: string): boolean {
+  return getLocalInterfaceIps().has(address.toLowerCase().split("%")[0]);
+}
+
 export class WebClient {
   private readonly config: SearchConfig;
   private readonly maxOutputChars: number;
@@ -201,6 +228,15 @@ export class WebClient {
     }
   }
 
+  /**
+   * Validate a URL before fetching it. Applied on EVERY hop (including the
+   * initial one) because redirects are followed manually. Residual
+   * limitation: Bun's fetch re-resolves DNS itself and offers no way to pin
+   * the checked address, so a malicious DNS answer that flips between our
+   * check and the actual connect (TOCTOU) could still reach a private
+   * address — the window is small, and loopback/private/link-local ranges
+   * plus this machine's own interface addresses are refused on every hop.
+   */
   private async assertUrlAllowed(url: string): Promise<void> {
     let parsed: URL;
     try {
@@ -219,7 +255,7 @@ export class WebClient {
       throw new Error(`blocked url (localhost): ${url}`);
     }
     if (isIP(host)) {
-      if (isBlockedIp(host)) {
+      if (isBlockedIp(host) || isLocalInterfaceIp(host)) {
         throw new Error(`blocked url (private/reserved address): ${url}`);
       }
       return;
@@ -231,7 +267,7 @@ export class WebClient {
       throw new Error(`blocked url (dns resolution failed): ${url}`);
     }
     for (const entry of addresses) {
-      if (isBlockedIp(entry.address)) {
+      if (isBlockedIp(entry.address) || isLocalInterfaceIp(entry.address)) {
         throw new Error(`blocked url (resolves to private/reserved address): ${url}`);
       }
     }
