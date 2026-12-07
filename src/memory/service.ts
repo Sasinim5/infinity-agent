@@ -826,7 +826,15 @@ export class MemoryService {
       }
     }
 
-    const normalizedFacts = [...factRowsById.values()].map((row) => {
+    const factScore = (row: {
+      id: number;
+      type: FactType;
+      content: string;
+      created_at: string;
+      scope: FactScope;
+      scope_key: string;
+      topic_id: string | null;
+    }): number => {
       const overlapBoost = computeOverlapBoost(queryTokens, row.content);
       const scopeBoost =
         row.scope === "topic" && row.scope_key === input.topic.id
@@ -839,22 +847,24 @@ export class MemoryService {
       const baseScore = this.vectorStore?.enabled
         ? 0.6 * (factVectorScores.get(row.id) ?? 0) + 0.4 * (factBm25Map.get(row.id) ?? 0)
         : factBm25Map.get(row.id) ?? 0;
-      const score =
+      return (
         baseScore * overlapBoost * scopeBoost * (noDecay ? 1 : recencyDecay(row.created_at)) +
-        timeWindowBoost(row.created_at, windowDays);
-      return {
-        id: row.id,
-        kind: "fact" as const,
-        text: row.content,
-        score,
-        createdAt: row.created_at,
-        topicId: row.topic_id,
-        scope: row.scope,
-        status: row.status,
-        type: row.type,
-        source: row.source,
-      };
-    });
+        timeWindowBoost(row.created_at, windowDays)
+      );
+    };
+
+    const normalizedFacts = [...factRowsById.values()].map((row) => ({
+      id: row.id,
+      kind: "fact" as const,
+      text: row.content,
+      score: factScore(row),
+      createdAt: row.created_at,
+      topicId: row.topic_id,
+      scope: row.scope,
+      status: row.status,
+      type: row.type,
+      source: row.source,
+    }));
 
     const merged = [...normalizedChunks, ...normalizedFacts].sort((a, b) => b.score - a.score);
     // Relative relevance floor: drop tail items scoring below topScore × ratio
@@ -875,17 +885,133 @@ export class MemoryService {
       usedTokens += estimate;
     }
 
-    const confirmed = items.filter(
-      (item) =>
-        item.kind === "fact" &&
-        item.status === "confirmed" &&
-        (item.type === "decision" ||
-          item.type === "preference" ||
-          item.type === "correction" ||
-          item.type === "fact"),
+    // MI2: confirmed facts get an INDEPENDENT retrieval for the conflict-check
+    // block. Previously `confirmed` was filtered from the post-floor,
+    // post-budget `items`, so a confirmed decision missed by wording mismatch,
+    // low rank, or the token budget silently skipped conflict checking this
+    // turn — exactly when phrasing diverges. Looser recall (bigger FTS pool +
+    // vector hits), own 800-token budget, no min-score floor.
+    const CONFIRMED_TYPES = "('decision','preference','correction','fact')";
+    const confirmedCandidateLimit = 60;
+    let confirmedCandidateRows: FactRow[] = [];
+    if (ftsQuery) {
+      confirmedCandidateRows = this.store.db
+        .query(
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25
+           FROM facts_fts
+           JOIN facts f ON f.id = facts_fts.rowid
+           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           WHERE facts_fts MATCH ?1
+             AND f.valid_to IS NULL
+             AND t.id IS NULL
+             AND f.status = 'confirmed'
+             AND f.type IN ${CONFIRMED_TYPES}
+             AND (
+               f.scope = 'user'
+               OR (f.scope = 'project' AND f.scope_key = ?2)
+               OR (f.scope = 'topic' AND f.scope_key = ?3)
+             )
+           ORDER BY bm25(facts_fts) ASC
+           LIMIT ?4`,
+        )
+        .all(ftsQuery, scopeCwd, input.topic.id, confirmedCandidateLimit) as FactRow[];
+    } else {
+      const likeWhere = likePatterns
+        .map((_, i) => `f.content LIKE ?${i + 3} ESCAPE '\\'`)
+        .join(" OR ");
+      confirmedCandidateRows = this.store.db
+        .query(
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25
+           FROM facts f
+           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           WHERE f.valid_to IS NULL
+             AND t.id IS NULL
+             AND f.status = 'confirmed'
+             AND f.type IN ${CONFIRMED_TYPES}
+             AND (
+               f.scope = 'user'
+               OR (f.scope = 'project' AND f.scope_key = ?1)
+               OR (f.scope = 'topic' AND f.scope_key = ?2)
+             )
+             AND (${likeWhere})
+           ORDER BY f.id DESC
+           LIMIT ?${likePatterns.length + 3}`,
+        )
+        .all(scopeCwd, input.topic.id, ...likePatterns, confirmedCandidateLimit) as FactRow[];
+    }
+    const confirmedById = new Map<number, (typeof confirmedCandidateRows)[number]>();
+    for (const row of confirmedCandidateRows) {
+      confirmedById.set(row.id, row);
+    }
+    // Add vector-only confirmed hits (semantic recall catches rephrasing that
+    // FTS rank misses), batched to avoid per-id queries.
+    const missingConfirmedIds = [...factVectorScores.keys()].filter(
+      (id) => !confirmedById.has(id),
     );
+    if (missingConfirmedIds.length > 0) {
+      const placeholders = missingConfirmedIds.map(() => "?").join(", ");
+      const vectorConfirmedRows = this.store.db
+        .query(
+          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id
+           FROM facts f
+           WHERE f.id IN (${placeholders})
+             AND f.valid_to IS NULL
+             AND f.status = 'confirmed'
+             AND f.type IN ${CONFIRMED_TYPES}
+             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.kind = 'fact' AND t.ref_id = f.id)`,
+        )
+        .all(...missingConfirmedIds) as Array<{
+        id: number;
+        type: FactType;
+        content: string;
+        status: FactStatus;
+        source: FactSource;
+        scope: FactScope;
+        scope_key: string;
+        created_at: string;
+        topic_id: string | null;
+      }>;
+      for (const row of vectorConfirmedRows) {
+        if (
+          row.scope !== "user" &&
+          !(row.scope === "project" && row.scope_key === scopeCwd) &&
+          !(row.scope === "topic" && row.scope_key === input.topic.id)
+        ) {
+          continue;
+        }
+        confirmedById.set(row.id, { ...row, bm25: 0 });
+      }
+    }
+    const confirmedScored = [...confirmedById.values()]
+      .map((row) => ({
+        id: row.id,
+        kind: "fact" as const,
+        text: row.content,
+        score: factScore(row),
+        createdAt: row.created_at,
+        topicId: row.topic_id,
+        scope: row.scope,
+        status: row.status,
+        type: row.type,
+        source: row.source,
+      }))
+      .sort((a, b) => b.score - a.score);
+    const CONFIRMED_BLOCK_TOKEN_BUDGET = 800;
+    const confirmed: MemoryItem[] = [];
+    let confirmedTokens = 0;
+    for (const item of confirmedScored) {
+      const estimate = estimateTokens(item.text);
+      if (confirmedTokens + estimate > CONFIRMED_BLOCK_TOKEN_BUDGET) {
+        continue;
+      }
+      confirmed.push(item);
+      confirmedTokens += estimate;
+    }
 
-    const injectedLines = items.map((item) => {
+    // A confirmed fact now lives only in the conflict-check block, never twice.
+    const confirmedIds = new Set(confirmed.map((item) => item.id));
+    const memoryItems = items.filter((item) => !confirmedIds.has(item.id));
+    const injectedLines = memoryItems.map((item) => {
       const topicText = item.topicId ? `topic "${item.topicId}"` : "global";
       const sourceText =
         item.kind === "fact"
@@ -913,25 +1039,26 @@ export class MemoryService {
             "If the user's request conflicts with any of these, still answer, and at the END of your answer add a short section `⚠ Possible conflict with earlier decisions:` listing each conflict and asking the user to confirm; do not mention it if there is no real conflict.",
           ].join("\n");
 
-    if (items.length > 0) {
-      for (const item of items) {
-        if (item.kind === "fact") {
-          this.store.db
-            .query(
-              "UPDATE facts SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2",
-            )
-            .run(nowIso(), item.id);
-        }
+    const injectedFactIds = [...memoryItems, ...confirmed].filter(
+      (item) => item.kind === "fact",
+    );
+    if (injectedFactIds.length > 0) {
+      for (const item of injectedFactIds) {
+        this.store.db
+          .query(
+            "UPDATE facts SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2",
+          )
+          .run(nowIso(), item.id);
       }
     }
 
     return {
       injectedBlock,
       confirmedBlock,
-      items,
-      conflictCheckCount: confirmedLines.length,
-      injectedCount: items.length,
-      tokenEstimate: usedTokens,
+      items: [...memoryItems, ...confirmed],
+      conflictCheckCount: confirmed.length,
+      injectedCount: memoryItems.length + confirmed.length,
+      tokenEstimate: usedTokens + confirmedTokens,
     };
   }
 
