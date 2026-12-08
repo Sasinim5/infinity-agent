@@ -7,12 +7,12 @@
 
 本分支的**所有代码都没有编译或运行过**，只经过人工审查。**不要直接合并进 main**，请按以下顺序操作：
 
+> 产品决定：以后**只使用桌面版**。Web 版（`web.bat` / 浏览器访问）不再作为使用形态，只保留作开发调试用，不保证体验。
+
 1. **只导入成分支**：`git fetch <路径> desktop-app:desktop-app`，然后 `git checkout desktop-app`。如果 main 在 `a2bd03b` 之后有新提交，先把 main 合进本分支解决冲突，重点检查 `src/server/index.ts`、`src/tools/registry.ts`、`web/public/app.js`。
-2. **先做 Web 版回归测试（最重要）**：本分支改动了非桌面路径，包括 shutdown 改为异步、shell 进程登记和结束进程树、端口与 Origin 校验、shell 工具描述、Web UI 启动遮罩、Markdown 链接、子任务浏览器工具分类。
-   - `bun run typecheck` 通过。
-   - 用 `web.bat` / `bun run web` 按平时的方式跑一轮：对话、并行子任务、shell 长命令与超时、MCP、Ctrl+C 关闭服务（确认 shell 和 MCP 子进程都被清理）、浏览器打开时启动遮罩能正常消失、没有 token 时 token 输入框可用。
-3. **再验证桌面端**：按第 5、7 节构建并逐项验收。
-4. 两步都通过后再合并进 main。如果桌面端一时修不完，可以先只合服务端和 Web 部分（第 3 节），`desktop/` 留在分支上继续修。
+2. `bun run typecheck` 通过。
+3. **构建桌面版并完整验收**（第 5、7 节）。桌面版里运行的就是同一个服务端和 Web UI，所以除了桌面相关的检查项，还要在桌面版里按平时的方式跑一轮实战：对话、并行子任务、shell 长命令与超时、MCP、关闭应用时确认 shell 和 MCP 子进程都被清理。本分支改动过的服务端路径（异步 shutdown、shell 进程登记、结束进程树、shell 工具描述、子任务浏览器工具分类）都要覆盖到。
+4. 以上都通过后再合并进 main。
 
 ---
 
@@ -164,7 +164,7 @@ Electron `userData` 由 `productName`（Infinity Agent）决定；`IA_HOME` 指�
 ## 10. 约束
 
 - `src/**` 的改动只限于第 3、3.1 节列出的内容（桌面模式、浏览器桥接）。
-- 保持非桌面模式行为不变。
+- 非桌面模式（浏览器访问）只作为开发调试使用，能跑通即可，不再作为兼容约束。
 - `IA_READY` 写日志时做 token 脱敏。
 
 ## 11. 待修：失败熔断写入的记忆被直接标成“已确认”
