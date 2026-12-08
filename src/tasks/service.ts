@@ -5,7 +5,8 @@ import { canonicalPathForCompare } from "../util/paths";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { exec } from "node:child_process";
+import { spawn } from "node:child_process";
+import { killProcessTree } from "../util/processTree";
 import type { AgentStore } from "../store/db";
 import type { ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
@@ -656,37 +657,108 @@ export class TaskService {
       `- 如果原计划已不适用，先说明原因，再按新情况调整，或报告无法继续\n\n` +
       `你之前的结果没有问题——这不是审查不通过。请基于以下提示词继续完成剩余工作：\n${text}\n\n` +
       `结束前仍按执行者守则报告：做了什么、每条验收标准的进展（上次部分满足的标注变化）、偏差、以及新的 OBSERVATIONS（与上次相同的不要重复）。`;
-    this.store.addMessage({
-      sessionId: task.session_id,
-      topicId: task.topic_id,
-      role: "user",
-      content: contextUpdate,
-      tokenEstimate: estimateTokens(contextUpdate),
+    // REVIEW IA-006: context-update message + re-queue commit atomically.
+    const continueTx = this.store.db.transaction(() => {
+      const transitioned = this.store.db
+        .query("UPDATE tasks SET status = 'queued', continue_count = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending_review'")
+        .run(continueN, nowIso(), task.id);
+      if (transitioned.changes === 0) {
+        throw new Error("status-changed");
+      }
+      this.store.addMessage({
+        sessionId: task.session_id,
+        topicId: task.topic_id,
+        role: "user",
+        content: contextUpdate,
+        tokenEstimate: estimateTokens(contextUpdate),
+      });
     });
-    this.store.db
-      .query("UPDATE tasks SET status = 'queued', continue_count = ?1, updated_at = ?2 WHERE id = ?3")
-      .run(continueN, nowIso(), task.id);
+    try {
+      continueTx();
+    } catch {
+      return `task #${task.id} is no longer pending_review (status changed concurrently)`;
+    }
     void this.runScheduler();
     return `task #${task.id} continued (${continueN}/${MAX_CONTINUES}) with context update (${changed.length} changed file(s))`;
   }
 
   /** F2: execute one contract verification command in the task's cwd and
       capture exit code + output tail as an objective fact. */
-  private runVerifyCommand(cmd: string, cwd: string): Promise<{ cmd: string; exitCode: number; outputTail: string }> {
-    return new Promise((resolve) => {
-      exec(
-        cmd,
-        { cwd, timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true },
-        (error, stdout, stderr) => {
-          const exitCode = typeof (error as { code?: number } | null)?.code === "number"
-            ? (error as { code: number }).code
-            : error
-              ? 1
-              : 0;
+  /**
+   * REVIEW IA-001: verification commands run under the task's lifecycle —
+   * the task AbortSignal kills the whole process tree, output/heartbeats
+   * refresh liveness, and an abort rejects with AbortError so the task's
+   * guarded terminal-state handling decides the outcome (late results never
+   * overwrite it).
+   */
+  private runVerifyCommand(
+    cmd: string,
+    cwd: string,
+    signal?: AbortSignal,
+    onActivity?: () => void,
+  ): Promise<{ cmd: string; exitCode: number; outputTail: string }> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (signal?.aborted) {
+        const error = new Error("Aborted");
+        error.name = "AbortError";
+        rejectPromise(error);
+        return;
+      }
+      const child = spawn(cmd, { cwd, shell: true, windowsHide: true });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(heartbeat);
+        signal?.removeEventListener("abort", onAbort);
+        fn();
+      };
+      const kill = () => {
+        if (child.pid) {
+          void killProcessTree(child.pid, () => child.kill());
+        } else {
+          child.kill();
+        }
+      };
+      const onAbort = () => kill();
+      // Bound every command; a wedged verify must not outlive its welcome.
+      const timer = setTimeout(() => {
+        kill();
+      }, 120_000);
+      // Keep liveness quiet while the command shows signs of life (and a
+      // slow-but-bounded heartbeat so a silent-but-alive build isn't killed).
+      const heartbeat = setInterval(() => onActivity?.(), 5000);
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        stdout += String(chunk);
+        onActivity?.();
+      });
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        stderr += String(chunk);
+        onActivity?.();
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.on("error", (error) => {
+        finish(() =>
+          resolvePromise({ cmd, exitCode: 1, outputTail: `spawn failed: ${error.message}` }),
+        );
+      });
+      child.on("close", (code) => {
+        finish(() => {
+          if (signal?.aborted) {
+            const error = new Error("Aborted");
+            error.name = "AbortError";
+            rejectPromise(error);
+            return;
+          }
           const tail = `${stdout}${stderr ? `\n${stderr}` : ""}`.trim().slice(-1500);
-          resolve({ cmd, exitCode, outputTail: tail });
-        },
-      );
+          resolvePromise({ cmd, exitCode: code ?? 1, outputTail: tail });
+        });
+      });
     });
   }
 
@@ -708,10 +780,22 @@ export class TaskService {
       return `task #${id} is ${task.status}, not awaiting verification`;
     }
     if (verdict === "accept") {
-      this.setReportVerification(id, "accepted");
-      this.store.db
-        .query("UPDATE tasks SET status = 'accepted', updated_at = ?1 WHERE id = ?2")
-        .run(nowIso(), id);
+      // REVIEW IA-006: status transition + report verification commit or roll
+      // back together; the guard makes concurrent verdicts idempotent.
+      const acceptTx = this.store.db.transaction(() => {
+        const transitioned = this.store.db
+          .query("UPDATE tasks SET status = 'accepted', updated_at = ?1 WHERE id = ?2 AND status = 'pending_review'")
+          .run(nowIso(), id);
+        if (transitioned.changes === 0) {
+          throw new Error("status-changed");
+        }
+        this.setReportVerification(id, "accepted");
+      });
+      try {
+        acceptTx();
+      } catch {
+        return `task #${id} is no longer pending_review (status changed concurrently)`;
+      }
       return `task #${id} accepted`;
     }
     if (verdict === "continue") {
@@ -732,17 +816,28 @@ export class TaskService {
     const feedbackMessage = `REVIEW FEEDBACK (revision ${revision}/${MAX_REVISIONS}):\n${text}\n\nAddress this feedback and produce an updated result. You must still satisfy the original SYSTEM CONTRACT and ACCEPTANCE CRITERIA; report what changed and how each criterion is now met.`;
     // TR2: the superseded report is marked revised (excluded from injection);
     // the new run writes a fresh unreviewed report chunk.
-    this.setReportVerification(id, "revised");
-    this.store.addMessage({
-      sessionId: task.session_id,
-      topicId: task.topic_id,
-      role: "user",
-      content: feedbackMessage,
-      tokenEstimate: estimateTokens(feedbackMessage),
+    // REVIEW IA-006: all three writes commit or roll back together.
+    const reviseTx = this.store.db.transaction(() => {
+      const transitioned = this.store.db
+        .query("UPDATE tasks SET status = 'queued', revision_count = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending_review'")
+        .run(revision, nowIso(), id);
+      if (transitioned.changes === 0) {
+        throw new Error("status-changed");
+      }
+      this.setReportVerification(id, "revised");
+      this.store.addMessage({
+        sessionId: task.session_id,
+        topicId: task.topic_id,
+        role: "user",
+        content: feedbackMessage,
+        tokenEstimate: estimateTokens(feedbackMessage),
+      });
     });
-    this.store.db
-      .query("UPDATE tasks SET status = 'queued', revision_count = ?1, updated_at = ?2 WHERE id = ?3")
-      .run(revision, nowIso(), id);
+    try {
+      reviseTx();
+    } catch {
+      return `task #${id} is no longer pending_review (status changed concurrently)`;
+    }
     void this.runScheduler();
     return `task #${id} sent back for revision ${revision}/${MAX_REVISIONS}`;
   }
@@ -1146,9 +1241,18 @@ export class TaskService {
       try {
         const cmds = JSON.parse(task.verify_commands) as string[];
         for (const cmd of cmds.slice(0, 5)) {
-          verifyResults.push(await this.runVerifyCommand(cmd, taskCwd));
+          verifyResults.push(
+            await this.runVerifyCommand(cmd, taskCwd, this.running.get(task.id)?.signal, () =>
+              this.lastLive.set(task.id, Date.now()),
+            ),
+          );
         }
-      } catch {
+      } catch (error) {
+        if ((error as { name?: string }).name === "AbortError") {
+          // Task cancelled / liveness-killed during verification — propagate to
+          // the guarded terminal-state path instead of swallowing it here.
+          throw error;
+        }
         // malformed commands never break task completion
       }
     }
