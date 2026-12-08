@@ -1,7 +1,7 @@
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import type { AppContext } from "../app/context";
 import { maskApiKey } from "../auth/credentials";
@@ -18,6 +18,14 @@ import { CHATGPT_OAUTH_FLOW } from "../model/chatgpt";
 import { GOOGLE_OAUTH_FLOW } from "../model/gemini";
 import { getPresetModelSuggestions } from "../model/presets";
 import { fetchProviderQuota, type ProviderQuota } from "../model/quota";
+import {
+  assertDataDirPaths,
+  cancelPendingDataDirChange,
+  inspectDataDirState,
+  readPendingDataDirChange,
+  writePendingDataDirChange,
+  type DataDirChangeAction,
+} from "../storage/dataDirMigration";
 
 /** In-memory quota cache (5 min) shared by /api/quotas; fingerprinted by the
     active keys so switching keys invalidates it automatically. */
@@ -85,6 +93,27 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown> | nul
   }
 }
 
+function samePath(a: string, b: string): boolean {
+  const left = resolve(a);
+  const right = resolve(b);
+  return process.platform === "win32"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+async function dataDirPayload(ctx: AppContext): Promise<Record<string, unknown>> {
+  const pending = await readPendingDataDirChange(ctx.configPath);
+  return {
+    dataDir: ctx.dataDirAbs,
+    configuredDataDir: ctx.config.dataDir,
+    pending: pending ? { target: pending.target, action: pending.action } : null,
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function sessionSummaries(ctx: AppContext): Array<{
   id: string;
   name: string;
@@ -147,11 +176,18 @@ function topicSummary(ctx: AppContext, topicId: string): Record<string, unknown>
  * Pass 1 REST endpoints (PROTOCOL §2). Thin shells over ctx/store/services.
  * Returns null when the path is not an API route.
  */
+export interface RestActivity {
+  activeTurns: number;
+  runningTasks: number;
+  runningShells: number;
+}
+
 export async function handleRest(
   ctx: AppContext,
   hub: Hub,
   req: Request,
   url: URL,
+  getActivity?: () => RestActivity,
 ): Promise<Response | null> {
   const path = url.pathname;
   const method = req.method;
@@ -1110,6 +1146,83 @@ export async function handleRest(
     }
     if (path === "/api/config" && method === "GET") {
       return json(redactUnknown(ctx.config));
+    }
+    if (path === "/api/config/data-dir" && method === "GET") {
+      return json(await dataDirPayload(ctx));
+    }
+    if (path === "/api/config/data-dir/inspect" && method === "POST") {
+      const body = await readJsonBody(req);
+      const requested = typeof body?.target === "string" ? body.target.trim() : "";
+      if (!requested || !isAbsolute(requested)) {
+        return jsonError("target must be an absolute path", 400);
+      }
+      const target = resolve(requested);
+      const same = samePath(ctx.dataDirAbs, target);
+      try {
+        if (!same) assertDataDirPaths(ctx.dataDirAbs, target, ctx.configPath);
+        const sourceState = await inspectDataDirState(ctx.dataDirAbs);
+        const targetState = same
+          ? sourceState
+          : await inspectDataDirState(target);
+        return json({
+          target,
+          source: ctx.dataDirAbs,
+          sourceHasData: sourceState.hasData,
+          targetExists: targetState.exists,
+          targetHasData: targetState.hasData,
+          samePath: same,
+        });
+      } catch (error) {
+        return jsonError(errorMessage(error), 400);
+      }
+    }
+    if (path === "/api/config/data-dir" && method === "PUT") {
+      const body = await readJsonBody(req);
+      const requested = typeof body?.target === "string" ? body.target.trim() : "";
+      const action = body?.action;
+      if (!requested || !isAbsolute(requested)) {
+        return jsonError("target must be an absolute path", 400);
+      }
+      if (action !== "use-target" && action !== "migrate" && action !== "replace") {
+        return jsonError("action must be use-target, migrate, or replace", 400);
+      }
+      const target = resolve(requested);
+      if (samePath(ctx.dataDirAbs, target)) {
+        return jsonError("target is already the active data directory", 400);
+      }
+      const activity = getActivity?.();
+      if (activity && activity.activeTurns + activity.runningTasks + activity.runningShells > 0) {
+        return jsonError("Stop active turns, tasks, and shell commands before changing the data directory", 409);
+      }
+      try {
+        assertDataDirPaths(ctx.dataDirAbs, target, ctx.configPath);
+        const sourceState = await inspectDataDirState(ctx.dataDirAbs);
+        const targetState = await inspectDataDirState(target);
+        if ((action === "migrate" || action === "replace") && !sourceState.hasData) {
+          return jsonError("The current data directory has no data to migrate", 400);
+        }
+        if (action === "migrate" && targetState.hasData) {
+          return jsonError("Target is not empty; choose use-target or replace", 409);
+        }
+        const pending = await writePendingDataDirChange(ctx.configPath, {
+          source: ctx.dataDirAbs,
+          target,
+          action: action as DataDirChangeAction,
+        });
+        hub.broadcast({ type: "config.changed", keys: ["dataDir"] });
+        return json({
+          ok: true,
+          pending: { target: pending.target, action: pending.action },
+          restartRequired: true,
+        });
+      } catch (error) {
+        return jsonError(errorMessage(error), 400);
+      }
+    }
+    if (path === "/api/config/data-dir" && method === "DELETE") {
+      await cancelPendingDataDirChange(ctx.configPath);
+      hub.broadcast({ type: "config.changed", keys: ["dataDir"] });
+      return json({ ok: true, pending: null });
     }
     if (path === "/api/config/router" && method === "PUT") {
       const body = await readJsonBody(req);

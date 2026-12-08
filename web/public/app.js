@@ -167,6 +167,7 @@ const state = {
   subModelsResolved: [],
   keysData: null,
   configModels: null,
+  dataDir: null,     // GET /api/config/data-dir → {dataDir, configuredDataDir, pending}
   helloDone: false,
 };
 
@@ -723,12 +724,16 @@ async function wsCreate() {
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
 
-/* ---------------- directory picker (New workspace → Browse…) ---------------- */
-const dp = { path: '', parent: null, sep: '\\', dirs: [], selIndex: -1, loading: false };
+/* ---------------- directory picker (shared: New workspace → Browse…, Settings → Data directory) ---------------- */
+const dp = { path: '', parent: null, sep: '\\', dirs: [], selIndex: -1, loading: false, onPick: null };
 
-async function openDirPicker() {
+async function openDirPicker(opts = {}) {
+  // Default mode (workspace): picking a folder fills wsNewPath and creates the
+  // workspace. With opts.onPick the picker only reports the chosen path back —
+  // no workspace, no save (used by Settings → Data directory Browse…).
+  dp.onPick = typeof opts.onPick === 'function' ? opts.onPick : null;
   $('dirOverlay').classList.add('open');
-  const start = $('wsNewPath').value.trim();
+  const start = (opts.start !== undefined ? opts.start : $('wsNewPath').value).trim();
   if (start) {
     const ok = await loadDir(start, { silent: true });
     if (ok) return;
@@ -736,7 +741,7 @@ async function openDirPicker() {
   }
   loadDir(null);
 }
-function closeDirPicker() { $('dirOverlay').classList.remove('open'); }
+function closeDirPicker() { dp.onPick = null; $('dirOverlay').classList.remove('open'); }
 
 async function loadDir(path, opts = {}) {
   dp.loading = true;
@@ -808,10 +813,19 @@ function dpUp() {
 }
 function dpSelectCurrent() {
   if (!dp.path) return;
-  $('wsNewPath').value = dp.path;
+  const picked = dp.path;
+  if (dp.onPick) {
+    // callback mode (storage Browse…): just hand the path back, nothing else
+    const cb = dp.onPick;
+    dp.onPick = null;
+    closeDirPicker();
+    cb(picked);
+    return;
+  }
+  $('wsNewPath').value = picked;
   if (!$('wsNewTitle').value.trim()) {
-    const segs = dp.path.split(dp.sep).filter(Boolean);
-    $('wsNewTitle').value = segs.length ? segs[segs.length - 1].replace(/[\\/]+$/, '') : dp.path;
+    const segs = picked.split(dp.sep).filter(Boolean);
+    $('wsNewTitle').value = segs.length ? segs[segs.length - 1].replace(/[\\/]+$/, '') : picked;
   }
   closeDirPicker();
   // picking a folder IS the create action — no second "Create workspace" click
@@ -2663,6 +2677,7 @@ async function loadConfig() {
         : t('proxy.statusOff');
     }
   } catch { }
+  loadDataDir();
 }
 async function saveProxy() {
   const proxyURL = $('proxyUrlInput').value.trim();
@@ -2695,6 +2710,129 @@ async function testProxy() {
   }
 }
 
+/* ---------------- general: data directory ---------------- */
+/* Small purpose-built confirm overlay (three-way choices don't fit native
+   confirm). Resolves with the chosen button value, or null on any cancel
+   path (Cancel button, backdrop click, Escape). */
+let ddResolve = null;
+function ddConfirm({ title, body, buttons }) {
+  return new Promise((resolve) => {
+    ddResolve = resolve;
+    $('ddTitle').textContent = title;
+    $('ddBody').innerHTML = body;
+    $('ddFoot').innerHTML = buttons.map((b, i) =>
+      `<button class="ap-btn ${b.kind || ''}" data-dd="${i}">${esc(b.label)}</button>`).join('');
+    $('ddFoot').querySelectorAll('button').forEach((btn) =>
+      btn.addEventListener('click', () => ddFinish(buttons[Number(btn.dataset.dd)].value)));
+    $('ddOverlay').classList.add('open');
+  });
+}
+function ddFinish(value) {
+  $('ddOverlay').classList.remove('open');
+  const r = ddResolve;
+  ddResolve = null;
+  if (r) r(value ?? null);
+}
+
+async function loadDataDir() {
+  try {
+    const r = await api('/api/config/data-dir');
+    state.dataDir = r || null;
+    // don't clobber a path the user is actively typing
+    const input = $('dataDirInput');
+    if (input && document.activeElement !== input) input.value = r?.dataDir || '';
+    renderDataDirStatus();
+  } catch { }
+}
+function renderDataDirStatus() {
+  const r = state.dataDir;
+  const status = $('dataDirStatus');
+  const pend = $('dataDirPending');
+  if (!status) return;
+  if (!r) { status.textContent = ''; if (pend) pend.style.display = 'none'; return; }
+  status.innerHTML = esc(t('settings.dataDirCurrent', { path: r.dataDir || '—' }))
+    + (r.configuredDataDir ? '' : ` ${esc(t('settings.dataDirDefault'))}`);
+  if (!pend) return;
+  if (!r.pending) { pend.style.display = 'none'; pend.innerHTML = ''; return; }
+  const actKey = {
+    migrate: 'settings.dataDirActMigrate',
+    'use-target': 'settings.dataDirActUseTarget',
+    replace: 'settings.dataDirActReplace',
+  }[r.pending.action] || 'settings.dataDirActUseTarget';
+  const canRestart = !!(window.iaDesktop && typeof window.iaDesktop.restart === 'function');
+  pend.style.display = '';
+  pend.innerHTML = `${t('settings.dataDirPending', { path: esc(r.pending.target), action: esc(t(actKey)) })}
+    <div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap">
+      ${canRestart
+        ? `<button class="mini-btn primary" onclick="ddRestartNow()">${esc(t('settings.dataDirRestartNow'))}</button>`
+        : `<span>${esc(t('settings.dataDirManualRestart'))}</span>`}
+      <button class="mini-btn" onclick="ddCancelPending()">${esc(t('settings.dataDirCancelPending'))}</button>
+    </div>`;
+}
+async function saveDataDir() {
+  const target = $('dataDirInput').value.trim();
+  if (!target) { toast(t('settings.dataDirRequired'), 'warn'); return; }
+  let insp;
+  try {
+    insp = await api('/api/config/data-dir/inspect', { method: 'POST', body: { target } });
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); return; }
+  if (insp.samePath) {
+    toast(t(state.dataDir?.pending ? 'settings.dataDirPendingExists' : 'settings.dataDirSame'), 'warn');
+    return;
+  }
+  let action;
+  if (!insp.targetHasData) {
+    if (insp.sourceHasData) {
+      const choice = await ddConfirm({
+        title: t('dd.migrateTitle'),
+        body: t('dd.migrateBody', { target: esc(insp.target), source: esc(insp.source) }),
+        buttons: [
+          { label: t('dd.migrateYes'), value: 'migrate', kind: 'yes' },
+          { label: t('dd.migrateNo'), value: 'use-target' },
+          { label: t('dd.cancel'), value: null },
+        ],
+      });
+      if (!choice) return;
+      action = choice;
+    } else {
+      action = 'use-target'; // source is empty too — nothing to migrate
+    }
+  } else {
+    const choice = await ddConfirm({
+      title: t('dd.replaceTitle'),
+      body: t('dd.replaceBody', { target: esc(insp.target), source: esc(insp.source) }),
+      buttons: [
+        { label: t('dd.useExisting'), value: 'use-target' },
+        { label: t('dd.replace'), value: 'replace', kind: 'yes' },
+        { label: t('dd.cancel'), value: null },
+      ],
+    });
+    if (!choice) return;
+    action = choice;
+  }
+  try {
+    const r = await api('/api/config/data-dir', { method: 'PUT', body: { target, action } });
+    state.dataDir = { ...(state.dataDir || {}), pending: r.pending || { target, action } };
+    renderDataDirStatus();
+    toast(t('settings.dataDirScheduled'), 'warn');
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+async function ddRestartNow() {
+  if (!window.iaDesktop || typeof window.iaDesktop.restart !== 'function') return;
+  if (!confirm(t('settings.dataDirRestartConfirm'))) return; // never auto-restart
+  try { await window.iaDesktop.restart(); }
+  catch (e) { toast(t('app.restFailed', { msg: esc(e.message || String(e)) }), 'error'); }
+}
+async function ddCancelPending() {
+  try {
+    await api('/api/config/data-dir', { method: 'DELETE' });
+    toast(t('settings.dataDirCancelled'));
+    loadDataDir();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.ddRestartNow = ddRestartNow;
+window.ddCancelPending = ddCancelPending;
+
 /* config.changed broadcast */
 function onConfigChanged(keys) {
   for (const k of keys) {
@@ -2704,6 +2842,7 @@ function onConfigChanged(keys) {
     if (k === 'tasksModels') loadSubModels();
     if (k === 'catalog') loadCatalog();
     if (k === 'search') loadConfig();
+    if (k === 'dataDir') loadDataDir();
   }
 }
 
@@ -3156,6 +3295,12 @@ function bind() {
     } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
   });
   $('proxyTestBtn')?.addEventListener('click', testProxy);
+  $('dataDirBrowseBtn')?.addEventListener('click', () => openDirPicker({
+    start: $('dataDirInput').value.trim(),
+    onPick: (p) => { $('dataDirInput').value = p; }, // fill only — no auto-save
+  }));
+  $('dataDirSaveBtn')?.addEventListener('click', saveDataDir);
+  $('ddOverlay')?.addEventListener('click', (e) => { if (e.target === $('ddOverlay')) ddFinish(null); });
   document.querySelectorAll('#langSeg button').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));
   document.querySelectorAll('.overlay').forEach((o) => o.addEventListener('click', (e) => {
     if (e.target === o) { o.classList.remove('open'); document.querySelectorAll('.msel-pop').forEach((p) => p.classList.remove('open')); }
@@ -3173,6 +3318,7 @@ function bind() {
     if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); $('modelOverlay').classList.contains('open') ? closeModelPicker() : openModelPicker(); }
     if (e.key === 'Escape') {
       closePalette(); closeModelPicker(); closeSettings(); closeWsPop(); closeDirPicker();
+      ddFinish(null);
       $('routeFixPop').classList.remove('open');
       $('keySelPop').classList.remove('open');
     }
@@ -3191,6 +3337,7 @@ window.onLangChange = () => {
   if (state.modelsData) { renderModelPicker($('modelInput').value || ''); renderMselBtn('main'); renderMselBtn('aux'); }
   if (curTopicId() && state.msgCache[curTopicId()]) renderHistory(curTopicId());
   if (state.currentTodos) renderTodos(state.currentTodos);
+  renderDataDirStatus();
   loadTasks(); loadKb(); loadRules();
   applyI18n($('settingsOverlay'));
   if (!boot.done) bootSetStatus(state.helloDone ? t('boot.loadingSessions') : t('boot.connectingService'));
