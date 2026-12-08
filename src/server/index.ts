@@ -294,9 +294,9 @@ async function main(): Promise<void> {
           });
         }
         if (url.pathname === "/api/shutdown" && req.method === "POST") {
-          queueMicrotask(() => {
+          setTimeout(() => {
             void shutdown();
-          });
+          }, 0);
           return json({ ok: true });
         }
       }
@@ -331,7 +331,7 @@ async function main(): Promise<void> {
       },
     },
   });
-  listeningPort = server.port;
+  listeningPort = server.port!;
 
   const launchUrl = `http://127.0.0.1:${listeningPort}/?token=${authToken}`;
   // The token itself is never printed: console output ends up in screenshots and
