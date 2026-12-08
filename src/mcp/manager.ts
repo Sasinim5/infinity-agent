@@ -233,6 +233,7 @@ export class McpManager {
     tool: string;
     description: string;
     inputSchema: Record<string, unknown>;
+    readOnlyHint: boolean;
   }> {
     const out: Array<{
       namespacedName: string;
@@ -240,6 +241,7 @@ export class McpManager {
       tool: string;
       description: string;
       inputSchema: Record<string, unknown>;
+      readOnlyHint: boolean;
     }> = [];
     for (const entry of this.servers.values()) {
       if (entry.state.status !== "connected") {
@@ -252,6 +254,7 @@ export class McpManager {
           tool: tool.name,
           description: `[MCP:${entry.config.name}] ${tool.description ?? tool.name}`,
           inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+          readOnlyHint: tool.annotations?.readOnlyHint === true,
         });
       }
     }

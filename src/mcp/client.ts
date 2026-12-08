@@ -15,6 +15,9 @@ export interface McpToolInfo {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  /** MCP tool annotations (readOnlyHint etc.) — used to skip write-gating
+      for tools the server declares read-only (REVIEW IA-003). */
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
 }
 
 /** Cap MCP-returned images: per-image base64 payload, count, and total budget. */
@@ -473,13 +476,13 @@ export class McpClient {
   async listTools(timeoutMs: number): Promise<McpToolInfo[]> {
     const transport = await this.ensureInitialized(timeoutMs);
     const result = (await transport.request("tools/list", {}, timeoutMs)) as
-      | { tools?: Array<{ name?: string; description?: string; inputSchema?: Record<string, unknown> }> }
+      | { tools?: Array<{ name?: string; description?: string; inputSchema?: Record<string, unknown>; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }> }
       | undefined;
     return (result?.tools ?? [])
-      .filter((t): t is { name: string; description?: string; inputSchema?: Record<string, unknown> } =>
+      .filter((t): t is { name: string; description?: string; inputSchema?: Record<string, unknown>; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } } =>
         typeof t.name === "string" && t.name.length > 0,
       )
-      .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
+      .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, annotations: t.annotations }));
   }
 
   async callTool(

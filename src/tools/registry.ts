@@ -147,23 +147,43 @@ const MCP_PATH_ARG_KEYS = new Set([
 ]);
 
 /** Best-effort extraction of path-like argument values from an MCP tool call
-    (for task file-claim gating; URLs and non-strings are skipped). */
+    (for task file-claim gating). Walks nested objects and arrays at any depth
+    (REVIEW IA-003); URLs and non-strings are skipped. */
 function extractMcpPathArgs(args: JsonRecord): string[] {
   const out: string[] = [];
-  for (const [key, value] of Object.entries(args)) {
-    if (!MCP_PATH_ARG_KEYS.has(key.toLowerCase())) {
-      continue;
+  const visit = (value: unknown, keyHint: string | null): void => {
+    if (typeof value === "string") {
+      if (keyHint && MCP_PATH_ARG_KEYS.has(keyHint.toLowerCase())) {
+        const trimmed = value.trim();
+        if (trimmed && (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || trimmed.toLowerCase().startsWith("file://"))) {
+          out.push(trimmed.replace(/^file:\/\//i, ""));
+        }
+      }
+      return;
     }
-    if (typeof value !== "string" || !value.trim()) {
-      continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item, keyHint);
+      }
+      return;
     }
-    const trimmed = value.trim();
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !trimmed.toLowerCase().startsWith("file://")) {
-      continue; // http(s) URL, not a local path
+    if (value && typeof value === "object") {
+      for (const [key, child] of Object.entries(value as JsonRecord)) {
+        visit(child, key);
+      }
     }
-    out.push(trimmed.replace(/^file:\/\//i, ""));
-  }
+  };
+  visit(args, null);
   return out;
+}
+
+/** Read a file's current content for pre-write snapshots; null when absent. */
+async function readFileIfExists(absolutePath: string): Promise<string | null> {
+  try {
+    return await readFile(absolutePath, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 function isObject(value: unknown): value is JsonRecord {
@@ -329,6 +349,7 @@ export class ToolRegistry {
   private readonly autoApproveAllFn?: () => boolean;
   private readonly autoApproveMcp: boolean;
   private readonly mcpToolNames = new Set<string>();
+  private readonly mcpReadOnlyTools = new Set<string>();
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
   private readonly writeGate?: (absolutePath: string) => void;
   private readonly supportsVision: () => boolean;
@@ -412,11 +433,17 @@ export class ToolRegistry {
       if (!wanted.has(name)) {
         this.tools.delete(name);
         this.mcpToolNames.delete(name);
+        this.mcpReadOnlyTools.delete(name);
       }
     }
     for (const def of defs) {
       if (this.mcpToolNames.has(def.namespacedName)) {
         continue;
+      }
+      if (def.readOnlyHint) {
+        this.mcpReadOnlyTools.add(def.namespacedName);
+      } else {
+        this.mcpReadOnlyTools.delete(def.namespacedName);
       }
       this.register({
         schema: {
@@ -433,11 +460,15 @@ export class ToolRegistry {
           if (!target) {
             throw new Error(`MCP tool unavailable: ${def.namespacedName}`);
           }
-          // Task-level file claims apply to MCP writes too (REVIEW F-05):
-          // gate any path-like argument that resolves into the workspace.
-          if (this.writeGate) {
+          // Task-level file claims + pre-write snapshots apply to MCP writes
+          // (REVIEW F-05/IA-003/IA-005). Tools the server declares read-only
+          // skip both; everything else is gated on recursively-extracted
+          // path-like args and snapshotted before the call.
+          if (this.writeGate && !this.mcpReadOnlyTools.has(def.namespacedName)) {
             for (const candidate of extractMcpPathArgs(args)) {
-              this.writeGate(resolve(this.cwd, candidate));
+              const abs = resolve(this.cwd, candidate);
+              this.writeGate(abs);
+              await this.captureSnapshotIfNeeded(abs, await readFileIfExists(abs));
             }
           }
           return manager.callTool(target, args, ctx?.signal);
