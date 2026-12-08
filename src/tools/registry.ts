@@ -1103,8 +1103,8 @@ export class ToolRegistry {
           name: "shell",
           description:
             process.platform === "win32"
-              ? "Run a shell command in the session cwd (Windows: PowerShell; macOS/Linux: bash)"
-              : "Run a shell command in the session cwd (macOS/Linux: bash; Windows: PowerShell)",
+              ? "Run a shell command in the session cwd. Shell: Windows PowerShell (use PowerShell syntax)."
+              : "Run a shell command in the session cwd. Shell: bash (use POSIX shell syntax).",
           parameters: {
             type: "object",
             properties: {
@@ -1811,15 +1811,12 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
 
   /** Kill a shell's whole process tree (Windows: taskkill owns the kill so
       children aren't orphaned; POSIX: kill the detached process group). */
-  private killShellTree(child: ReturnType<typeof spawn>, isWin: boolean): void {
+  private killShellTree(child: ReturnType<typeof spawn>): void {
     if (!child.pid) {
       child.kill("SIGKILL");
       return;
     }
-    void killProcessTree(child.pid);
-    if (isWin) {
-      child.unref();
-    }
+    void killProcessTree(child.pid, () => child.kill());
   }
 
   static async killLiveShellTrees(): Promise<void> {
@@ -1847,6 +1844,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       cwd,
       env: buildShellEnv(),
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
       // Own process group so a timeout can kill the whole tree (POSIX).
       ...(isWin ? {} : { detached: true }),
     });
@@ -1867,14 +1865,14 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     let aborted = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      this.killShellTree(child, isWin);
+      this.killShellTree(child);
     }, timeoutMs);
     // Abort propagation: stop/cancel (turn abort, task cancel, liveness
     // dead-detection) kills the in-flight process tree immediately instead of
     // waiting for the next loop step boundary.
     const onAbort = () => {
       aborted = true;
-      this.killShellTree(child, isWin);
+      this.killShellTree(child);
     };
     if (signal?.aborted) {
       onAbort();

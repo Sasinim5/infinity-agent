@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -10,9 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
@@ -42,16 +44,24 @@ struct JobGuard(HANDLE);
 impl Drop for JobGuard {
     fn drop(&mut self) {
         unsafe {
-            if self.0 != 0 {
+            if !self.0.is_null() {
                 CloseHandle(self.0);
             }
         }
     }
 }
 
+#[cfg(windows)]
+// HANDLE is only stored for lifetime management and closed in Drop.
+unsafe impl Send for JobGuard {}
+#[cfg(windows)]
+// HANDLE is only stored for lifetime management and closed in Drop.
+unsafe impl Sync for JobGuard {}
+
 #[derive(Default)]
 struct AppState {
     runtime: Mutex<ServerRuntime>,
+    child: Mutex<Option<CommandChild>>,
     #[cfg(windows)]
     job: Mutex<Option<JobGuard>>,
 }
@@ -101,7 +111,15 @@ fn read_http_json(
     method: &str,
     token: &str,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
     let body = "";
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n{body}",
@@ -160,6 +178,7 @@ fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
+            .creation_flags(0x08000000)
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .status();
         return;
@@ -181,7 +200,7 @@ fn kill_pid(pid: u32) {
 fn create_job_object_for_pid(pid: u32) -> Option<JobGuard> {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job == 0 {
+        if job.is_null() {
             return None;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -197,7 +216,7 @@ fn create_job_object_for_pid(pid: u32) -> Option<JobGuard> {
             return None;
         }
         let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-        if process == 0 {
+        if process.is_null() {
             CloseHandle(job);
             return None;
         }
@@ -242,6 +261,10 @@ fn setup_sidecar(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
         runtime.pid = Some(child_pid);
         runtime.terminated = false;
         runtime.ready = false;
+    }
+    {
+        let mut slot = state.child.lock().expect("lock child");
+        *slot = Some(child);
     }
 
     #[cfg(windows)]
@@ -313,21 +336,14 @@ fn setup_sidecar(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
     let app_for_timeout = app_handle.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(30));
-        let (ready, terminated, pid, path) = {
+        let (ready, terminated, path) = {
             let runtime = state_for_timeout.runtime.lock().expect("lock runtime");
-            (
-                runtime.ready,
-                runtime.terminated,
-                runtime.pid,
-                runtime.log_path.clone(),
-            )
+            (runtime.ready, runtime.terminated, runtime.log_path.clone())
         };
         if ready || terminated {
             return;
         }
-        if let Some(pid) = pid {
-            kill_pid(pid);
-        }
+        force_kill_sidecar(&state_for_timeout);
         let tail = path
             .as_ref()
             .map(|p| tail_log(p, 40))
@@ -341,25 +357,18 @@ fn setup_sidecar(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
     Ok(())
 }
 
-async fn close_with_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
-    let (ready, port, token, pid) = {
+fn close_with_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
+    let (ready, port, token) = {
         let mut runtime = state.runtime.lock().expect("lock runtime");
         if runtime.closing {
             return;
         }
         runtime.closing = true;
-        (
-            runtime.ready,
-            runtime.port,
-            runtime.token.clone(),
-            runtime.pid,
-        )
+        (runtime.ready, runtime.port, runtime.token.clone())
     };
 
     if !ready {
-        if let Some(pid) = pid {
-            kill_pid(pid);
-        }
+        force_kill_sidecar(&state);
         app.exit(0);
         return;
     }
@@ -367,9 +376,7 @@ async fn close_with_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
     let port = match port {
         Some(v) => v,
         None => {
-            if let Some(pid) = pid {
-                kill_pid(pid);
-            }
+            force_kill_sidecar(&state);
             app.exit(0);
             return;
         }
@@ -377,9 +384,7 @@ async fn close_with_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
     let token = match token {
         Some(v) => v,
         None => {
-            if let Some(pid) = pid {
-                kill_pid(pid);
-            }
+            force_kill_sidecar(&state);
             app.exit(0);
             return;
         }
@@ -422,9 +427,7 @@ async fn close_with_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
         runtime.terminated
     };
     if !terminated {
-        if let Some(pid) = pid {
-            kill_pid(pid);
-        }
+        force_kill_sidecar(&state);
     }
 
     app.exit(0);
@@ -438,8 +441,8 @@ fn install_close_guard(app: &tauri::App, state: Arc<AppState>) {
                 api.prevent_close();
                 let app_handle_clone = app_handle.clone();
                 let state_clone = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    close_with_shutdown(app_handle_clone, state_clone).await;
+                thread::spawn(move || {
+                    close_with_shutdown(app_handle_clone, state_clone);
                 });
             }
         });
@@ -451,6 +454,18 @@ fn force_kill_sidecar(state: &Arc<AppState>) {
         let runtime = state.runtime.lock().expect("lock runtime");
         runtime.pid
     };
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        kill_pid(pid);
+    }
+    let child = {
+        let mut child_slot = state.child.lock().expect("lock child");
+        child_slot.take()
+    };
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
+    #[cfg(not(windows))]
     if let Some(pid) = pid {
         kill_pid(pid);
     }
