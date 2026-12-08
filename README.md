@@ -3,12 +3,12 @@
 > [!WARNING]
 > **Early testing stage — run at your own risk.** This is a personal project under active testing, not a hardened release:
 >
-> - The local server (127.0.0.1 only) is gated by a **random auth token** (Jupyter-style): the launcher opens your browser with it, and WS/API calls without it are rejected — malicious web pages can't read the token file, so they can't connect. The token lives in `data/server-token`; delete it to rotate.
+> - The local server (127.0.0.1 only) is gated by a **random auth token** (Jupyter-style): the launcher opens your browser with it, and WS/API calls without it are rejected — malicious web pages can't read the token file, so they can't connect. The token lives in `server-token` inside the configured data directory; delete it to rotate.
 > - Write/shell/MCP tools **ask for approval by default** (read-only tools stay auto-approved). If you enable "Auto-approve all tools" in **Settings → General**, the agent can run shell commands and edit files without prompting — your choice, your risk.
-> - Expect breaking changes. Your data (memory DB, keys, config) stays local — back up `./data/` and `~/.infinity-agent/` before upgrades.
+> - Expect breaking changes. Your data (memory DB, keys, config) stays local — back up your configured data directory and `~/.infinity-agent/` before upgrades.
 > - All local data is stored **unencrypted at rest** (plaintext SQLite + plaintext keys file, protected only by OS file permissions). If device theft is in your threat model, enable full-disk encryption (BitLocker / FileVault / LUKS) — the agent needs nothing from you either way.
 
-A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everything, grows its own knowledge base, and delegates work to verifiable sub-agents** — with a full Web UI and a CLI sharing the same core.
+A self-hosted, single-user AI agent (TypeScript + Bun) that **remembers everything, grows its own knowledge base, and delegates work to verifiable sub-agents** — with an Electron desktop app, a full Web UI, and a CLI sharing the same core.
 
 Most agents forget between sessions and only know what the model was trained on. Infinity Agent is built around three program-driven mechanisms (no reliance on model self-discipline):
 
@@ -19,6 +19,7 @@ Most agents forget between sessions and only know what the model was trained on.
 
 ## Highlights
 
+- **Desktop and configurable local storage** — the Electron app starts/stops its own sidecar, includes a built-in browser for the user and agent, and remembers window state. In **Settings → General → Data directory**, choose another drive or folder for the SQLite database, memory, cache, logs, and server token; existing data can be copied safely during restart, with the source retained and non-empty targets backed up before replacement.
 - **Multi-workspace sessions** — each workspace (directory) has isolated topics/tools, and conversation memory is **isolated per workspace by default** (opt-in cross-workspace sharing in Settings → General; user-scope facts stay global). Concurrent turns across workspaces **and across topics within a workspace** (per-turn tool registries, per-topic locks); a per-session queue keeps the composer usable while any turn runs.
 - **Self-growing KB** — `web_search`/`web_fetch` auto-seed domains & outlines (no manual seeding, no router required); heat-based background expansion; freshness re-verification on hit; `kb_expand` for on-demand deepening; capacity-based shrinking.
 - **Task system** — contract-based dispatch (SYSTEM CONTRACT / EXECUTION PLAN / ACCEPTANCE CRITERIA), live tool+stream progress in the browser, auto verify → revise → re-run loop, results written back to memory. Sub-agents draw from a **model fleet you configure** (or auto-derived fast models) with **self-learning capability labels** — each model is researched once via web search, and the main agent picks the right model per task.
@@ -32,19 +33,26 @@ Most agents forget between sessions and only know what the model was trained on.
 
 ## Quickstart
 
-**For users (Windows)** — the only prerequisite is [Bun](https://bun.sh):
+**Desktop app (packaged)** — no Bun or Node.js installation is required to run it:
+
+- Windows installer: `Infinity Agent Setup <version>.exe`.
+- Windows portable: `Infinity Agent <version>.exe` — copy this single EXE to another folder or Windows x64 PC and run it directly; no installer or adjacent `resources` folder is needed. Data is still stored in the configured data directory, not automatically next to the EXE.
+- macOS: use the generated DMG or ZIP.
+- The desktop app starts its bundled server automatically and cleans up server, shell, and MCP child processes on exit. See [`desktop/README.md`](desktop/README.md) for build commands.
+
+**Web UI (Windows)** — the only prerequisite is [Bun](https://bun.sh):
 
 ```
 web.bat
 ```
 
-**For users (macOS / Linux)**:
+**Web UI (macOS / Linux)**:
 
 ```bash
 ./web.sh        # or: bash web.sh
 ```
 
-Both launchers auto-create `config.json` from the example, free the port, start the server and open the browser at `http://127.0.0.1:8788`. Then in the UI: **Settings → Providers & API Keys** → paste an API key (or use *Login with GitHub / ChatGPT / Google*) → pick a model in the top bar → chat. No CLI, no manual config editing, no `bun install` (zero runtime dependencies). The system proxy is auto-detected on Windows (registry), macOS (`scutil`) and via `http(s)_proxy` env vars.
+Both Web launchers auto-create `config.json` from the example, free the port, start the server and open the browser at `http://127.0.0.1:8788`. Then in the UI: **Settings → Providers & API Keys** → paste an API key (or use *Login with GitHub / ChatGPT / Google*) → pick a model in the top bar → chat. No CLI, no manual config editing, no `bun install` (zero runtime dependencies). The system proxy is auto-detected on Windows (registry), macOS (`scutil`) and via `http(s)_proxy` env vars.
 
 **For developers**:
 
@@ -57,7 +65,7 @@ bun run web                          # Web UI → http://127.0.0.1:8788
 
 - Windows: `setup.bat` (install + typecheck + launch) or `start.bat` / `web.bat`.
 - Keys: paste in Settings (or OAuth login), set a provider env var, or `/login <provider>`; stored in `%USERPROFILE%\.infinity-agent\auth.json` and masked in every UI.
-- Requires [Bun](https://bun.sh). Data lives in `./data/` (SQLite + JSONL logs) — delete it for a clean slate.
+- Requires [Bun](https://bun.sh) for source/CLI/Web development. The default data directory is `./data/` (SQLite + JSONL logs) relative to the app configuration directory; desktop defaults to its Electron `userData` directory. Change the location in **Settings → General → Data directory**; delete the active directory only if you intentionally want a clean slate.
 - Web UI highlights: parallel turns across topics (plus a per-session queue when busy), live-refreshing memory/KB/todos/tasks panels (memory includes recent chunks), tool cards with full-args approval, model picker, **global subscription switcher** (key pill next to the model pill), persistent connection + MCP status pills in the top bar, Settings with providers/models/**network proxy (with test)**, Cmd/Ctrl+K palette, English/中文 UI. The sidebar lists your topics; system/task topics live in a collapsible group at the bottom.
 
 ## How it works
@@ -75,11 +83,30 @@ you ──► Session (workspace: cwd/rules/tools) ──► Agent loop (any pro
 
 ## Status
 
-Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Roadmap: a **desktop client for macOS + Windows** wrapping the same server/UI, and a **skills system** — user-defined or installable skill packages with program-driven task matching and forced activation (mirroring MCP-first enforcement: matched skill must be used; generic fallback only when the skill is unavailable).
+Early but battle-tested by its author daily (CLI + Web). Windows-first development; macOS/Linux should work but are less exercised. The Electron desktop client for Windows and macOS is implemented and shares the same server/UI; Windows NSIS and portable builds can be produced locally, CI currently packages Windows NSIS and macOS artifacts, and macOS signing/notarization still needs release-machine validation. Auto-routing is implemented but **off by default** (manual topics + shared memory won the routing prototype validation). Roadmap: a **skills system** — user-defined or installable skill packages with program-driven task matching and forced activation (mirroring MCP-first enforcement: matched skill must be used; generic fallback only when the skill is unavailable).
 
 ---
 
 ## Reference
+
+### Data directory
+
+The active data directory contains `agent.db`, runtime state, model caches, JSONL logs, and `server-token`. Configure it in **Settings → General → Data directory** with either the folder picker or an absolute path.
+
+- **Defaults:** CLI/Web uses `./data` under the startup/configuration directory. Desktop uses `data` under Electron `userData` (`%APPDATA%\Infinity Agent` on Windows; `~/Library/Application Support/Infinity Agent` on macOS). `IA_HOME` overrides the configuration base directory; an absolute `dataDir` always takes precedence.
+- **Empty target:** when the current directory contains data, choose whether to copy it to the new location or start fresh without copying.
+- **Non-empty target:** choose **use target data**, **back up target and copy current data**, or **cancel**. Backups are created beside the target as `<name>.backup-<timestamp>-<id>`. SQLite databases are **not merged automatically**.
+- **Restart boundary:** a change is staged in `data-dir-migration.json` and applied on the next startup before SQLite is opened. Desktop offers **Restart now**; Web/CLI requires a manual restart. Active turns, background tasks, and shell commands must be stopped before staging a change.
+- **No destructive move:** the source directory is always retained. If migration cannot complete safely, the existing configuration remains authoritative.
+- **Unaffected files:** `config.json`, `~/.infinity-agent/auth.json`, Electron window state, and desktop `server.log` stay in their original locations. A portable EXE does not implicitly store data beside itself.
+
+The equivalent config key is `dataDir`; relative paths resolve against the configuration base directory:
+
+```json
+{
+  "dataDir": "D:\\InfinityAgentData"
+}
+```
 
 ### Embeddings backend
 - Default backend is `lexical` (no extra package, offline-friendly).
@@ -172,6 +199,7 @@ Early but battle-tested by its author daily (CLI + Web). Windows-first developme
 - Tools: `read_file`, `list_dir`, `glob`, `grep`, `edit_file`, `write_file`, `shell`, `memory_search`, `memory_save`, `memory_forget`, `todo_read`, `todo_write`, `web_search`, `web_fetch`, `kb_*`, `spawn_task`, `task_verify`, `send_to`, `model_note_save`, plus dynamic `mcp__<server>__<tool>` for every connected MCP server.
 
 ### Key config
+- `dataDir` — local database/cache/log/token directory; configure it in Settings → General, including optional migration during restart.
 - `providers` + `models.main` / `models.aux` — provider-agnostic models.
 - `search.*` — backend, fallback, proxy (`proxyURL`, `proxyAutoDetect`), pre-retrieval, timeouts.
 - `kb.*` — `injectTokenBudget`, `injectMinScoreRatio`, `autoBuild` (proactive domain building).
@@ -193,4 +221,4 @@ See `config.providers.example.json` for provider preset examples.
 
 ### Notes
 - Missing provider API key: app still starts and suggests `/login <provider>`; message sends fail gracefully.
-- Logs: `data/logs/YYYY-MM-DD.jsonl`; DB: `data/agent.db`.
+- Logs: `<dataDir>/logs/YYYY-MM-DD.jsonl`; DB: `<dataDir>/agent.db`. The current absolute data directory is shown in **Settings → General → Data directory**.
