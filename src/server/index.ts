@@ -185,6 +185,26 @@ async function main(): Promise<void> {
     }
   };
 
+  // REVIEW F-04: restart recovery (inside createAppContext) marks zombie tasks
+  // pending_review BEFORE the onTaskEvent handler above exists, so their
+  // auto-verification never fires. Sweep this boot's recoveries now.
+  if (ctx.config.tasks.autoVerify) {
+    for (const recovered of ctx.taskService.consumeRecoveredPendingReview()) {
+      const verifyText = ctx.taskService.batchVerificationText({
+        taskId: recovered.id,
+        sessionId: recovered.sessionId,
+      });
+      if (!verifyText) {
+        continue;
+      }
+      const doneTask = ctx.taskService.getTask(recovered.id, recovered.sessionId);
+      const parentTopicId = doneTask?.parent_topic_id ?? null;
+      if (parentTopicId) {
+        void tryAutoTaskVerifyTurn(ctx, hub, approvals, recovered.sessionId, parentTopicId, verifyText);
+      }
+    }
+  }
+
   // Live task progress (tool calls + streaming text) -> task.* broadcasts.
   ctx.taskService.onTaskLive = (event) => {
     const base = { sessionId: event.sessionId, taskId: event.taskId, topicId: event.topicId };

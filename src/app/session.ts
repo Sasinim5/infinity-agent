@@ -5,6 +5,7 @@ import type { ImageContent, Usage } from "../model/port";
 import type { ArbitrationVerdict } from "../memory/service";
 import type { SessionRow, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
+import { createHash } from "node:crypto";
 import { redactSecrets } from "../util/redact";
 import { endsWithQuestion, extractFirstJsonObject, normalizeText } from "../util/text";
 import { formatStatusLine } from "../cli/status";
@@ -118,12 +119,40 @@ export class SessionRuntime {
   /** Abort controllers of parallel (explicit-topic) turns, keyed by topicId. */
   private readonly parallelAborts = new Map<string, AbortController>();
   /** 2B.3: conflicts the main agent flagged in its answer, awaiting the user's
-      reply (per topic). In-memory only — a restart simply re-surfaces the
-      conflict on the next flagged answer. */
-  private readonly pendingArbitration = new Map<
-    string,
-    { factIds: number[]; markerText: string; rounds: number }
-  >();
+      reply (per topic). Persisted in pending_arbitrations (REVIEW F-10) so a
+      restart keeps the arbitration linkage; loaded lazily per topic. */
+  private getPendingArbitration(
+    topicId: string,
+  ): { factIds: number[]; markerText: string; rounds: number } | null {
+    const row = this.ctx.store.db
+      .query("SELECT fact_ids, marker_text, rounds FROM pending_arbitrations WHERE topic_id = ?1")
+      .get(topicId) as { fact_ids: string; marker_text: string; rounds: number } | null;
+    if (!row) {
+      return null;
+    }
+    try {
+      const factIds = JSON.parse(row.fact_ids) as number[];
+      return { factIds, markerText: row.marker_text, rounds: row.rounds };
+    } catch {
+      return null;
+    }
+  }
+
+  private setPendingArbitration(
+    topicId: string,
+    value: { factIds: number[]; markerText: string; rounds: number },
+  ): void {
+    this.ctx.store.db
+      .query(
+        "INSERT INTO pending_arbitrations (topic_id, fact_ids, marker_text, rounds, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) " +
+          "ON CONFLICT(topic_id) DO UPDATE SET fact_ids = ?2, marker_text = ?3, rounds = ?4, updated_at = ?5",
+      )
+      .run(topicId, JSON.stringify(value.factIds), value.markerText, value.rounds, new Date().toISOString());
+  }
+
+  private deletePendingArbitration(topicId: string): void {
+    this.ctx.store.db.query("DELETE FROM pending_arbitrations WHERE topic_id = ?1").run(topicId);
+  }
 
   private constructor(
     private readonly ctx: AppContext,
@@ -381,15 +410,20 @@ export class SessionRuntime {
         ? [Number(batchKey)]
         : [];
     const quotes: string[] = [];
+    // REVIEW F-02: quotes are the FULL original messages (no whitespace
+    // normalization, no truncation) with id + content hash for auditability.
     for (const id of ids.slice(0, 6)) {
       const msg = store.db
         .query("SELECT role, content, created_at FROM messages WHERE id = ?1 AND session_id = ?2")
         .get(id, sessionId) as { role: string; content: string; created_at: string } | null;
       if (msg && msg.role === "user" && !msg.content.startsWith("[System")) {
         const day = msg.created_at.slice(0, 10);
-        const text = msg.content.replace(/\s+/g, " ").trim().slice(0, 500);
-        quotes.push(`- [${day}] "${text}"`);
+        const hash = createHash("sha256").update(msg.content).digest("hex").slice(0, 12);
+        quotes.push(`- [${day}] (message #${id}, sha256:${hash})\n"""\n${msg.content}\n"""`);
       }
+    }
+    if (ids.length > 6) {
+      quotes.push(`- [note] ${ids.length - 6} further referenced user message(s) not inlined (ids: ${ids.slice(6).join(", ")}) — read them from the messages table if needed.`);
     }
     let decisions: string[] = [];
     try {
@@ -432,14 +466,14 @@ export class SessionRuntime {
     userReply: string,
     events: TurnEvents,
   ): Promise<void> {
-    const pending = this.pendingArbitration.get(topicId);
+    const pending = this.getPendingArbitration(topicId);
     if (!pending) {
       return;
     }
     const { memoryService, logger } = this.ctx;
     const entries = memoryService.getConflictedFacts(pending.factIds);
     if (entries.length === 0) {
-      this.pendingArbitration.delete(topicId);
+      this.deletePendingArbitration(topicId);
       return;
     }
     const proposals = memoryService.findRelatedProposals(
@@ -501,9 +535,9 @@ export class SessionRuntime {
       events.onNotice(line);
     }
     if (applied.remainingFactIds.length === 0 || pending.rounds + 1 >= 2) {
-      this.pendingArbitration.delete(topicId);
+      this.deletePendingArbitration(topicId);
     } else {
-      this.pendingArbitration.set(topicId, {
+      this.setPendingArbitration(topicId, {
         factIds: applied.remainingFactIds,
         markerText: pending.markerText,
         rounds: pending.rounds + 1,
@@ -793,7 +827,7 @@ export class SessionRuntime {
       // 2B.3 trigger: a conflict flagged in an earlier turn of this topic is
       // answered by THIS user message — arbitrate in the background. Judgment
       // by the aux model, execution by the program; never blocks this turn.
-      if (!parallel && this.pendingArbitration.has(topic.id)) {
+      if (!parallel && this.getPendingArbitration(topic.id)) {
         void this.runConflictArbitration(topic.id, session, input, events).catch(() => {
           // arbitration failure must never break the user's turn
         });
@@ -1043,7 +1077,7 @@ export class SessionRuntime {
             .filter((item) => item.kind === "fact" && item.status === "confirmed")
             .map((item) => item.id);
           if (conflictedIds.length > 0) {
-            this.pendingArbitration.set(topic.id, {
+            this.setPendingArbitration(topic.id, {
               factIds: conflictedIds,
               markerText: answer.slice(markerAt, markerAt + 2000),
               rounds: 0,
