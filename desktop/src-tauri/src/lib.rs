@@ -22,7 +22,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
 #[derive(Default)]
 struct ServerRuntime {
@@ -166,7 +166,7 @@ fn kill_pid(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        // macOS/Linux: graceful shutdown request first, then force kill fallback.
+        // macOS lacks Job Objects, so macOS/Linux rely on graceful shutdown first, then kill fallback.
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
@@ -196,7 +196,7 @@ fn create_job_object_for_pid(pid: u32) -> Option<JobGuard> {
             CloseHandle(job);
             return None;
         }
-        let process = OpenProcess(PROCESS_ALL_ACCESS, 0, pid);
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
         if process == 0 {
             CloseHandle(job);
             return None;
@@ -386,11 +386,13 @@ async fn close_with_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
     };
 
     let activity = fetch_activity(port, &token).unwrap_or_default();
-    let busy = activity.activeTurns > 0 || activity.runningTasks > 0 || activity.runningShells > 0;
+    let running_count = activity.activeTurns + activity.runningTasks + activity.runningShells;
+    let busy = running_count > 0;
     if busy {
+        let prompt = format!("还有 {running_count} 个任务/命令在运行，关闭会中断它们。确定退出？");
         let confirmed = app
             .dialog()
-            .message("当前仍有任务运行（对话/后台任务/Shell）。\n确认退出将中断它们。\n\nThere is active work running. Exiting now will interrupt it.")
+            .message(prompt)
             .title("Infinity Agent")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancel)
@@ -476,8 +478,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri app")
         .run(move |_app, event| {
-            if let RunEvent::ExitRequested { .. } = event {
-                force_kill_sidecar(&state_for_events);
+            match event {
+                RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+                    force_kill_sidecar(&state_for_events);
+                }
+                _ => {}
             }
         });
 }

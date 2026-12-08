@@ -1102,7 +1102,9 @@ export class ToolRegistry {
         function: {
           name: "shell",
           description:
-            "Run a shell command in the session cwd (powershell on Windows, bash elsewhere)",
+            process.platform === "win32"
+              ? "Run a shell command in the session cwd (Windows: PowerShell; macOS/Linux: bash)"
+              : "Run a shell command in the session cwd (macOS/Linux: bash; Windows: PowerShell)",
           parameters: {
             type: "object",
             properties: {
