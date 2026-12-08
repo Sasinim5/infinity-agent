@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Infinity Agent</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        background: #0b1220;
+        color: #e6edf7;
+      }
+      .wrap {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .card {
+        width: min(820px, 100%);
+        background: #111a2b;
+        border: 1px solid #253754;
+        border-radius: 12px;
+        padding: 20px;
+      }
+      h1 {
+        margin: 0 0 10px 0;
+        font-size: 24px;
+      }
+      p {
+        margin: 0 0 12px 0;
+        line-height: 1.5;
+      }
+      #error {
+        margin-top: 16px;
+        padding: 12px;
+        border-radius: 8px;
+        background: #311717;
+        border: 1px solid #6f2e2e;
+        white-space: pre-wrap;
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="card">
+        <h1>Infinity Agent</h1>
+        <p>正在启动本地服务，请稍候…</p>
+        <p>Starting local server, please wait...</p>
+        <div id="error"></div>
+      </div>
+    </div>
+    <script>
+      window.__iaSetError = (text) => {
+        const node = document.getElementById("error");
+        if (!node) return;
+        node.style.display = "block";
+        node.textContent = text;
+      };
+    </script>
+  </body>
+</html>

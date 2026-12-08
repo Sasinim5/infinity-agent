@@ -1,5 +1,5 @@
 import { mkdir, readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import {
   getProviderPreset,
   type ModelCapabilityConfig,
@@ -915,7 +915,12 @@ export interface LoadedConfig {
 }
 
 export async function loadConfig(cwd: string): Promise<LoadedConfig> {
-  const configPath = resolve(cwd, "config.json");
+  const iaHomeRaw = process.env.IA_HOME?.trim() ?? "";
+  const baseDir = iaHomeRaw ? resolve(iaHomeRaw) : cwd;
+  if (iaHomeRaw) {
+    await mkdir(baseDir, { recursive: true });
+  }
+  const configPath = resolve(baseDir, "config.json");
   let parsed: unknown = {};
   try {
     const raw = await readFile(configPath, "utf8");
@@ -924,7 +929,9 @@ export async function loadConfig(cwd: string): Promise<LoadedConfig> {
     parsed = {};
   }
   const config = mergeConfig(parsed);
-  const dataDirAbs = resolve(cwd, config.dataDir);
+  const dataDirAbs = isAbsolute(config.dataDir)
+    ? config.dataDir
+    : resolve(baseDir, config.dataDir);
   await mkdir(dataDirAbs, { recursive: true });
 
   return { config, configPath, dataDirAbs };

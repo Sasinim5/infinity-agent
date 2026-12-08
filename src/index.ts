@@ -509,7 +509,7 @@ async function runCli(ctx: AppContext): Promise<void> {
     await currentRuntime.handleUserMessage(input, turnEvents);
   }
 
-  ctx.shutdown();
+  await ctx.shutdown();
   rl.close();
   process.stdout.write("Bye.\n");
 }

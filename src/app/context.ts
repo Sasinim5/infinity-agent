@@ -273,6 +273,7 @@ type MainModel = ReturnType<typeof createModel>["model"];
 
 export interface AppContext {
   readonly startupCwd: string;
+  readonly configPath: string;
   readonly config: AgentConfig;
   readonly dataDirAbs: string;
   readonly searchProxySource: "config" | "system" | null;
@@ -319,11 +320,11 @@ export interface AppContext {
   logoutProvider(providerId: string): Promise<string>;
   listKeys(): string;
   switchMainModel(specifier: string): string;
-  shutdown(): void;
+  shutdown(): Promise<void>;
 }
 
 export async function createAppContext(startupCwd: string): Promise<AppContext> {
-  const { config, dataDirAbs } = await loadConfig(startupCwd);
+  const { config, configPath, dataDirAbs } = await loadConfig(startupCwd);
   let searchProxySource: "config" | "system" | null = config.search.proxyURL
     ? "config"
     : null;
@@ -793,6 +794,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
 
   ctx = {
     startupCwd,
+    configPath,
     config,
     dataDirAbs,
     searchProxySource,
@@ -932,9 +934,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         return `Model switch failed: ${error instanceof Error ? error.message : String(error)}`;
       }
     },
-    shutdown: () => {
+    shutdown: async () => {
       taskService.stop();
-      void mcpManager.shutdown();
+      await Promise.race([
+        mcpManager.shutdown(),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
     },
   };
 

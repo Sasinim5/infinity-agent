@@ -7,6 +7,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerEntry } from "../config";
 import type { ImageContent } from "../model/port";
+import { killProcessTree } from "../util/processTree";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -204,31 +205,11 @@ class StdioTransport implements McpTransport {
     }
     this.pending.clear();
     const pid = this.child.pid;
-    if (process.platform === "win32") {
-      if (pid) {
-        // taskkill owns the kill (tree-wide): killing the child first would
-        // orphan grandchildren and make taskkill fail with "PID not found".
-        // Note: stdio "ignore" makes taskkill fail with exit 128 on
-        // Windows/Bun — keep its stdout/stderr piped.
-        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        killer.stdout?.resume();
-        killer.stderr?.resume();
-        killer.on("error", () => this.child.kill());
-        killer.unref();
-      } else {
-        this.child.kill();
-      }
-    } else if (pid) {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        this.child.kill("SIGKILL");
-      }
-    } else {
+    if (!pid) {
       this.child.kill("SIGKILL");
+      return;
     }
+    void killProcessTree(pid);
   }
 
   private onData(chunk: string): void {

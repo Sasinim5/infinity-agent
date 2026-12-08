@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createAppContext } from "../app/context";
+import { ToolRegistry } from "../tools";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
 import { handleRest } from "./rest";
@@ -43,10 +44,9 @@ function tokenOk(provided: string | null, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function originOk(origin: string | null, port: number): boolean {
-  // Non-browser clients (curl/CLI) send no Origin — token is their gate.
+function originOk(origin: string | null, port: number, allowNullOrigin = true): boolean {
   if (!origin) {
-    return true;
+    return allowNullOrigin;
   }
   return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
 }
@@ -61,7 +61,7 @@ function unauthorized(json: boolean): Response {
 }
 
 function openBrowser(url: string): void {
-  if (process.env.IA_NO_BROWSER === "1") {
+  if (process.env.IA_NO_BROWSER === "1" || process.env.IA_DESKTOP === "1") {
     return;
   }
   try {
@@ -113,11 +113,30 @@ async function serveStatic(publicDir: string, publicDirReal: string, pathname: s
   });
 }
 
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function resolvePort(input: string | undefined, fallback: number): number {
+  if (!input || input.trim().length === 0) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(input, 10);
+  if (Number.isNaN(parsed) || parsed < 0 || parsed > 65535) {
+    return fallback;
+  }
+  return parsed;
+}
+
 async function main(): Promise<void> {
   const ctx = await createAppContext(resolve(process.cwd()));
   const hub = new Hub();
   const approvals = new ApprovalRegistry(hub);
   bindApprovals(approvals);
+  const desktopMode = process.env.IA_DESKTOP === "1";
 
   // Background task transitions -> task.event broadcasts.
   ctx.taskService.onTaskEvent = (event) => {
@@ -195,25 +214,55 @@ async function main(): Promise<void> {
     });
   };
 
-  const publicDir = resolve(ctx.startupCwd, "web/public");
-  const publicDirReal = await realpath(publicDir);
-  const port = Number(process.env.IA_PORT) || ctx.config.web.port || 8788;
+  const publicDir = process.env.IA_WEB_DIR?.trim()
+    ? resolve(process.env.IA_WEB_DIR.trim())
+    : resolve(ctx.startupCwd, "web/public");
+  const publicDirReal = await realpath(publicDir).catch(() => publicDir);
+  const requestedPort = resolvePort(process.env.IA_PORT, ctx.config.web.port || 8788);
   const { token: authToken, path: tokenPath } = await loadOrCreateToken(ctx.dataDirAbs);
 
   ctx.mcpManager.setOnChange(() => {
     hub.broadcast({ type: "mcp.changed" });
   });
 
-  const server = Bun.serve<WsData>({
+  let listeningPort = requestedPort;
+  let server: ReturnType<typeof Bun.serve<WsData>> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = async (): Promise<void> => {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+    shutdownPromise = (async () => {
+      if (!desktopMode) {
+        process.stdout.write("\nshutting down...\n");
+      }
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      approvals.resolveAll();
+      await ctx.shutdown();
+      await Promise.race([
+        ToolRegistry.killLiveShellTrees(),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
+      server?.stop();
+      process.exit(0);
+    })();
+    return shutdownPromise;
+  };
+
+  server = Bun.serve<WsData>({
     hostname: "127.0.0.1",
-    port,
+    port: requestedPort,
     async fetch(req, serverRef) {
       const url = new URL(req.url);
       if (url.pathname === "/ws") {
         // WS gate: browsers can't set headers on upgrade → token via query param.
         if (
           !tokenOk(url.searchParams.get("token"), authToken) ||
-          !originOk(req.headers.get("origin"), port)
+          !originOk(req.headers.get("origin"), listeningPort)
         ) {
           return unauthorized(false);
         }
@@ -223,13 +272,28 @@ async function main(): Promise<void> {
         return new Response("websocket upgrade failed", { status: 400 });
       }
       if (url.pathname.startsWith("/api/")) {
+        const origin = req.headers.get("origin");
         const header = req.headers.get("authorization");
         const bearer = header?.startsWith("Bearer ") ? header.slice(7) : null;
+        const allowNullOrigin = !origin && (!desktopMode || !!bearer);
         if (
           !tokenOk(bearer ?? url.searchParams.get("token"), authToken) ||
-          !originOk(req.headers.get("origin"), port)
+          !originOk(origin, listeningPort, allowNullOrigin)
         ) {
           return unauthorized(true);
+        }
+        if (url.pathname === "/api/activity" && req.method === "GET") {
+          return json({
+            activeTurns: activeTurnSnapshot().length,
+            runningTasks: ctx.taskService.getRunningTaskCount(),
+            runningShells: ToolRegistry.liveShellCount(),
+          });
+        }
+        if (url.pathname === "/api/shutdown" && req.method === "POST") {
+          queueMicrotask(() => {
+            void shutdown();
+          });
+          return json({ ok: true });
         }
       }
       const apiResponse = await handleRest(ctx, hub, req, url);
@@ -263,41 +327,36 @@ async function main(): Promise<void> {
       },
     },
   });
+  listeningPort = server.port;
 
-  const launchUrl = `http://127.0.0.1:${server.port}/?token=${authToken}`;
+  const launchUrl = `http://127.0.0.1:${listeningPort}/?token=${authToken}`;
   // The token itself is never printed: console output ends up in screenshots and
   // logs, and the token grants full control of the agent (REVIEW_2026-12-07 M6).
   // The browser is opened with the launch link; if it isn't, open the printed
   // URL and paste the token from the persisted token file.
-  process.stdout.write(
-    `Infinity Agent web server: http://127.0.0.1:${server.port} (ws: /ws)\n` +
-      `Web UI opened in your browser (the launch link carries the auth token; it is not printed here).\n` +
-      `(token persisted at ${tokenPath}; paste it into the web UI if prompted — delete it to rotate)\n`,
-  );
-  openBrowser(launchUrl);
+  if (desktopMode) {
+    process.stdout.write(`IA_READY ${JSON.stringify({ port: listeningPort, token: authToken })}\n`);
+  } else {
+    process.stdout.write(
+      `Infinity Agent web server: http://127.0.0.1:${listeningPort} (ws: /ws)\n` +
+        `Web UI opened in your browser (the launch link carries the auth token; it is not printed here).\n` +
+        `(token persisted at ${tokenPath}; paste it into the web UI if prompted — delete it to rotate)\n`,
+    );
+    openBrowser(launchUrl);
+  }
 
   // App-level keepalive: Bun.serve drops idle WS connections (~120s default);
   // a JSON ping every 30s keeps frames flowing and drives the client watchdog.
-  const pingTimer = setInterval(() => {
+  pingTimer = setInterval(() => {
     hub.broadcast({ type: "ping" });
   }, 30_000);
-
-  let shuttingDown = false;
-  const shutdown = async (): Promise<void> => {
-    if (shuttingDown) {
-      return;
-    }
-    shuttingDown = true;
-    process.stdout.write("\nshutting down...\n");
-    clearInterval(pingTimer);
-    // Pending approvals resolve "no" so in-flight turns can unwind.
-    approvals.resolveAll();
-    ctx.shutdown(); // taskService.stop()
-    server.stop();
-    process.exit(0);
-  };
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+  if (desktopMode) {
+    process.stdin.resume();
+    process.stdin.on("end", () => void shutdown());
+    process.stdin.on("close", () => void shutdown());
+  }
 }
 
 void main().catch((error) => {
