@@ -277,6 +277,10 @@ export class TaskService {
     this.schedulerHandle = null;
   }
 
+  getRunningTaskCount(): number {
+    return this.running.size;
+  }
+
   createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null, batchId?: string | null, verifyCommands?: string[] | null): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();

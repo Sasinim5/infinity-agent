@@ -106,7 +106,7 @@ async function patchConfigFile(
   ctx: AppContext,
   mutate: (raw: Record<string, unknown>) => void,
 ): Promise<void> {
-  const configPath = resolve(ctx.startupCwd, "config.json");
+  const configPath = ctx.configPath;
   let raw: Record<string, unknown> = {};
   try {
     const parsed = JSON.parse(await readFile(configPath, "utf8"));

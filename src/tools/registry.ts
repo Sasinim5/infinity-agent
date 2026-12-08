@@ -20,6 +20,7 @@ import { mcpServerPrefix } from "../mcp/manager";
 import type { TopicTodoItem } from "../topics/topics";
 import { redactSecrets } from "../util/redact";
 import { assertPathReadable, assertWithinCwd } from "../util/paths";
+import { killProcessTree } from "../util/processTree";
 import { WebClient } from "./web";
 
 type JsonRecord = Record<string, unknown>;
@@ -253,6 +254,7 @@ function matchesGlob(pathname: string, pattern: string | null): boolean {
 }
 
 export class ToolRegistry {
+  private static readonly liveShellPids = new Set<number>();
   private cwd: string;
   private readonly allowOutsideCwd: boolean;
   private readonly readOnlyPaths: string[];
@@ -1099,7 +1101,8 @@ export class ToolRegistry {
         type: "function",
         function: {
           name: "shell",
-          description: "Run a shell command in the session cwd",
+          description:
+            "Run a shell command in the session cwd (powershell on Windows, bash elsewhere)",
           parameters: {
             type: "object",
             properties: {
@@ -1807,29 +1810,24 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
   /** Kill a shell's whole process tree (Windows: taskkill owns the kill so
       children aren't orphaned; POSIX: kill the detached process group). */
   private killShellTree(child: ReturnType<typeof spawn>, isWin: boolean): void {
-    if (isWin) {
-      if (child.pid) {
-        // Note: stdio "ignore" makes taskkill fail with exit 128 on
-        // Windows/Bun — keep its stdout/stderr piped.
-        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        killer.stdout?.resume();
-        killer.stderr?.resume();
-        killer.on("error", () => child.kill());
-        killer.unref();
-      } else {
-        child.kill();
-      }
-    } else if (child.pid) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
-    } else {
+    if (!child.pid) {
       child.kill("SIGKILL");
+      return;
     }
+    void killProcessTree(child.pid);
+    if (isWin) {
+      child.unref();
+    }
+  }
+
+  static async killLiveShellTrees(): Promise<void> {
+    const pids = [...ToolRegistry.liveShellPids];
+    await Promise.all(pids.map((pid) => killProcessTree(pid)));
+    ToolRegistry.liveShellPids.clear();
+  }
+
+  static liveShellCount(): number {
+    return ToolRegistry.liveShellPids.size;
   }
 
   private async runShell(
@@ -1850,6 +1848,9 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       // Own process group so a timeout can kill the whole tree (POSIX).
       ...(isWin ? {} : { detached: true }),
     });
+    if (child.pid) {
+      ToolRegistry.liveShellPids.add(child.pid);
+    }
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -1885,6 +1886,9 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     }).finally(() => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      if (child.pid) {
+        ToolRegistry.liveShellPids.delete(child.pid);
+      }
     });
 
     if (timedOut) {
