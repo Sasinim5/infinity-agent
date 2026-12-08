@@ -67,6 +67,52 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 ::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.16)}
 ::-webkit-scrollbar-track{background:transparent}
 
+/* stage-2 boot overlay */
+#bootOverlay{
+  position:fixed;inset:0;z-index:300;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(circle at 20% 20%, #1b2a46 0%, #0f1115 58%, #090b10 100%);
+  transition:opacity .3s ease,visibility .3s ease;
+}
+#bootOverlay.done{opacity:0;visibility:hidden;pointer-events:none}
+#bootOverlay .boot-card{
+  width:min(460px,calc(100vw - 24px));
+  border-radius:16px;border:1px solid rgba(123,156,255,.26);
+  background:linear-gradient(180deg,rgba(20,30,52,.95),rgba(13,20,35,.95));
+  padding:18px 20px 16px;box-shadow:0 12px 30px rgba(0,0,0,.38);
+}
+#bootOverlay .boot-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+#bootOverlay .boot-logo{
+  width:52px;height:52px;border-radius:50%;display:grid;place-items:center;
+  font-size:30px;font-weight:700;color:#f6f9ff;
+  background:linear-gradient(135deg,#6ea8ff,#8b78ff);
+  box-shadow:inset 0 0 12px rgba(255,255,255,.18),0 8px 18px rgba(91,103,255,.35);
+}
+#bootOverlay .boot-title{margin:0;font-size:22px;font-weight:600;line-height:1.2}
+#bootOverlay .boot-version{margin:2px 0 0;color:#9fb3d8;font-size:12px}
+#bootOverlay .boot-status{margin:6px 0 10px;color:#d3ddf8;font-size:14px}
+#bootOverlay .boot-meta{margin:0 0 10px;color:#9fb3d8;font-size:12px}
+#bootOverlay .boot-bar{height:6px;border-radius:999px;background:rgba(149,172,236,.22);overflow:hidden}
+#bootOverlay .boot-fill{
+  width:60%;height:100%;border-radius:inherit;
+  background:linear-gradient(90deg,#71a7ff,#9784ff);
+  transition:width .25s ease;
+}
+#bootOverlay .boot-spinner{
+  width:20px;height:20px;border:2px solid rgba(164,184,255,.35);
+  border-top-color:#9cb8ff;border-radius:50%;animation:bootSpin .9s linear infinite;margin:10px 0 0;
+}
+#bootOverlay .boot-error-title,#bootOverlay .boot-error-log,#bootOverlay .boot-hint{display:none}
+#bootOverlay.error .boot-spinner,#bootOverlay.error .boot-bar{display:none}
+#bootOverlay.error .boot-error-title,#bootOverlay.error .boot-error-log,#bootOverlay.error .boot-hint{display:block}
+#bootOverlay .boot-error-title{margin:8px 0;color:#ff7b7b;font-size:16px;font-weight:600}
+#bootOverlay .boot-error-log{
+  margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;line-height:1.35;
+  font-size:12px;color:#ffd2d2;border:1px solid rgba(255,105,105,.4);
+  background:rgba(72,24,24,.66);border-radius:8px;padding:10px;
+}
+#bootOverlay .boot-hint{margin:8px 0 0;font-size:12px;color:#ffc4c4}
+@keyframes bootSpin{to{transform:rotate(360deg)}}
+
 /* ============================================================
    App frame
    ============================================================ */
@@ -1203,6 +1249,25 @@ details.args-fold>summary:hover{color:var(--t-1)}
 </style>
 </head>
 <body>
+
+<div id="bootOverlay">
+  <section class="boot-card">
+    <header class="boot-head">
+      <div class="boot-logo">∞</div>
+      <div>
+        <h1 class="boot-title">Infinity Agent</h1>
+        <p class="boot-version">v0.1.0</p>
+      </div>
+    </header>
+    <p id="bootStatus" class="boot-status">正在连接服务…</p>
+    <p id="bootPercent" class="boot-meta">60%</p>
+    <div class="boot-bar"><div id="bootFill" class="boot-fill"></div></div>
+    <div class="boot-spinner" aria-hidden="true"></div>
+    <div class="boot-error-title">启动失败</div>
+    <pre id="bootError" class="boot-error-log"></pre>
+    <p id="bootHint" class="boot-hint">连接服务超时，请重启应用</p>
+  </section>
+</div>
 
 <div class="app">
   <!-- ================= TOP BAR ================= -->

@@ -1,65 +1,115 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Infinity Agent</title>
     <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
       body {
         margin: 0;
-        font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-        background: #0b1220;
-        color: #e6edf7;
-      }
-      .wrap {
         min-height: 100vh;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 24px;
+        display: grid;
+        place-items: center;
+        background: radial-gradient(circle at 20% 20%, #1b2a46 0%, #0f1115 58%, #090b10 100%);
+        font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #e8efff;
       }
       .card {
-        width: min(820px, 100%);
-        background: #111a2b;
-        border: 1px solid #253754;
-        border-radius: 12px;
-        padding: 20px;
+        width: min(460px, calc(100vw - 24px));
+        border-radius: 16px;
+        border: 1px solid rgba(123, 156, 255, 0.26);
+        background: linear-gradient(180deg, rgba(20, 30, 52, 0.95), rgba(13, 20, 35, 0.95));
+        padding: 18px 20px 16px;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.38);
       }
-      h1 {
-        margin: 0 0 10px 0;
-        font-size: 24px;
+      .head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+      .logo {
+        width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center;
+        font-size: 30px; font-weight: 700; color: #f6f9ff;
+        background: linear-gradient(135deg, #6ea8ff, #8b78ff);
+        box-shadow: inset 0 0 12px rgba(255,255,255,0.18), 0 8px 18px rgba(91,103,255,0.35);
       }
-      p {
-        margin: 0 0 12px 0;
-        line-height: 1.5;
+      .title { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.2; }
+      .version { margin: 2px 0 0; color: #9fb3d8; font-size: 12px; }
+      .status { margin: 6px 0 10px; color: #d3ddf8; font-size: 14px; }
+      .meta { margin: 0 0 10px; color: #9fb3d8; font-size: 12px; }
+      .bar { height: 6px; border-radius: 999px; background: rgba(149, 172, 236, 0.22); overflow: hidden; }
+      .bar-fill {
+        width: 20%; height: 100%; border-radius: inherit;
+        background: linear-gradient(90deg, #71a7ff, #9784ff);
+        transition: width 0.25s ease;
       }
-      #error {
-        margin-top: 16px;
-        padding: 12px;
-        border-radius: 8px;
-        background: #311717;
-        border: 1px solid #6f2e2e;
-        white-space: pre-wrap;
-        display: none;
+      .spinner {
+        width: 20px; height: 20px; border: 2px solid rgba(164,184,255,0.35);
+        border-top-color: #9cb8ff; border-radius: 50%;
+        animation: spin 0.9s linear infinite; margin: 10px 0 0;
       }
+      .error-title, .error-log, .hint { display: none; }
+      .error-title { margin: 8px 0; color: #ff7b7b; font-size: 16px; font-weight: 600; }
+      .error-log {
+        margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; line-height: 1.35;
+        font-size: 12px; color: #ffd2d2; border: 1px solid rgba(255,105,105,0.4);
+        background: rgba(72,24,24,0.66); border-radius: 8px; padding: 10px;
+      }
+      .hint { margin: 8px 0 0; font-size: 12px; color: #ffc4c4; }
+      .is-error .spinner, .is-error .bar { display: none; }
+      .is-error .error-title, .is-error .error-log, .is-error .hint { display: block; }
+      @keyframes spin { to { transform: rotate(360deg); } }
     </style>
+    <script>
+      (() => {
+        let ready = false;
+        let pendingStatus = "正在启动服务…";
+        let pendingPercent = 20;
+        let pendingError = "";
+        function apply() {
+          if (!ready) return;
+          const card = document.getElementById("card");
+          const status = document.getElementById("status");
+          const percent = document.getElementById("percent");
+          const fill = document.getElementById("fill");
+          const errorLog = document.getElementById("error-log");
+          if (!card || !status || !percent || !fill || !errorLog) return;
+          status.textContent = pendingStatus || "正在启动服务…";
+          const value = Number.isFinite(pendingPercent) ? Math.max(0, Math.min(100, pendingPercent)) : 20;
+          fill.style.width = value + "%";
+          percent.textContent = value + "%";
+          if (pendingError) {
+            card.classList.add("is-error");
+            errorLog.textContent = pendingError;
+          }
+        }
+        window.__iaSetStatus = (text, percent) => {
+          pendingStatus = text || "正在启动服务…";
+          if (typeof percent === "number") pendingPercent = percent;
+          apply();
+        };
+        window.__iaSetError = (text) => {
+          pendingError = text || "启动失败";
+          apply();
+        };
+        window.addEventListener("DOMContentLoaded", () => { ready = true; apply(); });
+      })();
+    </script>
   </head>
   <body>
-    <div class="wrap">
-      <div class="card">
-        <h1>Infinity Agent</h1>
-        <p>正在启动本地服务，请稍候…</p>
-        <p>Starting local server, please wait...</p>
-        <div id="error"></div>
-      </div>
-    </div>
-    <script>
-      window.__iaSetError = (text) => {
-        const node = document.getElementById("error");
-        if (!node) return;
-        node.style.display = "block";
-        node.textContent = text;
-      };
-    </script>
+    <section id="card" class="card">
+      <header class="head">
+        <div class="logo">∞</div>
+        <div>
+          <h1 class="title">Infinity Agent</h1>
+          <p class="version">v0.1.0</p>
+        </div>
+      </header>
+      <p id="status" class="status">正在启动服务…</p>
+      <p id="percent" class="meta">20%</p>
+      <div class="bar"><div id="fill" class="bar-fill"></div></div>
+      <div class="spinner" aria-hidden="true"></div>
+      <div class="error-title">启动失败</div>
+      <pre id="error-log" class="error-log"></pre>
+      <p class="hint">关闭窗口即可退出；日志位于应用数据目录 server.log</p>
+    </section>
   </body>
 </html>
