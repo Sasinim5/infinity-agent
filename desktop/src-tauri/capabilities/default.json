@@ -7,7 +7,15 @@
   ],
   "permissions": [
     "core:default",
-    "shell:allow-execute",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/infinity-agent-server",
+          "sidecar": true
+        }
+      ]
+    },
     "dialog:default"
   ]
 }

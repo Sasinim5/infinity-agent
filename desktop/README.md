@@ -9,8 +9,10 @@
    - `cd desktop`
    - `npm install`
    - `npx tauri icon app-icon.png`
-3. Build desktop app:
-   - `npm run tauri build -- --target <triple>`
+3. Run desktop app in dev mode:
+   - `npx tauri dev`
+4. Build desktop app:
+   - `npx tauri build -- --target <triple>`
 
 ## CI secrets
 - `GITHUB_TOKEN` (default token is enough for draft release + artifact upload)
