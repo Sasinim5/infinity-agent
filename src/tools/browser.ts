@@ -1,10 +1,12 @@
 import type { ChatToolDefinition, ImageContent } from "../model/port";
 import { getDesktopBridge, isDesktopBridgeAvailable } from "../desktop/bridge";
+import { fileURLToPath } from "node:url";
 
 type JsonRecord = Record<string, unknown>;
 
 interface BrowserToolContext {
   signal?: AbortSignal;
+  checkReadable?: (path: string) => void;
 }
 
 export interface BrowserToolDefinition {
@@ -101,7 +103,7 @@ function formatElementLine(element: BrowserElement): string {
   return `[${element.ref}] ${role}${namePart}${tagPart}`;
 }
 
-function validateOpenUrl(url: string): void {
+function parseOpenUrl(url: string): { filePath: string | null } {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -110,6 +112,14 @@ function validateOpenUrl(url: string): void {
   }
   if (!["http:", "https:", "file:"].includes(parsed.protocol)) {
     throw new Error("url protocol must be http, https, or file");
+  }
+  if (parsed.protocol !== "file:") {
+    return { filePath: null };
+  }
+  try {
+    return { filePath: fileURLToPath(parsed) };
+  } catch {
+    throw new Error("url must be a valid file URL");
   }
 }
 
@@ -168,7 +178,18 @@ export function getDesktopBrowserTools(options: {
         if (!url) {
           throw new Error("url is required");
         }
-        validateOpenUrl(url);
+        const { filePath } = parseOpenUrl(url);
+        if (filePath) {
+          if (!ctx.checkReadable) {
+            throw new Error("file URL validation is unavailable");
+          }
+          try {
+            ctx.checkReadable(filePath);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error(`file URL is not readable from this workspace: ${detail}`);
+          }
+        }
         const result = await request<BrowserSnapshot>("open", { url, newTab: readBoolean(args, "new_tab") }, ctx);
         return `opened: ${result.url}\ntitle: ${result.title || "(untitled)"}\nnext: call browser_snapshot to inspect page refs`;
       },
