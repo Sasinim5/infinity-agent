@@ -532,7 +532,10 @@ function dispatch(msg) {
       if (msg.sessionId === state.currentSessionId) loadMemory();
       return;
     case 'config.changed': return onConfigChanged(msg.keys || []);
-    case 'mcp.changed': return loadMcpStatus();
+    case 'mcp.changed':
+      loadMcpStatus();
+      loadMcpConfig();
+      return;
     case 'task.event': return onTaskEvent(msg);
     case 'kb.changed':
       if (msg.sessionId === state.currentSessionId) { loadKb(); }
@@ -1432,12 +1435,17 @@ function onApprovalRequest(msg) {
   renderApprovalDock();
   updateComposerState();
   const ts = turnOf(msg);
-  if (ts && ts.statusSlot && !ts.statusSlot.innerHTML) ts.statusSlot.innerHTML = `<div class="status-line"><span class="sl conflict">${t('turn.waitingApproval')}</span></div>`;
+  if (ts && ts.statusSlot && !ts.statusSlot.innerHTML) ts.statusSlot.innerHTML = `<div class="status-line approval-waiting"><span class="sl conflict">${t('turn.waitingApproval')}</span></div>`;
 }
 function onApprovalResolved(msg) {
+  const approval = state.approvals.get(msg.approvalId);
   state.approvals.delete(msg.approvalId);
   renderApprovalDock();
   updateComposerState();
+  if (approval && ![...state.approvals.values()].some((ap) => ap.turnId === approval.turnId)) {
+    const ts = state.turns[approval.turnId];
+    ts?.statusSlot?.querySelector('.approval-waiting')?.remove();
+  }
 }
 function argsFullPreview(tool, args) {
   args = args || {};
@@ -2097,7 +2105,7 @@ async function loadRules() {
 function openSettings(section) {
   $('settingsOverlay').classList.add('open');
   if (section) document.querySelector(`.st-nav-item[data-ssec="${section}"]`)?.click();
-  loadKeys(); loadConfigModels(); loadCatalog(); loadConfig(); loadModelsData();
+  loadKeys(); loadConfigModels(); loadCatalog(); loadConfig(); loadModelsData(); loadMcpConfig();
   applyI18n($('settingsOverlay'));
 }
 function closeSettings() {
