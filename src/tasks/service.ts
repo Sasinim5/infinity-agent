@@ -80,6 +80,10 @@ const READ_ONLY_TOOL_SET = [
   "kb_expand",
   "kb_ingest",
   "model_note_save",
+  "browser_snapshot",
+  "browser_console",
+  "browser_tabs",
+  "browser_screenshot",
 ];
 
 // Distilled from plan-feature-v3's Execution Boundary Contract + Executor
@@ -848,6 +852,14 @@ export class TaskService {
           "kb_read",
           "kb_outline",
           "kb_ingest",
+          "browser_snapshot",
+          "browser_console",
+          "browser_tabs",
+          "browser_screenshot",
+          "browser_open",
+          "browser_click",
+          "browser_type",
+          "browser_eval",
           "shell",
         ]
       : READ_ONLY_TOOL_SET;
@@ -873,6 +885,7 @@ export class TaskService {
         this.store.upsertModelNote(spec, note, "research");
         return `model note saved for ${spec}`;
       },
+      supportsVision: () => taskModel.model.supportsVision === true,
       onWebPageFetched: (url, text) => taskKbService.onWebPageFetched(url, text),
       confirm: async () => "no",
     });

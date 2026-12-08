@@ -291,6 +291,7 @@ export class SessionRuntime {
           content: bytes,
         });
       },
+      supportsVision: () => this.ctx.getModel().supportsVision === true,
       confirm: async (tool, summary, args): Promise<ConfirmDecision> => {
         const events = getEvents();
         if (!events) {

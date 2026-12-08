@@ -22,6 +22,7 @@ import { redactSecrets } from "../util/redact";
 import { assertPathReadable, assertWithinCwd } from "../util/paths";
 import { killProcessTree } from "../util/processTree";
 import { WebClient } from "./web";
+import { browserEvalApprovalSummary, getDesktopBrowserTools } from "./browser";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -102,6 +103,7 @@ export interface ToolRegistryOptions {
     path: string;
     content: string | null;
   }) => Promise<void> | void;
+  supportsVision?: () => boolean;
 }
 
 interface ToolContext {
@@ -186,6 +188,9 @@ function approvalKey(toolName: string, args: JsonRecord): string {
     const command = typeof args.command === "string" ? args.command.trim() : "";
     const firstToken = command.split(/\s+/)[0] ?? "";
     return `shell:${firstToken || "(empty)"}`;
+  }
+  if (toolName === "browser_eval") {
+    return browserEvalApprovalSummary(args);
   }
   return toolName;
 }
@@ -292,6 +297,7 @@ export class ToolRegistry {
   private readonly mcpToolNames = new Set<string>();
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
   private readonly writeGate?: (absolutePath: string) => void;
+  private readonly supportsVision: () => boolean;
   private readonly webClient: WebClient;
   private turnContext: ToolTurnContext | null = null;
   private externalToolObserved = false;
@@ -321,6 +327,7 @@ export class ToolRegistry {
     this.autoApproveMcp = options.autoApproveMcp === true;
     this.onSnapshotFile = options.onSnapshotFile;
     this.writeGate = options.writeGate;
+    this.supportsVision = options.supportsVision ?? (() => true);
     this.webClient = new WebClient({
       config: options.search,
       maxOutputChars: options.maxOutputChars,
@@ -623,7 +630,10 @@ export class ToolRegistry {
       }
     }
 
-    const summary = summarizeArgs(parsedArgs, request.name);
+    const summary =
+      request.name === "browser_eval"
+        ? browserEvalApprovalSummary(parsedArgs)
+        : summarizeArgs(parsedArgs, request.name);
     const sessionKey = approvalKey(request.name, parsedArgs);
     if (
       tool.requiresPermission &&
@@ -1399,6 +1409,15 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         return `saved ${todos.length} todos`;
       },
     });
+    for (const browserTool of getDesktopBrowserTools({
+      supportsVision: this.supportsVision,
+    })) {
+      this.register({
+        schema: browserTool.schema,
+        requiresPermission: browserTool.requiresPermission,
+        run: (args, ctx) => browserTool.run(args, { signal: ctx.signal }),
+      });
+    }
   }
 
   private registerMemoryTools(): void {
