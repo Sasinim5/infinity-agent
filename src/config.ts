@@ -1,5 +1,6 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
+import { applyPendingDataDirChange } from "./storage/dataDirMigration";
 import {
   getProviderPreset,
   type ModelCapabilityConfig,
@@ -921,6 +922,7 @@ export async function loadConfig(cwd: string): Promise<LoadedConfig> {
     await mkdir(baseDir, { recursive: true });
   }
   const configPath = resolve(baseDir, "config.json");
+  await applyPendingDataDirChange(configPath);
   let parsed: unknown = {};
   try {
     const raw = await readFile(configPath, "utf8");

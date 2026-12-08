@@ -966,6 +966,18 @@ function registerIpc() {
     if (!isTrustedSender(event)) throw new Error('forbidden');
   };
 
+  ipcMain.handle('ia:app-restart', async (event) => {
+    assertTrusted(event);
+    if (restarting) return { ok: true };
+    restarting = true;
+    app.relaunch();
+    await stopSidecar();
+    gracefulDone = true;
+    quitting = true;
+    app.quit();
+    return { ok: true };
+  });
+
   ipcMain.handle('ia:browser-open', async (event, arg) => {
     assertTrusted(event);
     return openPaneUrl(arg?.url, false, false);

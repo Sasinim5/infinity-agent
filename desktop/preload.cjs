@@ -38,6 +38,7 @@ if (isAllowedPage()) {
 
   contextBridge.exposeInMainWorld('iaDesktop', {
     isDesktop: true,
+    restart: () => ipcRenderer.invoke('ia:app-restart'),
     browser,
   });
 }

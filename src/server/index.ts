@@ -300,7 +300,11 @@ async function main(): Promise<void> {
           return json({ ok: true });
         }
       }
-      const apiResponse = await handleRest(ctx, hub, req, url);
+      const apiResponse = await handleRest(ctx, hub, req, url, () => ({
+        activeTurns: activeTurnSnapshot().length,
+        runningTasks: ctx.taskService.getRunningTaskCount(),
+        runningShells: ToolRegistry.liveShellCount(),
+      }));
       if (apiResponse) {
         return apiResponse;
       }

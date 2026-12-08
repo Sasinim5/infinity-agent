@@ -1777,6 +1777,16 @@ details.args-fold>summary:hover{color:var(--t-1)}
         </div>
         <p class="st-note" data-i18n="settings.streakNote">Per tool, per turn: consecutive failures inject a change-strategy warning at the first threshold and block further calls at the second; the failure pattern is saved to memory (project scope, confirmed) so future turns avoid it. Persists to config.json.</p>
 
+        <div class="st-label" data-i18n="settings.dataDir">Data directory</div>
+        <div class="cat-meta" id="dataDirStatus" style="margin-bottom:8px">…</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="dataDirInput" class="pvd-url-input" style="flex:1" autocomplete="off" spellcheck="false" data-i18n-ph="settings.dataDirPh" placeholder="Absolute path — e.g. D:\infinity-data">
+          <button class="mini-btn" id="dataDirBrowseBtn" data-i18n="settings.dataDirBrowse">Browse…</button>
+          <button class="mini-btn primary" id="dataDirSaveBtn" data-i18n="ws.save">Save</button>
+        </div>
+        <p class="st-note" data-i18n="settings.dataDirNote">Where the database, memory, cache, logs and server token are stored. Default is ./data under the app configuration directory. Changes apply after restart; the current folder is never deleted.</p>
+        <div class="cat-meta" id="dataDirPending" style="margin-top:6px;display:none"></div>
+
         <div class="st-label" data-i18n="settings.configTitle">config.json (read-only view)</div>
         <div class="gen-list" id="genList"></div>
       </div>
@@ -1799,6 +1809,15 @@ details.args-fold>summary:hover{color:var(--t-1)}
       <button class="ap-btn" id="dpCancel" data-i18n="ws.cancel">Cancel</button>
       <button class="ap-btn yes" id="dpSelect" data-i18n="dp.select">Select this folder</button>
     </div>
+  </div>
+</div>
+
+<!-- ================= DATA DIR CONFIRM ================= -->
+<div class="overlay" id="ddOverlay">
+  <div class="dirpick" style="width:520px;height:auto;max-height:80vh">
+    <div class="dp-head"><span id="ddTitle" style="font-size:13px;font-weight:600"></span></div>
+    <div id="ddBody" style="padding:14px 16px;font-size:12px;color:var(--t-2);line-height:1.65;overflow-y:auto"></div>
+    <div class="dp-foot" id="ddFoot" style="justify-content:flex-end;flex-wrap:wrap"></div>
   </div>
 </div>
 
