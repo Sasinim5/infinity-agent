@@ -1415,7 +1415,12 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       this.register({
         schema: browserTool.schema,
         requiresPermission: browserTool.requiresPermission,
-        run: (args, ctx) => browserTool.run(args, { signal: ctx.signal }),
+        run: (args, ctx) =>
+          browserTool.run(args, {
+            signal: ctx.signal,
+            checkReadable: (path) =>
+              assertPathReadable(this.cwd, path, this.allowOutsideCwd, this.readOnlyPaths),
+          }),
       });
     }
   }
