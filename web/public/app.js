@@ -103,6 +103,7 @@ let authToken = (() => {
   try { return localStorage.getItem('ia.token') || ''; } catch { return ''; }
 })();
 function showTokenGate(invalid) {
+  bootDismiss();
   const g = $('tokenGate');
   if (!g) return;
   g.style.display = 'flex';
@@ -171,6 +172,17 @@ const boot = {
   done: false,
   timeoutId: null,
 };
+
+function bootDismiss() {
+  if (boot.done) return;
+  if (boot.timeoutId) {
+    clearTimeout(boot.timeoutId);
+    boot.timeoutId = null;
+  }
+  boot.done = true;
+  const overlay = $('bootOverlay');
+  if (overlay) overlay.remove();
+}
 
 function bootSetStatus(text, percent) {
   if (boot.done) return;
@@ -373,86 +385,90 @@ function dispatch(msg) {
 
 /* ---------------- hello / full refresh ---------------- */
 async function onHello(msg) {
-  if (!state.helloDone) bootSetStatus(t('boot.loadingSessions'), 88);
-  state.helloDone = true;
-  state.sessions = msg.sessions || [];
-  state.routerMode = (msg.config && msg.config.routerMode) || 'off';
-  state.busy = {};
-  for (const at of msg.activeTurns || []) state.busy[at.sessionId] = at.turnId;
-  // Refreshing mid-turn used to leave the UI blind: state.turns was empty, so
-  // every stream.delta/tool card of the still-running turn was silently dropped
-  // (only a static busy placeholder showed). Rebuild REAL live turn states from
-  // the server's active-turn snapshot so live updates resume immediately.
-  for (const at of msg.activeTurns || []) {
-    if (!state.turns[at.turnId]) {
-      state.turns[at.turnId] = newTurnState(at.sessionId, at.turnId, at.topicId ?? null, null);
+  const firstHello = !state.helloDone;
+  if (firstHello) bootSetStatus(t('boot.loadingSessions'), 88);
+  try {
+    state.helloDone = true;
+    state.sessions = msg.sessions || [];
+    state.routerMode = (msg.config && msg.config.routerMode) || 'off';
+    state.busy = {};
+    for (const at of msg.activeTurns || []) state.busy[at.sessionId] = at.turnId;
+    // Refreshing mid-turn used to leave the UI blind: state.turns was empty, so
+    // every stream.delta/tool card of the still-running turn was silently dropped
+    // (only a static busy placeholder showed). Rebuild REAL live turn states from
+    // the server's active-turn snapshot so live updates resume immediately.
+    for (const at of msg.activeTurns || []) {
+      if (!state.turns[at.turnId]) {
+        state.turns[at.turnId] = newTurnState(at.sessionId, at.turnId, at.topicId ?? null, null);
+      }
     }
-  }
-  mountLiveTurn();
-  // Reconcile local turn state with the server's active-turn snapshot: turns
-  // that ended while we were disconnected (server restart, WS drop) never got
-  // turn.end — without this they stay !done forever and the composer shows
-  // "waiting for current turn" permanently.
-  const activeTurnIds = new Set((msg.activeTurns || []).map((at) => at.turnId));
-  for (const [turnId, ts] of Object.entries(state.turns)) {
-    if (!activeTurnIds.has(turnId)) {
-      ts.done = true;
-      if (ts.root && ts.root.isConnected) ts.root.remove();
-      delete state.turns[turnId];
+    mountLiveTurn();
+    // Reconcile local turn state with the server's active-turn snapshot: turns
+    // that ended while we were disconnected (server restart, WS drop) never got
+    // turn.end — without this they stay !done forever and the composer shows
+    // "waiting for current turn" permanently.
+    const activeTurnIds = new Set((msg.activeTurns || []).map((at) => at.turnId));
+    for (const [turnId, ts] of Object.entries(state.turns)) {
+      if (!activeTurnIds.has(turnId)) {
+        ts.done = true;
+        if (ts.root && ts.root.isConnected) ts.root.remove();
+        delete state.turns[turnId];
+      }
     }
-  }
-  state.approvals.clear();
-  for (const ap of msg.pendingApprovals || []) state.approvals.set(ap.approvalId, ap);
+    state.approvals.clear();
+    for (const ap of msg.pendingApprovals || []) state.approvals.set(ap.approvalId, ap);
 
-  // pick session: keep current if still valid, else the workspace persisted in
-  // localStorage (survives refresh), else lastActiveSessionId, else first.
-  const ids = state.sessions.map((s) => s.id);
-  if (!ids.includes(state.currentSessionId)) {
-    let saved = null;
-    try { saved = localStorage.getItem('ia.session'); } catch { }
-    state.currentSessionId = (saved && ids.includes(saved)) ? saved
-      : ids.includes(msg.lastActiveSessionId) ? msg.lastActiveSessionId
-      : ids[0] || null;
-  }
-  try {
-    const savedTopics = JSON.parse(localStorage.getItem('ia.viewTopic') || '{}');
-    for (const [sid, tid] of Object.entries(savedTopics)) {
-      if (!state.viewTopic[sid]) state.viewTopic[sid] = tid;
+    // pick session: keep current if still valid, else the workspace persisted in
+    // localStorage (survives refresh), else lastActiveSessionId, else first.
+    const ids = state.sessions.map((s) => s.id);
+    if (!ids.includes(state.currentSessionId)) {
+      let saved = null;
+      try { saved = localStorage.getItem('ia.session'); } catch { }
+      state.currentSessionId = (saved && ids.includes(saved)) ? saved
+        : ids.includes(msg.lastActiveSessionId) ? msg.lastActiveSessionId
+        : ids[0] || null;
     }
-  } catch { }
-  // Persist the resolved session immediately (not only on explicit switches) so
-  // the next visit restores whatever was active when the page was last closed.
-  try { if (state.currentSessionId) localStorage.setItem('ia.session', state.currentSessionId); } catch { }
-  renderRouterSeg();
-  renderWsSwitcher();
-  renderApprovalDock();
-  await refreshSessions();           // also loads topics for current session
-  await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels(), loadMcpConfig(), loadQuotas()]);
-  // Live turn shells are created EARLY in onHello (before model data loads) —
-  // currentModelLabel() then fell back to a bare "assistant". Now that model
-  // data is in, fix every live turn's header label.
-  for (const ts of Object.values(state.turns)) {
-    const who = ts.assistantEl?.querySelector('.who');
-    if (who) who.textContent = currentModelLabel();
-  }
-  if (state.currentSessionId) {
-    const want = state.viewTopic[state.currentSessionId];
-    const valid = want && curTopics().some((tp) => tp.id === want) ? want : mostRecentTopicId();
-    await selectTopic(valid, { forceHistory: true });
-  }
-  else renderStreamEmpty(t('empty.noSessions'));
-  updateComposerState();
-  // Token persistence policy (opt-in): remember in this browser ↔ memory-only.
-  try {
-    if (state.rememberToken) {
-      if (authToken) localStorage.setItem('ia.token', authToken);
-    } else {
-      localStorage.removeItem('ia.token');
+    try {
+      const savedTopics = JSON.parse(localStorage.getItem('ia.viewTopic') || '{}');
+      for (const [sid, tid] of Object.entries(savedTopics)) {
+        if (!state.viewTopic[sid]) state.viewTopic[sid] = tid;
+      }
+    } catch { }
+    // Persist the resolved session immediately (not only on explicit switches) so
+    // the next visit restores whatever was active when the page was last closed.
+    try { if (state.currentSessionId) localStorage.setItem('ia.session', state.currentSessionId); } catch { }
+    renderRouterSeg();
+    renderWsSwitcher();
+    renderApprovalDock();
+    await refreshSessions();           // also loads topics for current session
+    await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels(), loadMcpConfig(), loadQuotas()]);
+    // Live turn shells are created EARLY in onHello (before model data loads) —
+    // currentModelLabel() then fell back to a bare "assistant". Now that model
+    // data is in, fix every live turn's header label.
+    for (const ts of Object.values(state.turns)) {
+      const who = ts.assistantEl?.querySelector('.who');
+      if (who) who.textContent = currentModelLabel();
     }
-  } catch { }
-  refreshTopbarChips(null);
-  mountBusyPlaceholders();
-  bootFinish();
+    if (state.currentSessionId) {
+      const want = state.viewTopic[state.currentSessionId];
+      const valid = want && curTopics().some((tp) => tp.id === want) ? want : mostRecentTopicId();
+      await selectTopic(valid, { forceHistory: true });
+    }
+    else renderStreamEmpty(t('empty.noSessions'));
+    updateComposerState();
+    // Token persistence policy (opt-in): remember in this browser ↔ memory-only.
+    try {
+      if (state.rememberToken) {
+        if (authToken) localStorage.setItem('ia.token', authToken);
+      } else {
+        localStorage.removeItem('ia.token');
+      }
+    } catch { }
+    refreshTopbarChips(null);
+    mountBusyPlaceholders();
+  } finally {
+    if (firstHello) bootFinish();
+  }
 }
 
 function mostRecentTopicId() {
