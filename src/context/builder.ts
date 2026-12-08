@@ -142,6 +142,7 @@ export function buildMainContext(input: {
   language?: LanguageConfig;
   modelId?: string;
   rulesBlock?: string;
+  selfConfigBlock?: string;
   pendingVerificationsBlock?: string;
   topicTodos?: TopicTodoItem[];
   todoTokenBudget?: number;
@@ -167,10 +168,11 @@ export function buildMainContext(input: {
     : "";
   const coreMemoryText = input.coreMemoryPrefix?.trim() ?? "";
   const rulesText = input.rulesBlock?.trim() ?? "";
+  const selfConfigText = input.selfConfigBlock?.trim() ?? "";
   const systemBaseText = [systemPrompt, coreMemoryText, cardText, workingStateText]
     .filter((block) => block.length > 0)
     .join("\n\n");
-  const mergedSystem = [systemPrompt, rulesText, coreMemoryText, cardText, workingStateText]
+  const mergedSystem = [systemPrompt, selfConfigText, rulesText, coreMemoryText, cardText, workingStateText]
     .filter((block) => block.length > 0)
     .join("\n\n");
   messages.push({ role: "system", content: mergedSystem });
@@ -182,6 +184,13 @@ export function buildMainContext(input: {
     source: "stable prompt + core memory + topic card + working state",
     tokens: estimateTokens(systemBaseText),
   });
+  if (selfConfigText) {
+    composition.push({
+      block: "self-config",
+      source: "self-configuration guide",
+      tokens: estimateTokens(selfConfigText),
+    });
+  }
   if (rulesText) {
     composition.push({
       block: "rules",

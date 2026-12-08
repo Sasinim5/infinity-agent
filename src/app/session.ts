@@ -1,5 +1,6 @@
 import { buildMainContext } from "../context/builder";
 import { loadRulesForSession, type LoadedRules } from "../context/rules";
+import { buildSelfConfigBlock, resolveWebPort } from "../context/selfconfig";
 import type { ImageContent, Usage } from "../model/port";
 import type { ArbitrationVerdict } from "../memory/service";
 import type { SessionRow, TopicRow } from "../store/db";
@@ -719,6 +720,11 @@ export class SessionRuntime {
         now: new Date(),
         coreMemoryPrefix,
         rulesBlock: this.loadedRules.block,
+        selfConfigBlock: buildSelfConfigBlock({
+          startupCwd: this.ctx.startupCwd,
+          dataDirAbs: this.ctx.dataDirAbs,
+          webPort: resolveWebPort(config.web.port),
+        }),
         webResultsBlock: webPreRetrieve.block,
         injectedMemoryBlock: [kbInjection.block, memoryInjection.injectedBlock]
           .filter((block) => block.trim().length > 0)
