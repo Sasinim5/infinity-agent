@@ -37,21 +37,23 @@ function insertSessionTopic(store: AgentStore, sessionId: string, topicId: strin
 
 function insertTask(
   store: AgentStore,
-  input: { sessionId: string; topicId: string; status: string; updatedAt: string },
+  input: { sessionId: string; topicId: string; status: string; updatedAt: string; attemptId?: number; reportAttemptId?: number | null },
 ): number {
   const now = new Date().toISOString();
   const result = store.db
     .query(
-      "INSERT INTO tasks (session_id, parent_topic_id, topic_id, prompt, status, created_at, updated_at) VALUES (?1, ?2, ?2, 'p', ?3, ?4, ?5)",
+      "INSERT INTO tasks (session_id, parent_topic_id, topic_id, prompt, status, created_at, updated_at, attempt_id, report_attempt_id) VALUES (?1, ?2, ?2, 'p', ?3, ?4, ?5, ?6, ?7)",
     )
-    .run(input.sessionId, input.topicId, input.status, now, input.updatedAt);
+    .run(
+      input.sessionId,
+      input.topicId,
+      input.status,
+      now,
+      input.updatedAt,
+      input.attemptId ?? 1,
+      input.reportAttemptId ?? null,
+    );
   return Number(result.lastInsertRowid);
-}
-
-function insertAssistantMessage(store: AgentStore, sessionId: string, topicId: string, createdAt: string): void {
-  store.db
-    .query("INSERT INTO messages (session_id, topic_id, role, content, created_at, token_estimate) VALUES (?1, ?2, 'assistant', 'report', ?3, 1)")
-    .run(sessionId, topicId, createdAt);
 }
 
 const idleModel: ModelPort = {
@@ -89,14 +91,20 @@ function makeService(store: AgentStore, model: ModelPort = idleModel): TaskServi
   });
 }
 
-describe("restart recovery attempt scoping (F-03)", () => {
-  test("old attempt's report does NOT resurrect a crashed revision", async () => {
+describe("restart recovery attempt scoping (F-03/IA-004)", () => {
+  test("old attempt's report stamp does NOT resurrect a crashed revision", async () => {
     const store = await makeStore();
     insertSessionTopic(store, "s1", "t1");
-    const attemptStart = new Date(Date.now() - 60_000).toISOString();
-    const taskId = insertTask(store, { sessionId: "s1", topicId: "t1", status: "running", updatedAt: attemptStart });
-    // Report from attempt 1, written BEFORE the current attempt started.
-    insertAssistantMessage(store, "s1", "t1", new Date(Date.now() - 120_000).toISOString());
+    // Attempt 2 is running (revise bumped attempt_id); the only report on
+    // record belongs to attempt 1.
+    const taskId = insertTask(store, {
+      sessionId: "s1",
+      topicId: "t1",
+      status: "running",
+      updatedAt: new Date(Date.now() - 60_000).toISOString(),
+      attemptId: 2,
+      reportAttemptId: 1,
+    });
     const service = makeService(store);
     service.start();
     service.stop();
@@ -105,12 +113,17 @@ describe("restart recovery attempt scoping (F-03)", () => {
     expect(service.consumeRecoveredPendingReview()).toEqual([]);
   });
 
-  test("current attempt's report recovers into pending_review and is swept", async () => {
+  test("current attempt's report stamp recovers into pending_review and is swept", async () => {
     const store = await makeStore();
     insertSessionTopic(store, "s1", "t1");
-    const attemptStart = new Date(Date.now() - 60_000).toISOString();
-    const taskId = insertTask(store, { sessionId: "s1", topicId: "t1", status: "running", updatedAt: attemptStart });
-    insertAssistantMessage(store, "s1", "t1", new Date(Date.now() - 30_000).toISOString());
+    const taskId = insertTask(store, {
+      sessionId: "s1",
+      topicId: "t1",
+      status: "running",
+      updatedAt: new Date(Date.now() - 60_000).toISOString(),
+      attemptId: 2,
+      reportAttemptId: 2,
+    });
     const service = makeService(store);
     service.start();
     service.stop();

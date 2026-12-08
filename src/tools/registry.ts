@@ -350,6 +350,13 @@ export class ToolRegistry {
   private readonly autoApproveMcp: boolean;
   private readonly mcpToolNames = new Set<string>();
   private readonly mcpReadOnlyTools = new Set<string>();
+  /** IA-002: an MCP call was aborted mid-flight — server-side completion is
+      unconfirmed, so file claims must not be released immediately. */
+  private mcpAbortUnconfirmed = false;
+
+  hadUnconfirmedMcpAbort(): boolean {
+    return this.mcpAbortUnconfirmed;
+  }
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
   private readonly writeGate?: (absolutePath: string) => void;
   private readonly supportsVision: () => boolean;
@@ -471,7 +478,17 @@ export class ToolRegistry {
               await this.captureSnapshotIfNeeded(abs, await readFileIfExists(abs));
             }
           }
-          return manager.callTool(target, args, ctx?.signal);
+          try {
+            return await manager.callTool(target, args, ctx?.signal);
+          } catch (error) {
+            if ((error as { name?: string }).name === "AbortError") {
+              // REVIEW IA-002: we stopped WAITING; the server-side operation
+              // may still complete. Mark it so the task layer can hold file
+              // claims instead of pretending the side effect is gone.
+              this.mcpAbortUnconfirmed = true;
+            }
+            throw error;
+          }
         },
       });
       this.mcpToolNames.add(def.namespacedName);
