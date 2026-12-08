@@ -209,7 +209,7 @@ class StdioTransport implements McpTransport {
       this.child.kill("SIGKILL");
       return;
     }
-    void killProcessTree(pid);
+    void killProcessTree(pid, () => this.child.kill());
   }
 
   private onData(chunk: string): void {

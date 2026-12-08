@@ -6,16 +6,6 @@
     "main"
   ],
   "permissions": [
-    "core:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/infinity-agent-server",
-          "sidecar": true
-        }
-      ]
-    },
-    "dialog:default"
+    "core:default"
   ]
 }
