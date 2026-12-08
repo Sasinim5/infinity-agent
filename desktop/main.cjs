@@ -1,10 +1,11 @@
 'use strict';
 
-const { app, BrowserWindow, WebContentsView, dialog, ipcMain, screen, shell, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, dialog, ipcMain, screen, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const http = require('node:http');
+const { fileURLToPath } = require('node:url');
 const { spawn } = require('node:child_process');
 
 const APP_TITLE = 'Infinity Agent';
@@ -29,9 +30,10 @@ let readyTimer = null;
 let closing = false;
 let quitting = false;
 let restarting = false;
+let gracefulDone = false;
 let logPath = '';
+let closeFlowPromise = null;
 
-const browserSession = session.fromPartition(BROWSER_PARTITION);
 const tabs = new Map();
 let activeTabId = null;
 let tabSeq = 0;
@@ -161,8 +163,9 @@ function parseUrlSafe(url) {
 function isBootFileUrl(rawUrl) {
   const u = parseUrlSafe(rawUrl);
   if (!u || u.protocol !== 'file:') return false;
-  const filePath = path.resolve(decodeURIComponent(u.pathname));
-  return filePath === path.resolve(bootFilePath());
+  const filePath = path.normalize(fileURLToPath(u));
+  const bootPath = path.normalize(path.resolve(bootFilePath()));
+  return process.platform === 'win32' ? filePath.toLowerCase() === bootPath.toLowerCase() : filePath === bootPath;
 }
 
 function isAppUrl(rawUrl) {
@@ -307,10 +310,12 @@ function createTab(initialUrl) {
     openPaneUrl(url, true).catch((err) => ringPush(tab.errors, `[window.open] ${err.message}`));
     return { action: 'deny' };
   });
-  wc.on('will-navigate', (event, url) => {
+  const blockNonHttpNavigation = (event, url) => {
     const u = parseUrlSafe(url);
-    if (!u || !['http:', 'https:', 'file:'].includes(u.protocol)) event.preventDefault();
-  });
+    if (!u || !['http:', 'https:'].includes(u.protocol)) event.preventDefault();
+  };
+  wc.on('will-navigate', blockNonHttpNavigation);
+  wc.on('will-redirect', blockNonHttpNavigation);
   wc.on('console-message', (...args) => {
     let level = 0;
     let message = '';
@@ -542,6 +547,7 @@ async function bridgeScreenshot(tab) {
     paneBounds = { x: 0, y: 0, width: 1280, height: 800 };
   }
   applyPaneAttachment();
+  await new Promise((resolve) => setTimeout(resolve, 120));
   let image = await tab.view.webContents.capturePage();
   paneVisible = oldVisible;
   paneBounds = oldBounds;
@@ -776,7 +782,6 @@ async function startSidecar() {
         clearReadyTimer();
         sendBootStatus('服务已就绪，正在加载界面…', 60);
         mainWindow.loadURL(`${appOrigin()}/?token=${encodeURIComponent(ready.token)}`).then(() => {
-          applyNavPolicy(mainWindow.webContents);
           pushBrowserState();
         }).catch((err) => appendLog(`[desktop] loadURL failed: ${err.message}`));
         continue;
@@ -888,35 +893,42 @@ function applyNavPolicy(wc) {
   });
 }
 
-async function handleClose(event) {
-  if (quitting || closing) return;
-  event.preventDefault();
-  closing = true;
-  try {
-    const activity = await apiRequest('GET', '/api/activity', 3000);
-    const active = (activity?.activeTurns || 0) + (activity?.runningTasks || 0) + (activity?.runningShells || 0);
-    if (active > 0) {
-      const choice = await dialog.showMessageBox(mainWindow, {
-        type: 'warning',
-        title: APP_TITLE,
-        message: `还有 ${active} 个任务/命令在运行，关闭会中断它们。确定退出？`,
-        buttons: ['退出', '取消'],
-        defaultId: 1,
-        cancelId: 1,
-        noLink: true,
-      });
-      if (choice.response !== 0) {
-        closing = false;
-        return;
+async function runGracefulCloseFlow() {
+  if (closeFlowPromise) return closeFlowPromise;
+  closeFlowPromise = (async () => {
+    if (quitting || gracefulDone) return;
+    closing = true;
+    try {
+      const activity = await apiRequest('GET', '/api/activity', 3000);
+      const active = (activity?.activeTurns || 0) + (activity?.runningTasks || 0) + (activity?.runningShells || 0);
+      if (active > 0) {
+        const choice = await dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          title: APP_TITLE,
+          message: `还有 ${active} 个任务/命令在运行，关闭会中断它们。确定退出？`,
+          buttons: ['退出', '取消'],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true,
+        });
+        if (choice.response !== 0) return;
       }
+      await stopSidecar();
+      gracefulDone = true;
+      quitting = true;
+      app.quit();
+    } finally {
+      closing = false;
+      closeFlowPromise = null;
     }
-    quitting = true;
-    await stopSidecar();
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
-    app.quit();
-  } finally {
-    closing = false;
-  }
+  })();
+  return closeFlowPromise;
+}
+
+async function handleClose(event) {
+  if (quitting || gracefulDone) return;
+  event.preventDefault();
+  void runGracefulCloseFlow();
 }
 
 function createWindow() {
@@ -960,6 +972,8 @@ function registerIpc() {
   });
   ipcMain.handle('ia:browser-set-bounds', (event, rect) => {
     assertTrusted(event);
+    const prevVisible = paneVisible;
+    const prevBounds = paneBounds ? { ...paneBounds } : null;
     if (rect === null) {
       paneVisible = false;
       paneBounds = null;
@@ -970,7 +984,16 @@ function registerIpc() {
       paneBounds = parsed;
     }
     applyPaneAttachment();
-    pushBrowserState();
+    const sameVisible = prevVisible === paneVisible;
+    const sameBounds = (prevBounds === null && paneBounds === null)
+      || (prevBounds && paneBounds
+        && prevBounds.x === paneBounds.x
+        && prevBounds.y === paneBounds.y
+        && prevBounds.width === paneBounds.width
+        && prevBounds.height === paneBounds.height);
+    if (!(sameVisible && sameBounds)) {
+      pushBrowserState();
+    }
     return { ok: true };
   });
   ipcMain.handle('ia:browser-navigate', async (event, arg) => {
@@ -1048,10 +1071,13 @@ if (!app.requestSingleInstanceLock()) {
     });
   });
 
-  app.on('before-quit', () => {
-    quitting = true;
-    ensureSyncKilled();
-    saveWindowState();
+  app.on('before-quit', (event) => {
+    if (gracefulDone || !sidecar || sidecar.exitCode !== null) {
+      quitting = true;
+      return;
+    }
+    event.preventDefault();
+    void runGracefulCloseFlow();
   });
   app.on('will-quit', () => {
     ensureSyncKilled();
