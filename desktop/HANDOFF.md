@@ -108,7 +108,7 @@ Secrets：`CSC_LINK`、`CSC_KEY_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PAS
 
 ## 7. 验收清单
 
-- [ ] 生命周期：开即起、关即停；有运行任务时出现关闭确认。
+- [ ] 生命周期：开即起、关即停；有运行任务时出现关闭确认（窗口关闭与 macOS Cmd+Q 走同一确认/优雅停机流程）。
 - [ ] 启动体验：阶段 1/阶段 2 正常串联，无遮罩残留。
 - [ ] 窗口状态：位置/尺寸/最大化能持久化且多屏可见。
 - [ ] 浏览器面板 UI：
@@ -131,9 +131,10 @@ Electron `userData` 由 `productName`（Infinity Agent）决定；`IA_HOME` 指�
 1. 未实机构建/运行，存在集成风险。
 2. Electron `console-message` 事件签名在版本间有差异，代码已做兼容分支但需验证。
 3. `capturePage` 在隐藏 view 场景依赖 Electron 行为，已做临时显示兜底。
-4. mac 签名/公证时 sidecar entitlements（JIT）是否稳定保留，需要打包后检查。
-5. 包体积预估 150MB+。
-6. `electron-builder` v26 的 `mac.notarize` 已配置；若版本差异需按官方文档复核字段行为。
+4. 已限制 pane 页面内跳转仅允许 http/https；`file:` 只允许通过 agent 的程序化 `open` 入口。
+5. mac 签名/公证时 sidecar entitlements（JIT）是否稳定保留，需要打包后检查。
+6. 包体积预估 150MB+。
+7. `electron-builder` v26 的 `mac.notarize` 已配置；若版本差异需按官方文档复核字段行为。
 
 ## 10. 约束
 

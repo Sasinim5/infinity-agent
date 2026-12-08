@@ -251,11 +251,11 @@ function desktopBrowserRenderTabs() {
 function desktopBrowserApplyState(payload) {
   if (!payload || typeof payload !== 'object') return;
   if (payload.__show__) {
-    desktopBrowserShow(true);
+    if (!desktopBrowser.open) desktopBrowserShow(true);
     return;
   }
   desktopBrowser.state = payload;
-  if (payload.visible) desktopBrowserShow(true);
+  if (payload.visible && !desktopBrowser.open) desktopBrowserShow(true);
   desktopBrowserRenderTabs();
 }
 
