@@ -1,7 +1,18 @@
 # 桌面端交接文档（Electron + Bun sidecar）
 
-> 分支：`desktop-app`
+> 分支：`desktop-app`（基于 main `a2bd03b`）
 > 状态：代码已迁移到 Electron；当前环境未安装依赖，未编译/运行验证。
+
+## ⚠ 合并前必读
+
+本分支的**所有代码都没有编译或运行过**，只经过人工审查。**不要直接合并进 main**，请按以下顺序操作：
+
+1. **只导入成分支**：`git fetch <路径> desktop-app:desktop-app`，然后 `git checkout desktop-app`。如果 main 在 `a2bd03b` 之后有新提交，先把 main 合进本分支解决冲突，重点检查 `src/server/index.ts`、`src/tools/registry.ts`、`web/public/app.js`。
+2. **先做 Web 版回归测试（最重要）**：本分支改动了非桌面路径，包括 shutdown 改为异步、shell 进程登记和结束进程树、端口与 Origin 校验、shell 工具描述、Web UI 启动遮罩、Markdown 链接、子任务浏览器工具分类。
+   - `bun run typecheck` 通过。
+   - 用 `web.bat` / `bun run web` 按平时的方式跑一轮：对话、并行子任务、shell 长命令与超时、MCP、Ctrl+C 关闭服务（确认 shell 和 MCP 子进程都被清理）、浏览器打开时启动遮罩能正常消失、没有 token 时 token 输入框可用。
+3. **再验证桌面端**：按第 5、7 节构建并逐项验收。
+4. 两步都通过后再合并进 main。如果桌面端一时修不完，可以先只合服务端和 Web 部分（第 3 节），`desktop/` 留在分支上继续修。
 
 ---
 
