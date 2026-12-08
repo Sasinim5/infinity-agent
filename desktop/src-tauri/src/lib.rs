@@ -167,6 +167,15 @@ fn tail_log(path: &Path, max_lines: usize) -> String {
     q.into_iter().collect::<Vec<_>>().join("\n")
 }
 
+fn set_main_status(app: &tauri::AppHandle, status: &str, percent: u8) {
+    if let Some(window) = app.get_webview_window("main") {
+        let escaped = serde_json::to_string(status).unwrap_or_else(|_| "\"正在启动服务…\"".to_string());
+        let _ = window.eval(
+            format!("window.__iaSetStatus && window.__iaSetStatus({escaped}, {percent});").as_str(),
+        );
+    }
+}
+
 fn show_error(app: &tauri::AppHandle, message: &str) {
     if let Some(window) = app.get_webview_window("main") {
         let escaped = serde_json::to_string(message).unwrap_or_else(|_| "\"启动失败\"".to_string());
@@ -266,6 +275,7 @@ fn setup_sidecar(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
         let mut slot = state.child.lock().expect("lock child");
         *slot = Some(child);
     }
+    set_main_status(&app_handle, "正在启动服务…", 20);
 
     #[cfg(windows)]
     if let Some(job) = create_job_object_for_pid(child_pid) {
@@ -291,6 +301,7 @@ fn setup_sidecar(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
                                     runtime.port = Some(ready.port);
                                     runtime.token = Some(ready.token.clone());
                                 }
+                                set_main_status(&app_for_events, "服务已就绪，正在加载界面…", 60);
                                 if let Some(window) = app_for_events.get_webview_window("main") {
                                     let url = format!("http://127.0.0.1:{}/?token={}", ready.port, ready.token);
                                     if let Ok(parsed) = url::Url::parse(&url) {

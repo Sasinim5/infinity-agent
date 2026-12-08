@@ -30,10 +30,12 @@
       {
         "label": "main",
         "title": "Infinity Agent",
+        "url": "index.html",
         "width": 1280,
         "height": 860,
         "resizable": true,
-        "center": true
+        "center": true,
+        "backgroundColor": "#0f1115"
       }
     ],
     "security": {

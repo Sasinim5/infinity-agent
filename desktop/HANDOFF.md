@@ -24,15 +24,17 @@ Tauri 壳 (Rust, desktop/src-tauri)
   │     cwd: 用户主目录
   │     Windows: 立即把 sidecar 放进 Job Object (KILL_ON_JOB_CLOSE)
   ├─ 读 sidecar stdout，收到 `IA_READY {"port":N,"token":"..."}`
+  │     → `desktop/ui/index.html`（阶段 1 启动画面）更新进度
   │     → 主窗口 navigate 到 http://127.0.0.1:N/?token=...
-  │     → 30s 未就绪 / sidecar 提前退出 → 加载页显示日志尾部
+  │     → `web/public/index.html`（阶段 2 启动遮罩）继续进度，收到 hello 后淡出
+  │     → 30s 未就绪 / sidecar 提前退出 → 主窗口启动层显示错误日志
   └─ 关闭窗口:
         GET /api/activity → 有运行中的轮次/任务/命令 → 弹窗确认
         POST /api/shutdown → 最多等 5s → 仍未退出则强杀
         → app.exit(0)
 ```
 
-`desktop/ui/index.html` 只是启动时显示的加载页。服务就绪后，窗口会跳转到服务端提供的真实 UI。
+启动体验分两段：桌面本地页负责服务启动进度（阶段 1），服务页内嵌遮罩负责 Web UI 初始化进度（阶段 2），最终淡出后才露出功能区。
 
 ## 3. 服务端改动
 
@@ -59,7 +61,9 @@ Tauri 壳 (Rust, desktop/src-tauri)
 - `scripts/build-sidecar.ts`：`bun run build:sidecar <triple>`，把 sidecar 编译到 `desktop/src-tauri/binaries/infinity-agent-server-<triple>[.exe]`
 - `desktop/package.json`：只依赖 `@tauri-apps/cli`，**和根目录的 `bun.lock` 无关**
 - `desktop/src-tauri/`：`Cargo.toml`、`build.rs`、`tauri.conf.json`、`capabilities/default.json`（只有 `core:default`）、`entitlements.plist`、`src/main.rs`、`src/lib.rs`
-- `desktop/ui/index.html`：加载页，提供 `window.__iaSetError(text)`
+- `desktop/ui/index.html`：阶段 1 启动画面，提供 `window.__iaSetStatus(text, percent?)`、`window.__iaSetError(text)`
+- `web/public/index.html`：阶段 2 启动遮罩（内联样式与骨架，确保 `app.js` 前先渲染）
+- `web/public/app.js`：阶段 2 进度推进、hello 后淡出、20s 超时提示（仅首次加载，重连不再显示）
 - `desktop/app-icon.png`：1024×1024 占位图标；`icons/` 目录由 `tauri icon` 生成，不提交到 git
 - `.github/workflows/desktop.yml`：CI
 - `desktop/README.md`：构建说明
@@ -97,14 +101,17 @@ npx tauri build      # 打包
 - [ ] `bun run build:sidecar` 生成可执行文件，并且可以单独运行：`IA_DESKTOP=1 IA_PORT=0 ./infinity-agent-server-xxx` 输出 `IA_READY`
 
 ### 7.2 生命周期
-- [ ] 双击打开应用：先显示加载页，几秒内进入 UI
+- [ ] 双击打开应用：主窗口立即可见并显示启动动画（阶段 1），状态/进度按阶段推进
+- [ ] 服务就绪后切到服务页时无白屏闪烁（`tauri.conf.json` 的 `backgroundColor` 生效）
+- [ ] 功能区只在 hello 与初始数据加载完成后出现（阶段 2 覆盖层淡出）
+- [ ] WebSocket 断线重连不会重新显示启动覆盖层（只在首次加载显示）
 - [ ] 应用运行过程中，服务**不会**自行退出（以前遇到过 stdin 被关闭导致服务立即退出的问题，已修复，需要确认）
 - [ ] 空闲时关闭窗口：不弹窗，直接退出；任务管理器或活动监视器里没有残留的 `infinity-agent-server`
 - [ ] 正在执行一个很长的 shell 命令时（如 `Start-Sleep 300` / `sleep 300`）关闭窗口：弹出确认框。选择取消，应用继续运行；选择确定，应用退出，并且 powershell/bash 进程也被结束
 - [ ] 配置了 MCP 时关闭应用：MCP 子进程被结束
 - [ ] Windows：在任务管理器里强制结束壳进程，sidecar 和它的子进程应该随 Job Object 一起结束
 - [ ] 第二次双击应用：聚焦已经打开的窗口，不会启动第二个服务
-- [ ] 删除或破坏 sidecar 后启动：加载页显示错误和日志尾部
+- [ ] 删除或破坏 sidecar 后启动：主窗口启动层显示错误与日志尾部，关闭窗口可退出并清理 sidecar
 
 ### 7.3 macOS 签名
 - [ ] 安装签名后的 `.dmg`，双击能直接打开，不被 Gatekeeper 拦截
@@ -140,6 +147,7 @@ npx tauri build      # 打包
 7. **Windows 未签名**：首次运行时会被 SmartScreen 拦截，点击“更多信息 → 仍要运行”即可。另外，Bun 编译出来的 exe 偶尔会被 Defender 误报。
 8. **图标**：目前是占位图标，替换 `desktop/app-icon.png` 后重新执行 `tauri icon` 即可。
 9. **自动更新**：没有实现，后续可以接入 `tauri-plugin-updater`，需要额外的更新签名密钥。
+10. **启动遮罩依赖 hello**：阶段 2 覆盖层在 20s 超时后只显示提示，不会自动重载；若服务稍后恢复，收到 hello 仍会自动淡出。
 
 ## 10. 修改时请保持的约束
 

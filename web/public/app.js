@@ -167,6 +167,61 @@ const state = {
   helloDone: false,
 };
 
+const boot = {
+  done: false,
+  timeoutId: null,
+};
+
+function bootSetStatus(text, percent) {
+  if (boot.done) return;
+  const overlay = $('bootOverlay');
+  if (!overlay) return;
+  const statusEl = $('bootStatus');
+  const percentEl = $('bootPercent');
+  const fillEl = $('bootFill');
+  if (statusEl && text) statusEl.textContent = text;
+  if (typeof percent === 'number' && Number.isFinite(percent)) {
+    const v = Math.max(0, Math.min(100, percent));
+    if (percentEl) percentEl.textContent = `${Math.round(v)}%`;
+    if (fillEl) fillEl.style.width = `${v}%`;
+  }
+}
+
+function bootSetError(text) {
+  if (boot.done) return;
+  const overlay = $('bootOverlay');
+  if (!overlay) return;
+  overlay.classList.add('error');
+  const statusEl = $('bootStatus');
+  const errorEl = $('bootError');
+  const hintEl = $('bootHint');
+  if (statusEl) statusEl.textContent = t('boot.failed');
+  if (errorEl) errorEl.textContent = text || t('boot.timeout');
+  if (hintEl) hintEl.textContent = t('boot.timeout');
+}
+
+function bootFinish() {
+  if (boot.done) return;
+  if (boot.timeoutId) {
+    clearTimeout(boot.timeoutId);
+    boot.timeoutId = null;
+  }
+  bootSetStatus(t('boot.done'), 100);
+  const overlay = $('bootOverlay');
+  boot.done = true;
+  if (!overlay) return;
+  overlay.classList.add('done');
+  setTimeout(() => overlay.remove(), 340);
+}
+
+function bootInit() {
+  bootSetStatus(t('boot.connectingService'), 60);
+  if (boot.timeoutId) clearTimeout(boot.timeoutId);
+  boot.timeoutId = setTimeout(() => {
+    if (!boot.done) bootSetError(t('boot.timeout'));
+  }, 20000);
+}
+
 const curTopics = () => state.topics[state.currentSessionId] || [];
 const curTopicId = () => state.viewTopic[state.currentSessionId] || null;
 const topicTitle = (id) => {
@@ -212,7 +267,14 @@ function connect() {
   ws = sock;
   // Guard every handler by socket identity so a stale socket's events never
   // schedule reconnects or dispatch into the current session.
-  sock.onopen = () => { if (ws !== sock) return; wsAlive = true; wsBackoff = 1000; lastFrameAt = Date.now(); showConn('ok', t('app.connected')); };
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    wsAlive = true;
+    wsBackoff = 1000;
+    lastFrameAt = Date.now();
+    showConn('ok', t('app.connected'));
+    if (!state.helloDone) bootSetStatus(t('boot.connectingService'), 72);
+  };
   sock.onmessage = (ev) => { if (ws !== sock) return; lastFrameAt = Date.now(); let msg; try { msg = JSON.parse(ev.data); } catch { return; } dispatch(msg); };
   sock.onclose = () => { if (ws !== sock) return; wsAlive = false; scheduleReconnect(); };
   sock.onerror = () => { try { sock.close(); } catch { } };
@@ -311,6 +373,7 @@ function dispatch(msg) {
 
 /* ---------------- hello / full refresh ---------------- */
 async function onHello(msg) {
+  if (!state.helloDone) bootSetStatus(t('boot.loadingSessions'), 88);
   state.helloDone = true;
   state.sessions = msg.sessions || [];
   state.routerMode = (msg.config && msg.config.routerMode) || 'off';
@@ -389,6 +452,7 @@ async function onHello(msg) {
   } catch { }
   refreshTopbarChips(null);
   mountBusyPlaceholders();
+  bootFinish();
 }
 
 function mostRecentTopicId() {
@@ -2945,11 +3009,13 @@ window.onLangChange = () => {
   if (state.currentTodos) renderTodos(state.currentTodos);
   loadTasks(); loadKb(); loadRules();
   applyI18n($('settingsOverlay'));
+  if (!boot.done) bootSetStatus(state.helloDone ? t('boot.loadingSessions') : t('boot.connectingService'));
 };
 
 /* ---------------- boot ---------------- */
 bind();
 setLang(LANG);
+bootInit();
 renderTopics();
 renderStreamEmpty(t('app.connecting'));
 renderRouterSeg();
