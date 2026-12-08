@@ -31,6 +31,10 @@ interface TaskRow {
   verify_commands: string | null;
   model_spec: string | null;
   model_name: string | null;
+  /** Explicit execution-round identity (REVIEW IA-004): bumped on every
+      revise/continue re-queue; the report write stamps report_attempt_id. */
+  attempt_id: number;
+  report_attempt_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -225,6 +229,11 @@ export class TaskService {
     return list;
   }
 
+  /** IA-002: tasks cancelled while an MCP operation was in flight — their
+      file claims are held for the MCP call timeout instead of released
+      immediately, so a late server-side write can't race a new claimant. */
+  private readonly mcpAbortUnconfirmedTasks = new Set<number>();
+
   private claimKey(path: string): string {
     // REVIEW F-09: realpath-based identity — symlink/junction aliases of the
     // same file must map to the same claim key.
@@ -316,16 +325,14 @@ export class TaskService {
     //   dispatcher can re-dispatch the remainder.
     // Only rows predating THIS process are examined — never live work.
     const zombies = this.store.db
-      .query("SELECT id, topic_id, session_id, updated_at FROM tasks WHERE status = 'running' AND updated_at < ?1")
-      .all(this.processStartedAt) as Array<{ id: number; topic_id: string; session_id: string; updated_at: string }>;
+      .query("SELECT id, topic_id, session_id, attempt_id, report_attempt_id FROM tasks WHERE status = 'running' AND updated_at < ?1")
+      .all(this.processStartedAt) as Array<{ id: number; topic_id: string; session_id: string; attempt_id: number; report_attempt_id: number | null }>;
     for (const z of zombies) {
-      // REVIEW F-03: only a report written DURING the current attempt counts
-      // (created after the running transition). An older attempt's report must
-      // not resurrect a crashed revision into pending_review.
-      const hasReport = this.store.db
-        .query("SELECT COUNT(*) AS n FROM messages WHERE topic_id = ?1 AND role = 'assistant' AND created_at > ?2")
-        .get(z.topic_id, z.updated_at) as { n: number };
-      if (hasReport.n > 0) {
+      // REVIEW IA-004: explicit attempt identity — only a report stamped with
+      // the CURRENT attempt counts. A crashed revision keeps the old attempt's
+      // stamp and is correctly interrupted, no timestamp inference.
+      const hasReport = z.report_attempt_id !== null && z.report_attempt_id === z.attempt_id;
+      if (hasReport) {
         this.store.db
           .query("UPDATE tasks SET status = 'pending_review', updated_at = ?1 WHERE id = ?2")
           .run(nowIso(), z.id);
@@ -660,7 +667,7 @@ export class TaskService {
     // REVIEW IA-006: context-update message + re-queue commit atomically.
     const continueTx = this.store.db.transaction(() => {
       const transitioned = this.store.db
-        .query("UPDATE tasks SET status = 'queued', continue_count = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending_review'")
+        .query("UPDATE tasks SET status = 'queued', continue_count = ?1, attempt_id = attempt_id + 1, updated_at = ?2 WHERE id = ?3 AND status = 'pending_review'")
         .run(continueN, nowIso(), task.id);
       if (transitioned.changes === 0) {
         throw new Error("status-changed");
@@ -819,7 +826,7 @@ export class TaskService {
     // REVIEW IA-006: all three writes commit or roll back together.
     const reviseTx = this.store.db.transaction(() => {
       const transitioned = this.store.db
-        .query("UPDATE tasks SET status = 'queued', revision_count = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending_review'")
+        .query("UPDATE tasks SET status = 'queued', revision_count = ?1, attempt_id = attempt_id + 1, updated_at = ?2 WHERE id = ?3 AND status = 'pending_review'")
         .run(revision, nowIso(), id);
       if (transitioned.changes === 0) {
         throw new Error("status-changed");
@@ -932,7 +939,18 @@ export class TaskService {
         .finally(() => {
           this.processing.delete(task.id);
           // All terminal paths funnel through here (done/failed/cancelled).
-          this.releaseFileClaims(task.id);
+          if (this.mcpAbortUnconfirmedTasks.delete(task.id)) {
+            // IA-002: cancel was requested while an MCP operation ran — the
+            // server may still complete it. Hold claims for the MCP call
+            // timeout (60s) instead of releasing into a race.
+            setTimeout(() => this.releaseFileClaims(task.id), 60_000).unref();
+            this.onTaskDoneNotice(
+              task.session_id,
+              `[task #${task.id}] cancelled with an MCP operation in flight — server-side completion unconfirmed; its file claims are held for 60s`,
+            );
+          } else {
+            this.releaseFileClaims(task.id);
+          }
           this.lastLive.delete(task.id);
         });
     }
@@ -1173,6 +1191,11 @@ export class TaskService {
       }
     } catch (error) {
       if ((error as { name?: string }).name === "AbortError") {
+        // IA-002: if the abort caught an MCP call mid-flight, the scheduler's
+        // finally must hold this task's file claims instead of releasing them.
+        if (tools.hadUnconfirmedMcpAbort()) {
+          this.mcpAbortUnconfirmedTasks.add(task.id);
+        }
         // REVIEW F-07: conditional transition — a liveness/batch timeout that
         // already marked this task 'failed' must not be overwritten as
         // 'cancelled' when the abort error reaches this branch.
@@ -1215,6 +1238,11 @@ export class TaskService {
       // falling back to the current main model label.
       meta: { model: taskModel.name, mem: 0, conflictCheck: 0 },
     });
+    // IA-004: stamp the report with the attempt that produced it — restart
+    // recovery trusts this identity, not message timestamps.
+    this.store.db
+      .query("UPDATE tasks SET report_attempt_id = ?1 WHERE id = ?2")
+      .run(task.attempt_id ?? 1, task.id);
     this.memoryService.insertExchangeChunk({
       sessionId: task.session_id,
       topicId: topic.id,

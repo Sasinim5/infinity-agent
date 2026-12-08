@@ -497,6 +497,16 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "continue_count")) {
     db.exec("ALTER TABLE tasks ADD COLUMN continue_count INTEGER NOT NULL DEFAULT 0");
   }
+  // Explicit attempt identity (REVIEW IA-004): every execution round (initial,
+  // revise, continue) bumps attempt_id; the report write stamps
+  // report_attempt_id, so restart recovery checks identity instead of
+  // inferring from timestamps.
+  if (!hasColumn(db, "tasks", "attempt_id")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN attempt_id INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!hasColumn(db, "tasks", "report_attempt_id")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN report_attempt_id INTEGER NULL");
+  }
   if (!hasColumn(db, "tasks", "facts_json")) {
     db.exec("ALTER TABLE tasks ADD COLUMN facts_json TEXT NULL");
   }

@@ -74,10 +74,13 @@ describe("verdict atomicity (IA-006)", () => {
     expect(out).toContain("revision 1/3");
     // The scheduler may immediately re-run the task, so assert the atomic
     // commit's evidence rather than the transient status.
-    const row = store.db.query("SELECT revision_count FROM tasks WHERE id = ?1").get(taskId) as {
+    const row = store.db.query("SELECT revision_count, attempt_id FROM tasks WHERE id = ?1").get(taskId) as {
       revision_count: number;
+      attempt_id: number;
     };
     expect(row.revision_count).toBe(1);
+    // IA-004: a revise starts a new execution round.
+    expect(row.attempt_id).toBe(2);
     const feedback = store.db
       .query("SELECT COUNT(*) AS n FROM messages WHERE topic_id = 't1' AND role = 'user' AND content LIKE '%REVIEW FEEDBACK%'")
       .get() as { n: number };
