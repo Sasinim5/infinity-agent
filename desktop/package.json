@@ -1,11 +1,14 @@
 {
   "name": "infinity-agent-desktop",
+  "version": "0.1.0",
   "private": true,
-  "type": "module",
+  "main": "main.cjs",
   "scripts": {
-    "tauri": "tauri"
+    "start": "electron .",
+    "dist": "electron-builder"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0"
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0"
   }
 }

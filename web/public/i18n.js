@@ -23,6 +23,7 @@ en: {
   'topbar.tasksTitle':'Background tasks (/tasks)',
   'topbar.undoTitle':"Undo last turn's file changes (/undo)",
   'topbar.settingsTitle':'Settings — providers, API keys, models (/settings)',
+  'topbar.browser':'Browser',
   'topbar.commands':'Commands',
   /* sidebar + workspace */
   'sidebar.topics':'Topics',
@@ -102,6 +103,7 @@ en: {
   'composer.router':'router:',
   'composer.auto':'auto',
   'composer.auxModel':'· aux model: kimi-for-coding',
+  'browser.empty':'Embedded browser viewport',
   /* inspector */
   'insp.memory':'Memory',
   'insp.kb':'KB',
@@ -451,6 +453,7 @@ zh: {
   'topbar.tasksTitle':'后台任务 (/tasks)',
   'topbar.undoTitle':'撤销上一轮的文件修改 (/undo)',
   'topbar.settingsTitle':'设置——服务商、API Key、模型 (/settings)',
+  'topbar.browser':'浏览器',
   'topbar.commands':'命令',
   /* 左栏 + 工作区 */
   'sidebar.topics':'话题',
@@ -530,6 +533,7 @@ zh: {
   'composer.router':'路由：',
   'composer.auto':'自动',
   'composer.auxModel':'· 辅助模型：kimi-for-coding',
+  'browser.empty':'内置浏览器视图',
   /* 右栏 */
   'insp.memory':'记忆',
   'insp.kb':'知识库',

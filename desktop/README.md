@@ -1,34 +1,40 @@
-# Infinity Agent Desktop (Tauri 2)
+# Infinity Agent Desktop（Electron）
 
-## Local build (manual)
-1. Build sidecar binary from repo root:
-   - `bun run build:sidecar x86_64-pc-windows-msvc`
-   - `bun run build:sidecar aarch64-apple-darwin`
-   - `bun run build:sidecar x86_64-apple-darwin`
-2. Generate icons:
-   - `cd desktop`
-   - `npm install`
-   - `npx tauri icon app-icon.png`
-3. Run desktop app in dev mode:
-   - `npx tauri dev`
-4. Build desktop app:
-   - `npx tauri build -- --target <triple>`
+## 本地构建
 
-## CI secrets
-- `GITHUB_TOKEN` (default token is enough for draft release + artifact upload)
-- Optional mac signing:
-  - `APPLE_SIGNING_IDENTITY`
-  - Any additional Apple cert/provisioning secrets required by your org runner setup
+```bash
+# 根目录
+bun install
+bun run build:sidecar <x86_64-pc-windows-msvc|aarch64-apple-darwin|x86_64-apple-darwin>
 
-## CI matrix
-- `windows-latest` → `x86_64-pc-windows-msvc`
-- `macos-latest` → `aarch64-apple-darwin`
-- `macos-latest` → `x86_64-apple-darwin` (cross-compiled on current macOS runner)
+# 桌面目录
+cd desktop
+npm install
+npm start
 
-Tag builds (`v*`) publish a draft release via `tauri-action`; non-tag builds still upload bundle artifacts from `desktop/src-tauri/target/<triple>/release/bundle`.
+# 打包
+npx electron-builder --win --x64 --publish never
+npx electron-builder --mac --arm64 --publish never
+npx electron-builder --mac --x64 --publish never
+```
 
-## Known risks / unverified points
-- Rust/Tauri APIs were updated without running cargo checks in this change set.
-- macOS signing/notarization is only conditionally wired (identity gate), not end-to-end validated here.
-- Sidecar readiness/close flows rely on `/api/activity` + `/api/shutdown`; behavior depends on the Bun sidecar runtime on each target.
-- Tauri bundling may re-sign binaries. If a signed macOS app crashes on launch, inspect the sidecar inside the `.app` with `codesign -d --entitlements - <path-to-app>/Contents/MacOS/infinity-agent-server` and verify JIT entitlements are present.
+- `npm start`：Electron 壳 + 开发态 sidecar（`bun run src/server/index.ts`，也可用 `IA_SIDECAR_CMD` 覆盖）
+- 打包态 sidecar 来自 `desktop/resources/bin/infinity-agent-server(.exe)`
+
+## 目录
+
+- `main.cjs`：主进程（窗口、sidecar 生命周期、内置浏览器桥）
+- `preload.cjs`：`window.iaDesktop` 安全桥
+- `ui/index.html`：阶段 1 启动页
+- `electron-builder.yml`：打包配置
+- `build/entitlements.mac.plist`：mac Hardened Runtime/JIT 权限
+
+## CI / Secrets
+
+- `CSC_LINK`
+- `CSC_KEY_PASSWORD`
+- `APPLE_ID`
+- `APPLE_APP_SPECIFIC_PASSWORD`
+- `APPLE_TEAM_ID`
+
+Workflow：`.github/workflows/desktop.yml`。未配置 Apple 签名时自动跳过签名变量，Windows/no-sign 场景会设 `CSC_IDENTITY_AUTO_DISCOVERY=false`。

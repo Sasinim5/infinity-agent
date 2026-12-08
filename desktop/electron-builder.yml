@@ -1,0 +1,37 @@
+appId: com.sasinim5.infinityagent
+productName: Infinity Agent
+directories:
+  output: dist
+  buildResources: build
+files:
+  - main.cjs
+  - preload.cjs
+  - ui/**
+extraResources:
+  - from: resources/bin
+    to: bin
+  - from: ../web/public
+    to: web
+icon: app-icon.png
+win:
+  icon: app-icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+mac:
+  icon: app-icon.png
+  target:
+    - dmg
+    - zip
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  binaries:
+    - Contents/Resources/bin/infinity-agent-server
+  notarize: true
