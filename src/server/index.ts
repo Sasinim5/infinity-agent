@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createAppContext } from "../app/context";
+import { initDesktopBridge } from "../desktop/bridge";
 import { ToolRegistry } from "../tools";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
@@ -137,6 +138,9 @@ async function main(): Promise<void> {
   const approvals = new ApprovalRegistry(hub);
   bindApprovals(approvals);
   const desktopMode = process.env.IA_DESKTOP === "1";
+  if (desktopMode) {
+    initDesktopBridge();
+  }
 
   // Background task transitions -> task.event broadcasts.
   ctx.taskService.onTaskEvent = (event) => {
