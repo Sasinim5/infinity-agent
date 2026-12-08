@@ -128,7 +128,7 @@ export function buildMcpChildEnv(
 export interface McpTransport {
   /** True once the transport can no longer serve requests (e.g. stdio server exited or was killed). */
   readonly dead: boolean;
-  request(method: string, params: unknown, timeoutMs: number): Promise<unknown>;
+  request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown>;
   notify(method: string, params?: unknown): Promise<void>;
   close(): Promise<void>;
 }
@@ -248,9 +248,12 @@ class StdioTransport implements McpTransport {
     }
   }
 
-  async request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+  async request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     if (this.exited) {
       throw new Error("mcp server process is not running");
+    }
+    if (signal?.aborted) {
+      throw new Error("Aborted");
     }
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
@@ -263,11 +266,33 @@ class StdioTransport implements McpTransport {
         // client re-spawns and re-initializes on the next call.
         this.killProcessTree();
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      // Task-level cancel: stop WAITING for the response. The server-side
+      // operation may still complete (stdio has no reliable cancel) — the
+      // caller treats this as "cancel requested", not "side effects undone".
+      const onAbort = () => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        const error = new Error("Aborted");
+        error.name = "AbortError";
+        reject(error);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: (value) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (error) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+        timer,
+      });
       this.child.stdin.write(`${payload}\n`, (error) => {
         if (error) {
           clearTimeout(timer);
           this.pending.delete(id);
+          signal?.removeEventListener("abort", onAbort);
           reject(error);
         }
       });
@@ -329,9 +354,12 @@ class HttpTransport implements McpTransport {
   private async post(
     payload: Record<string, unknown>,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<JsonRpcMessage | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const response = await fetch(this.url, {
         method: "POST",
@@ -362,12 +390,13 @@ class HttpTransport implements McpTransport {
       return raw ? (JSON.parse(raw) as JsonRpcMessage) : null;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
-  async request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+  async request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const id = this.nextId++;
-    const res = await this.post({ jsonrpc: "2.0", id, method, params }, timeoutMs);
+    const res = await this.post({ jsonrpc: "2.0", id, method, params }, timeoutMs, signal);
     if (!res) {
       throw new Error(`mcp http request "${method}" returned no JSON-RPC body`);
     }
@@ -457,9 +486,10 @@ export class McpClient {
     name: string,
     args: Record<string, unknown>,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<{ text: string; images: ImageContent[] }> {
     const transport = await this.ensureInitialized(timeoutMs);
-    const result = (await transport.request("tools/call", { name, arguments: args }, timeoutMs)) as
+    const result = (await transport.request("tools/call", { name, arguments: args }, timeoutMs, signal)) as
       | { content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>; isError?: boolean }
       | undefined;
     const blocks = (result?.content ?? []) as McpContentBlock[];

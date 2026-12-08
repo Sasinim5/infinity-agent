@@ -59,6 +59,18 @@ function isInside(base: string, target: string): boolean {
 }
 
 /**
+ * Canonical identity for path comparisons (e.g. task file claims): realpath
+ * of the target (or of its nearest existing ancestor for new files), with
+ * Windows case-folding. Symlink/junction aliases of the same file map to the
+ * same key.
+ */
+export function canonicalPathForCompare(path: string): string {
+  const resolved = resolve(path);
+  const real = realpathWithMissingTail(resolved);
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
+/**
  * Credential files the agent must never read or write, regardless of cwd
  * config or read-only roots. Key material enters the model context the
  * moment it is read — from there it can leak through any tool. Manage keys

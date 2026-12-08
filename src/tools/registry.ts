@@ -75,7 +75,7 @@ export interface ToolRegistryOptions {
   subagentModels?: () => Array<{ spec: string; label: string }>;
   /** Persist a researched capability note for a "provider/model" spec. */
   onModelNoteSave?: (spec: string, note: string) => string;
-  onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
+  onTaskVerify?: (id: number, verdict: "accept" | "revise" | "continue", feedback?: string) => string;
   onSendTo?: (input: {
     target: string;
     content: string;
@@ -131,6 +131,40 @@ interface ToolDefinition {
 const MAX_GREP_RESULTS = 200;
 const MAX_GREP_BYTES = 2 * 1024 * 1024;
 const DEFAULT_READ_LIMIT = 400;
+
+/** Argument keys that commonly carry a file path in MCP tool calls. */
+const MCP_PATH_ARG_KEYS = new Set([
+  "path",
+  "file",
+  "filepath",
+  "file_path",
+  "target",
+  "targetpath",
+  "target_path",
+  "destination",
+  "dest",
+  "uri",
+]);
+
+/** Best-effort extraction of path-like argument values from an MCP tool call
+    (for task file-claim gating; URLs and non-strings are skipped). */
+function extractMcpPathArgs(args: JsonRecord): string[] {
+  const out: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    if (!MCP_PATH_ARG_KEYS.has(key.toLowerCase())) {
+      continue;
+    }
+    if (typeof value !== "string" || !value.trim()) {
+      continue;
+    }
+    const trimmed = value.trim();
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !trimmed.toLowerCase().startsWith("file://")) {
+      continue; // http(s) URL, not a local path
+    }
+    out.push(trimmed.replace(/^file:\/\//i, ""));
+  }
+  return out;
+}
 
 function isObject(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null;
@@ -280,7 +314,7 @@ export class ToolRegistry {
   ) => Promise<string>;
   private readonly subagentModels?: () => Array<{ spec: string; label: string }>;
   private readonly onModelNoteSave?: (spec: string, note: string) => string;
-  private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise", feedback?: string) => string;
+  private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise" | "continue", feedback?: string) => string;
   private readonly onSendTo?: (input: {
     target: string;
     content: string;
@@ -394,12 +428,19 @@ export class ToolRegistry {
           },
         },
         requiresPermission: true,
-        run: async (args) => {
+        run: async (args, ctx) => {
           const target = manager.resolveTarget(def.namespacedName);
           if (!target) {
             throw new Error(`MCP tool unavailable: ${def.namespacedName}`);
           }
-          return manager.callTool(target, args);
+          // Task-level file claims apply to MCP writes too (REVIEW F-05):
+          // gate any path-like argument that resolves into the workspace.
+          if (this.writeGate) {
+            for (const candidate of extractMcpPathArgs(args)) {
+              this.writeGate(resolve(this.cwd, candidate));
+            }
+          }
+          return manager.callTool(target, args, ctx?.signal);
         },
       });
       this.mcpToolNames.add(def.namespacedName);
@@ -1278,8 +1319,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         run: async (args) => {
           const id = this.readInteger(args, "id");
           const verdict = this.readString(args, "verdict");
-          if (!id || (verdict !== "accept" && verdict !== "revise")) {
-            throw new Error("id and verdict (accept|revise) are required");
+          if (!id || (verdict !== "accept" && verdict !== "revise" && verdict !== "continue")) {
+            throw new Error("id and verdict (accept|revise|continue) are required");
           }
           return this.onTaskVerify!(id, verdict, this.readString(args, "feedback") ?? undefined);
         },

@@ -1,6 +1,7 @@
 import type { SearchConfig, TasksConfig } from "../config";
 import { runAgentLoop } from "../agent/loop";
 import { estimateTokens } from "../util/tokens";
+import { canonicalPathForCompare } from "../util/paths";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -37,7 +38,7 @@ interface TaskRow {
     claim refusals it hit, and its OBSERVATIONS — recorded without model
     transcription and never truncated away. */
 interface TaskFacts {
-  files: Array<{ path: string; actions: Array<"read" | "write">; hash: string | null }>;
+  files: Array<{ path: string; actions: Array<"read" | "write">; via?: string[]; hash: string | null }>;
   claimRefusals: Array<{ path: string; ownerTaskId: number }>;
   observations: string | null;
   /** F2: runtime-executed verification commands (exit code + output tail). */
@@ -47,6 +48,59 @@ interface TaskFacts {
 
 const MAX_REVISIONS = 3;
 const MAX_CONTINUES = 2;
+
+/** Best-effort extraction of write-target paths from a shell command string
+    (redirections, common write cmdlets, copy/move destinations). Arguments
+    arrive secret-redacted, so this works on the raw string, not JSON. */
+function extractShellWritePaths(argsText: string, taskCwd: string): string[] {
+  const out = new Set<string>();
+  const add = (raw: string | undefined) => {
+    if (!raw) {
+      return;
+    }
+    const cleaned = raw.replace(/^["']|["']$/g, "").trim();
+    if (!cleaned || /^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+      return;
+    }
+    if (/[<>|;&]/.test(cleaned)) {
+      return;
+    }
+    out.add(resolve(taskCwd, cleaned));
+  };
+  // redirection targets: > file, >> file
+  for (const m of argsText.matchAll(/>>?\s*["']?([^\s"';|&>]+\.[A-Za-z0-9]{1,10})["']?/g)) {
+    add(m[1]);
+  }
+  // Set-Content/Out-File/Add-Content [-Path|-FilePath] <target>
+  for (const m of argsText.matchAll(/(?:Set-Content|Out-File|Add-Content)\s+(?:-(?:File)?Path\s+)?["']?([^\s"';|&]+\.[A-Za-z0-9]{1,10})["']?/gi)) {
+    add(m[1]);
+  }
+  // copy/cp/Copy-Item/mv/Move-Item <src> <dst> — destination only
+  for (const m of argsText.matchAll(/(?:copy|cp|Copy-Item|mv|Move-Item)\s+(?:-\w+\s+\S+\s+)*["']?([^\s"';|&]+\.[A-Za-z0-9]{1,10})["']?\s+["']?([^\s"';|&]+\.[A-Za-z0-9]{1,10})["']?/gi)) {
+    add(m[2]);
+  }
+  return [...out];
+}
+
+/** Path-like argument keys in MCP tool calls (mirrors the registry's gate). */
+const MCP_PATH_ARG_KEYS = ["path", "file", "filePath", "file_path", "filepath", "target", "targetPath", "target_path", "destination", "dest", "uri"];
+
+function extractMcpWritePaths(argsText: string, taskCwd: string): string[] {
+  const out = new Set<string>();
+  for (const key of MCP_PATH_ARG_KEYS) {
+    const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, "i");
+    const m = re.exec(argsText);
+    if (!m) {
+      continue;
+    }
+    const value = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+    if (!value || (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !value.toLowerCase().startsWith("file://"))) {
+      continue;
+    }
+    out.add(resolve(taskCwd, value.replace(/^file:\/\//i, "")));
+  }
+  return [...out];
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -159,9 +213,21 @@ export class TaskService {
       absolute path -> task id of the running task that first wrote it. */
   private readonly fileClaims = new Map<string, number>();
 
+  /** Tasks recovered into pending_review by THIS boot's restart recovery —
+      the server sweeps them after wiring onTaskEvent so auto-verification
+      still fires (REVIEW F-04). */
+  private recoveredPendingReview: Array<{ id: number; sessionId: string }> = [];
+
+  consumeRecoveredPendingReview(): Array<{ id: number; sessionId: string }> {
+    const list = this.recoveredPendingReview;
+    this.recoveredPendingReview = [];
+    return list;
+  }
+
   private claimKey(path: string): string {
-    const resolved = resolve(path);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    // REVIEW F-09: realpath-based identity — symlink/junction aliases of the
+    // same file must map to the same claim key.
+    return canonicalPathForCompare(path);
   }
 
   /** Write gate handed to each task registry: the first running task to write
@@ -249,16 +315,20 @@ export class TaskService {
     //   dispatcher can re-dispatch the remainder.
     // Only rows predating THIS process are examined — never live work.
     const zombies = this.store.db
-      .query("SELECT id, topic_id FROM tasks WHERE status = 'running' AND updated_at < ?1")
-      .all(this.processStartedAt) as Array<{ id: number; topic_id: string }>;
+      .query("SELECT id, topic_id, session_id, updated_at FROM tasks WHERE status = 'running' AND updated_at < ?1")
+      .all(this.processStartedAt) as Array<{ id: number; topic_id: string; session_id: string; updated_at: string }>;
     for (const z of zombies) {
+      // REVIEW F-03: only a report written DURING the current attempt counts
+      // (created after the running transition). An older attempt's report must
+      // not resurrect a crashed revision into pending_review.
       const hasReport = this.store.db
-        .query("SELECT COUNT(*) AS n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
-        .get(z.topic_id) as { n: number };
+        .query("SELECT COUNT(*) AS n FROM messages WHERE topic_id = ?1 AND role = 'assistant' AND created_at > ?2")
+        .get(z.topic_id, z.updated_at) as { n: number };
       if (hasReport.n > 0) {
         this.store.db
           .query("UPDATE tasks SET status = 'pending_review', updated_at = ?1 WHERE id = ?2")
           .run(nowIso(), z.id);
+        this.recoveredPendingReview.push({ id: z.id, sessionId: z.session_id });
       } else {
         this.store.db
           .query("UPDATE tasks SET status = 'interrupted', result = 'interrupted by server restart', updated_at = ?1 WHERE id = ?2")
@@ -359,13 +429,22 @@ export class TaskService {
     userMessageId: number,
     resultText: string,
   ): TaskFacts {
+    // REVIEW F-08: file side effects are collected from EVERY tool channel —
+    // built-in file tools, shell (best-effort write-pattern extraction), and
+    // MCP tools (path-like argument extraction) — not just edit_file/write_file.
     const events = this.store.db
       .query(
-        "SELECT tool_name, arguments, result, is_error FROM tool_events WHERE topic_id = ?1 AND user_message_id = ?2 AND tool_name IN ('read_file','edit_file','write_file','list_dir','glob','grep')",
+        "SELECT tool_name, arguments, result, is_error FROM tool_events WHERE topic_id = ?1 AND user_message_id = ?2 AND (tool_name IN ('read_file','edit_file','write_file','list_dir','glob','grep','shell') OR tool_name LIKE 'mcp__%')",
       )
       .all(topicId, userMessageId) as Array<{ tool_name: string; arguments: string; result: string; is_error: number }>;
-    const fileMap = new Map<string, { actions: Set<"read" | "write"> }>();
+    const fileMap = new Map<string, { actions: Set<"read" | "write">; via: Set<string> }>();
     const claimRefusals: Array<{ path: string; ownerTaskId: number }> = [];
+    const addFile = (abs: string, action: "read" | "write", via: string) => {
+      const entry = fileMap.get(abs) ?? { actions: new Set<"read" | "write">(), via: new Set<string>() };
+      entry.actions.add(action);
+      entry.via.add(via);
+      fileMap.set(abs, entry);
+    };
     for (const ev of events) {
       // Arguments are stored secret-redacted, which can mangle JSON structure
       // ({"a":"b"} -> {a:b}) — extract the path with a regex instead of
@@ -374,16 +453,24 @@ export class TaskService {
       const path = m ? m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\") : null;
       if (path) {
         const abs = resolve(taskCwd, path);
-        const entry = fileMap.get(abs) ?? { actions: new Set<"read" | "write">() };
         if (ev.tool_name === "read_file") {
-          entry.actions.add("read");
+          addFile(abs, "read", "fs");
         }
         if (ev.tool_name === "edit_file" || ev.tool_name === "write_file") {
           // A refused write still counts as "touched" so continue can detect
           // that the file changed meanwhile.
-          entry.actions.add("write");
+          addFile(abs, "write", "fs");
         }
-        fileMap.set(abs, entry);
+      }
+      if (ev.tool_name === "shell") {
+        for (const abs of extractShellWritePaths(ev.arguments, taskCwd)) {
+          addFile(abs, "write", "shell");
+        }
+      }
+      if (ev.tool_name.startsWith("mcp__")) {
+        for (const abs of extractMcpWritePaths(ev.arguments, taskCwd)) {
+          addFile(abs, "write", "mcp");
+        }
       }
       if (ev.is_error && ev.result.includes("claimed by concurrently running task")) {
         const owner = /task #(\d+)/.exec(ev.result)?.[1];
@@ -400,7 +487,7 @@ export class TaskService {
       } catch {
         hash = null; // deleted or unreadable
       }
-      return { path: abs, actions: [...entry.actions], hash };
+      return { path: abs, actions: [...entry.actions], via: [...entry.via], hash };
     });
     const obsMatch = /OBSERVATIONS[:\s]/i.exec(resultText);
     let observations: string | null = null;
@@ -991,11 +1078,16 @@ export class TaskService {
       }
     } catch (error) {
       if ((error as { name?: string }).name === "AbortError") {
-        this.store.db
-          .query("UPDATE tasks SET status = 'cancelled', result = ?1, updated_at = ?2 WHERE id = ?3")
+        // REVIEW F-07: conditional transition — a liveness/batch timeout that
+        // already marked this task 'failed' must not be overwritten as
+        // 'cancelled' when the abort error reaches this branch.
+        const cancelTransition = this.store.db
+          .query("UPDATE tasks SET status = 'cancelled', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'")
           .run("cancelled", nowIso(), task.id);
         this.running.delete(task.id);
-        this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "canceled" });
+        if (cancelTransition.changes > 0) {
+          this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "canceled" });
+        }
         return;
       }
       resultText = `task failed: ${error instanceof Error ? error.message : String(error)}`;

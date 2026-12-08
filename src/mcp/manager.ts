@@ -362,13 +362,13 @@ export class McpManager {
     return null;
   }
 
-  async callTool(target: McpCallTarget, args: Record<string, unknown>): Promise<{ text: string; images: ImageContent[] }> {
+  async callTool(target: McpCallTarget, args: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; images: ImageContent[] }> {
     const entry = this.servers.get(target.server);
     if (!entry) {
       throw new Error(`unknown MCP server "${target.server}"`);
     }
     try {
-      return await entry.client.callTool(target.tool, args, CALL_TIMEOUT_MS);
+      return await entry.client.callTool(target.tool, args, CALL_TIMEOUT_MS, signal);
     } catch (error) {
       // Transport-level failure (process died / connection dropped): mark the
       // server errored so the UI reflects it; next call or manual reconnect

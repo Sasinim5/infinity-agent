@@ -373,6 +373,13 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
   FOREIGN KEY(user_message_id) REFERENCES messages(id)
 );
 CREATE INDEX IF NOT EXISTS idx_file_snapshots_turn ON file_snapshots(topic_id, user_message_id, id DESC);
+CREATE TABLE IF NOT EXISTS pending_arbitrations (
+  topic_id TEXT PRIMARY KEY,
+  fact_ids TEXT NOT NULL,
+  marker_text TEXT NOT NULL,
+  rounds INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 `;
 
 function nowIso(): string {
