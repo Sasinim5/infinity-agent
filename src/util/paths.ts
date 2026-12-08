@@ -59,6 +59,25 @@ function isInside(base: string, target: string): boolean {
 }
 
 /**
+ * Credential files the agent must never read or write, regardless of cwd
+ * config or read-only roots. Key material enters the model context the
+ * moment it is read — from there it can leak through any tool. Manage keys
+ * via the keys REST API instead.
+ */
+const SENSITIVE_PATH_PATTERNS: RegExp[] = [/\.infinity-agent\/auth\.json$/i];
+
+function assertNotSensitive(targetAbs: string): void {
+  const normalized = resolve(targetAbs).replace(/\\/g, "/");
+  for (const pattern of SENSITIVE_PATH_PATTERNS) {
+    if (pattern.test(normalized)) {
+      throw new Error(
+        "access to credential files (auth.json) is blocked — manage API keys via the keys REST API",
+      );
+    }
+  }
+}
+
+/**
  * Ensures targetAbs stays within cwd. Performs a lexical check plus a
  * realpath-based check so symlinks/junctions cannot escape the cwd.
  * For non-existent targets the nearest existing ancestor is realpathed
@@ -69,6 +88,7 @@ export function assertWithinCwd(
   targetAbs: string,
   allowOutside: boolean,
 ): void {
+  assertNotSensitive(resolve(cwd, targetAbs));
   if (allowOutside) {
     return;
   }
@@ -96,6 +116,7 @@ export function assertPathReadable(
   readOnlyRoots: string[],
 ): void {
   const resolved = resolve(cwd, targetAbs);
+  assertNotSensitive(resolved);
   try {
     assertWithinCwd(cwd, resolved, allowOutside);
     return;
