@@ -16,7 +16,7 @@
 |---|---|---|
 | REST API（`http://127.0.0.1:<port>`，端口 = `IA_PORT` 环境变量 > `config.web.port` > 8788） | MCP、代理、路由模式、API key、模型切换 | **立即** |
 | `config.json`（启动目录） | 全部配置（providers、models、embedding、tasks、memory、kb、tools、rules、catalog、persona、language、web、mcp、search） | 重启后 |
-| `~/.infinity-agent/auth.json` | API key 池（多 key + activeId + lastModel） | 通过 REST 写，立即 |
+| `~/.infinity-agent/auth.json` | API key 池（多 key + activeId + lastModel）⚠️ 敏感 | 通过 REST 写，立即；**文件工具已硬禁读写此文件**（含 allowOutsideCwd 与只读白名单场景），agent 一律走 keys REST |
 | `./data/` | SQLite、日志、运行时状态 | 程序自管理 |
 
 ## 2. REST 热应用端点

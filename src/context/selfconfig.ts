@@ -4,8 +4,7 @@
  * (MCP servers, providers, keys, proxy, router), this block teaches the local
  * mechanisms so the model never has to burn tokens researching how.
  */
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 
 export interface SelfConfigInfo {
   startupCwd: string;
@@ -19,7 +18,6 @@ export function resolveWebPort(configWebPort: number): number {
 
 export function buildSelfConfigBlock(info: SelfConfigInfo): string {
   const configPath = resolve(info.startupCwd, "config.json");
-  const authPath = join(homedir(), ".infinity-agent", "auth.json");
   const guidePath = resolve(info.startupCwd, "docs", "SELF_CONFIG.md");
   return [
     "[Self-configuration — you ARE infinity-agent]",
@@ -30,7 +28,7 @@ export function buildSelfConfigBlock(info: SelfConfigInfo): string {
     '  · Router mode: PUT /api/config/router {"mode":"off"|"auto"}.',
     '  · API keys: POST /api/providers/{providerId}/keys {"key":"...","label":"..."}; list pools: GET /api/keys.',
     `- Config file ${configPath}: only for settings without a REST path; file edits require a server restart — tell the user, never restart the server process yourself.`,
-    `- Secrets live in ${authPath} (never print them). Data dir: ${info.dataDirAbs}. Full schema guide: ${guidePath} (read_file it when you need details beyond this block).`,
+    `- API keys are managed ONLY via the keys REST endpoints above: never read credential files (auth.json is hard-blocked in the file tools) and never print key material. Data dir: ${info.dataDirAbs}. Full schema guide: ${guidePath} (read_file it when you need details beyond this block).`,
     "- Workflow: apply via REST → verify with the matching GET → report what changed. If the user names an MCP server/repo, you only need its run command (npx/uvx/binary) — the configuration mechanism is above.",
   ].join("\n");
 }
