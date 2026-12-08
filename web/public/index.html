@@ -123,6 +123,52 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
     var(--bg-0);
 }
 .main{flex:1;display:flex;min-height:0}
+.main.with-browser .chat{border-right:none}
+.browser-pane{
+  width:45%;
+  min-width:320px;
+  display:none;
+  flex:none;
+  min-height:0;
+  background:var(--bg-1);
+  border-left:1px solid var(--line);
+  position:relative;
+}
+.browser-pane.open{display:flex;flex-direction:column}
+.browser-pane .split-handle{
+  position:absolute;left:-4px;top:0;bottom:0;width:8px;
+  cursor:col-resize;z-index:20;
+}
+.browser-head{
+  flex:none;display:flex;flex-direction:column;gap:8px;
+  padding:10px;border-bottom:1px solid var(--line);
+}
+.browser-tabs{
+  display:flex;gap:6px;overflow-x:auto;min-height:30px;align-items:center;
+}
+.browser-tab{
+  height:26px;display:inline-flex;align-items:center;gap:6px;
+  max-width:180px;padding:0 8px;border-radius:7px;border:1px solid var(--line);
+  background:var(--bg-2);color:var(--t-2);font-size:11px;
+}
+.browser-tab.on{border-color:var(--acc-line);background:var(--acc-soft);color:var(--t-1)}
+.browser-tab .title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.browser-tab .close{color:var(--t-3);font-size:11px;padding:0 2px}
+.browser-tab.new{max-width:none;min-width:26px;justify-content:center}
+.browser-toolbar{display:flex;gap:6px;align-items:center}
+.browser-toolbar .mini-btn{height:26px}
+.browser-toolbar input{
+  flex:1;height:26px;padding:0 8px;font-size:12px;
+  background:var(--bg-inset);border:1px solid var(--line);border-radius:7px;
+}
+.browser-viewport{
+  flex:1;min-height:0;position:relative;
+  background:var(--bg-inset);
+}
+.browser-empty{
+  position:absolute;inset:0;display:grid;place-items:center;
+  color:var(--t-3);font-size:12px;
+}
 
 /* ============================================================
    Top bar
@@ -1331,6 +1377,7 @@ details.args-fold>summary:hover{color:var(--t-1)}
     <button class="icon-btn" id="settingsBtn" title="Settings (/settings)" data-i18n-title="topbar.settingsTitle">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     </button>
+    <button class="mini-btn" id="browserToggleBtn" style="display:none" data-i18n="topbar.browser">浏览器</button>
     <button class="kbtn" id="paletteBtn">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
       <span data-i18n="topbar.commands">Commands</span> <kbd>⌘K</kbd>
@@ -1432,6 +1479,22 @@ details.args-fold>summary:hover{color:var(--t-1)}
             <span style="margin-left:auto" id="composerStatus"></span>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="browser-pane" id="browserPane">
+      <div class="split-handle" id="browserSplitHandle"></div>
+      <div class="browser-head">
+        <div class="browser-tabs" id="browserTabs"></div>
+        <div class="browser-toolbar">
+          <button class="mini-btn" id="browserBackBtn">◀</button>
+          <button class="mini-btn" id="browserForwardBtn">▶</button>
+          <button class="mini-btn" id="browserReloadBtn">↻</button>
+          <input id="browserAddressInput" placeholder="https://example.com" autocomplete="off" />
+        </div>
+      </div>
+      <div class="browser-viewport" id="browserViewport">
+        <div class="browser-empty" data-i18n="browser.empty">内置浏览器视图</div>
       </div>
     </section>
 

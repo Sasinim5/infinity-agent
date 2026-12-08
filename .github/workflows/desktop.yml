@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - "v*"
+      - 'v*'
 
 jobs:
   build:
@@ -14,31 +14,26 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            eb: --win --x64
           - os: macos-latest
             target: aarch64-apple-darwin
+            eb: --mac --arm64
           - os: macos-latest
             target: x86_64-apple-darwin
+            eb: --mac --x64
+
     runs-on: ${{ matrix.os }}
     env:
-      HAS_APPLE_SIGNING: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+      - uses: oven-sh/setup-bun@v2
 
-      - name: Setup Rust target
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
         with:
-          targets: ${{ matrix.target }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
+          node-version: '22'
 
       - name: Install root deps
         run: bun install
@@ -46,59 +41,41 @@ jobs:
       - name: Build sidecar
         run: bun run build:sidecar ${{ matrix.target }}
 
-      - name: Import Apple certificate
-        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          KEYCHAIN="$RUNNER_TEMP/app-signing.keychain-db"
-          CERT_PATH="$RUNNER_TEMP/apple-signing.p12"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH" || echo "$APPLE_CERTIFICATE" | base64 -D > "$CERT_PATH"
-          security create-keychain -p "" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "" "$KEYCHAIN"
-          security import "$CERT_PATH" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple: -k "" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
-
-      - name: Optional mac sidecar codesign
-        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          SIDE_CAR="desktop/src-tauri/binaries/infinity-agent-server-${{ matrix.target }}"
-          codesign --force --timestamp --options runtime --entitlements desktop/src-tauri/entitlements.plist --sign "$APPLE_SIGNING_IDENTITY" "$SIDE_CAR"
-
       - name: Install desktop deps
         working-directory: desktop
         run: npm install
 
-      - name: Generate Tauri icons
+      - name: Build desktop package
         working-directory: desktop
-        run: npx tauri icon app-icon.png
-
-      - name: Build desktop bundle
-        uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        with:
-          projectPath: desktop
-          tauriScript: "npx tauri"
-          args: --target ${{ matrix.target }}
-          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/v') && format('Infinity Agent Desktop {0}', github.ref_name) || '' }}
-          releaseDraft: true
+          CSC_LINK: ${{ env.HAS_APPLE_SIGNING == 'true' && secrets.APPLE_CERTIFICATE || '' }}
+          CSC_KEY_PASSWORD: ${{ env.HAS_APPLE_SIGNING == 'true' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ env.HAS_APPLE_SIGNING == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ env.HAS_APPLE_SIGNING == 'true' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ env.HAS_APPLE_SIGNING == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ (runner.os == 'Windows' || env.HAS_APPLE_SIGNING != 'true') && 'false' || '' }}
+        run: npx electron-builder ${{ matrix.eb }} --publish never
 
-      - name: Upload bundle artifacts
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-bundle-${{ matrix.target }}
-          path: desktop/src-tauri/target/${{ matrix.target }}/release/bundle
+          name: desktop-${{ matrix.target }}
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+            desktop/dist/*.blockmap
+            desktop/dist/latest*.yml
+          if-no-files-found: error
+
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            desktop/dist/*.exe
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+            desktop/dist/*.blockmap
+            desktop/dist/latest*.yml

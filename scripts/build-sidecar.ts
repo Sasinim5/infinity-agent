@@ -16,11 +16,11 @@ if (!triple || !targetMap[triple]) {
 }
 
 const bunTarget = targetMap[triple];
-const outDir = resolve(import.meta.dir, "..", "desktop", "src-tauri", "binaries");
+const outDir = resolve(import.meta.dir, "..", "desktop", "resources", "bin");
 mkdirSync(outDir, { recursive: true });
 
 const isWindows = triple.includes("windows");
-const outFile = join(outDir, `infinity-agent-server-${triple}${isWindows ? ".exe" : ""}`);
+const outFile = join(outDir, `infinity-agent-server${isWindows ? ".exe" : ""}`);
 const result = Bun.spawnSync([
   "bun",
   "build",

@@ -38,6 +38,8 @@ const md = (s) => {
   text = text.replace(/^(#{1,4})[ \t]+(.+)$/gm, (m, h, t) => `<div class="mdh mdh${h.length}">${t}</div>`);
   // bold
   text = text.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+  // markdown links
+  text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   // restore protected blocks (PH-delimited placeholders, can't collide with text)
   text = text.replace(new RegExp(`${PH}(\\d+)${PH}`, 'g'), (m, i) => blocks[+i] ?? m);
   return text;
@@ -173,6 +175,166 @@ const boot = {
   timeoutId: null,
 };
 
+const desktopBrowser = {
+  enabled: !!(window.iaDesktop && window.iaDesktop.isDesktop && window.iaDesktop.browser),
+  open: false,
+  width: (() => {
+    try {
+      const saved = Number(localStorage.getItem('ia.browserPaneWidth') || 0);
+      return Number.isFinite(saved) && saved >= 320 ? saved : 0;
+    } catch {
+      return 0;
+    }
+  })(),
+  dragging: false,
+  state: { visible: false, activeTabId: null, tabs: [] },
+  offState: null,
+  pendingOpen: false,
+};
+
+function desktopBrowserNormalizeUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(value)) return value;
+  return `https://${value}`;
+}
+
+function desktopBrowserShow(show) {
+  if (!desktopBrowser.enabled) return;
+  if (show && !boot.done) {
+    desktopBrowser.pendingOpen = true;
+    return;
+  }
+  desktopBrowser.pendingOpen = false;
+  desktopBrowser.open = !!show;
+  const pane = $('browserPane');
+  const main = document.querySelector('.main');
+  if (pane) pane.classList.toggle('open', desktopBrowser.open);
+  if (main) main.classList.toggle('with-browser', desktopBrowser.open);
+  if (!desktopBrowser.open) {
+    window.iaDesktop.browser.setBounds(null).catch(() => {});
+  } else {
+    desktopBrowserSyncBounds();
+  }
+}
+
+function desktopBrowserSyncBounds() {
+  if (!desktopBrowser.enabled || !desktopBrowser.open || !boot.done) return;
+  const el = $('browserViewport');
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) return;
+  window.iaDesktop.browser.setBounds({
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+  }).catch(() => {});
+}
+
+function desktopBrowserRenderTabs() {
+  const tabsEl = $('browserTabs');
+  if (!tabsEl) return;
+  const tabs = desktopBrowser.state.tabs || [];
+  const active = desktopBrowser.state.activeTabId;
+  tabsEl.innerHTML = tabs.map((tab) => `
+    <button class="browser-tab ${tab.id === active ? 'on' : ''}" data-tab-id="${esc(tab.id)}">
+      <span class="title">${esc(tab.title || tab.url || 'New Tab')}</span>
+      <span class="close" data-close-tab="${esc(tab.id)}">✕</span>
+    </button>
+  `).join('') + `<button class="browser-tab new" id="browserNewTabBtn">＋</button>`;
+  const current = tabs.find((t) => t.id === active);
+  const addr = $('browserAddressInput');
+  if (addr && current) addr.value = current.url || '';
+}
+
+function desktopBrowserApplyState(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  if (payload.__show__) {
+    desktopBrowserShow(true);
+    return;
+  }
+  desktopBrowser.state = payload;
+  if (payload.visible) desktopBrowserShow(true);
+  desktopBrowserRenderTabs();
+}
+
+function desktopBrowserInitUi() {
+  if (!desktopBrowser.enabled) return;
+  $('browserToggleBtn').style.display = '';
+  $('browserToggleBtn').addEventListener('click', () => desktopBrowserShow(!desktopBrowser.open));
+  $('browserBackBtn').addEventListener('click', () => window.iaDesktop.browser.back().catch(() => {}));
+  $('browserForwardBtn').addEventListener('click', () => window.iaDesktop.browser.forward().catch(() => {}));
+  $('browserReloadBtn').addEventListener('click', () => window.iaDesktop.browser.reload().catch(() => {}));
+  $('browserAddressInput').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const url = desktopBrowserNormalizeUrl(e.currentTarget.value);
+    if (!url) return;
+    window.iaDesktop.browser.navigate(url).catch((err) => toast(t('app.restFailed', { msg: esc(err.message) }), 'error'));
+  });
+  $('browserTabs').addEventListener('click', (e) => {
+    const closeId = e.target?.dataset?.closeTab;
+    if (closeId) {
+      e.stopPropagation();
+      window.iaDesktop.browser.closeTab(closeId).catch(() => {});
+      return;
+    }
+    if (e.target?.id === 'browserNewTabBtn') {
+      window.iaDesktop.browser.newTab().catch(() => {});
+      return;
+    }
+    const tabBtn = e.target.closest('[data-tab-id]');
+    if (!tabBtn) return;
+    window.iaDesktop.browser.selectTab(tabBtn.dataset.tabId).catch(() => {});
+  });
+
+  const splitHandle = $('browserSplitHandle');
+  splitHandle.addEventListener('mousedown', (e) => {
+    if (!desktopBrowser.open) return;
+    desktopBrowser.dragging = true;
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!desktopBrowser.dragging) return;
+    const main = document.querySelector('.main');
+    const pane = $('browserPane');
+    if (!main || !pane) return;
+    const rect = main.getBoundingClientRect();
+    const min = 320;
+    const max = Math.max(min, rect.width - 320);
+    const width = Math.max(min, Math.min(max, rect.right - e.clientX));
+    pane.style.width = `${Math.round(width)}px`;
+    desktopBrowser.width = Math.round(width);
+    desktopBrowserSyncBounds();
+  });
+  window.addEventListener('mouseup', () => {
+    if (!desktopBrowser.dragging) return;
+    desktopBrowser.dragging = false;
+    if (desktopBrowser.width >= 320) {
+      try { localStorage.setItem('ia.browserPaneWidth', String(desktopBrowser.width)); } catch {}
+    }
+  });
+  const ro = new ResizeObserver(() => desktopBrowserSyncBounds());
+  ro.observe($('browserViewport'));
+  window.addEventListener('resize', desktopBrowserSyncBounds);
+  desktopBrowser.offState = window.iaDesktop.browser.onState(desktopBrowserApplyState);
+
+  if (desktopBrowser.width >= 320) $('browserPane').style.width = `${desktopBrowser.width}px`;
+}
+
+function desktopBrowserLinkIntercept(root) {
+  if (!desktopBrowser.enabled || !root) return;
+  root.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href]');
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (!/^https?:\/\//i.test(href)) return;
+    e.preventDefault();
+    desktopBrowserShow(true);
+    window.iaDesktop.browser.open(href).catch((err) => toast(t('app.restFailed', { msg: esc(err.message) }), 'error'));
+  });
+}
+
 function bootDismiss() {
   if (boot.done) return;
   if (boot.timeoutId) {
@@ -224,6 +386,8 @@ function bootFinish() {
   if (!overlay) return;
   overlay.classList.add('done');
   setTimeout(() => overlay.remove(), 340);
+  if (desktopBrowser.pendingOpen) desktopBrowserShow(true);
+  desktopBrowserSyncBounds();
 }
 
 function bootInit() {
@@ -2743,6 +2907,10 @@ function startRenameTopic() {
 
 /* ---------------- events binding ---------------- */
 function bind() {
+  if (desktopBrowser.enabled) {
+    desktopBrowserInitUi();
+    desktopBrowserLinkIntercept($('streamInner'));
+  }
   $('wsBtn').addEventListener('click', toggleWsPop);
   $('newTopicBtn').addEventListener('click', createTopic);
   $('topicFilter').addEventListener('input', renderTopics);
