@@ -54,7 +54,21 @@ Electron 主进程 (desktop/main.cjs)
 | 运行中任务数 | `src/tasks/service.ts` `getRunningTaskCount()` | 供 `/api/activity` 使用 |
 | CLI | `src/index.ts` | 改为 `await ctx.shutdown()` |
 
-浏览器桥接协议：服务端（`src/tools/browser*.ts`，由另一并行 agent 实现）通过 stdout 发送 `IA_BROWSER_REQ`，Electron 回写 `IA_BROWSER_RES` 到 stdin。
+### 3.1 agent 浏览器工具（服务端）
+
+- 桥接：`src/desktop/bridge.ts`。服务端在 stdout 写一行 `IA_BROWSER_REQ {"id","method","params"}`；Electron 执行后，在 stdin 写回一行 `IA_BROWSER_RES {"id","ok","result"|"error"}`。默认超时 30s，支持 turn 取消（AbortSignal）。stdin 断开时，所有等待中的请求会被 reject（它和“stdin 关闭即退出”共用同一条管道）。
+- 工具：`src/tools/browser.ts`，在 `registry.ts` 中注册。**只在 `IA_DESKTOP=1` 时注册**，浏览器模式下模型看不到这些工具。
+  | 工具 | 说明 |
+  |---|---|
+  | `browser_open` | 打开 http(s) 或 file。打开 file 时，按 `read_file` 的同一套规则（`assertPathReadable`）检查路径，不能借此读取工作目录以外的文件 |
+  | `browser_snapshot` | 返回 `[e12] button "提交"` 形式的可交互元素列表，以及页面文本（约 12k 字符上限）。推荐用法：先 snapshot，再按 ref 执行 click/type |
+  | `browser_click` / `browser_type` | 用 ref 或 selector 指定元素（二选一）。click 发送真实的鼠标事件；type 用 `insertText` 输入，可以选择清空原内容、回车提交 |
+  | `browser_screenshot` | 截图以图片形式交给模型，复用 MCP 图片结果的通道。模型不支持图片（`supportsVision`）时，返回文字提示，建议改用 snapshot |
+  | `browser_console` | 最近的 console 输出和加载错误 |
+  | `browser_eval` | 在页面中执行 JS，**需要用户审批**（复用 shell 的确认机制） |
+  | `browser_tabs` | 列出所有标签页 |
+- 子任务：只读子任务有 snapshot/console/tabs/screenshot；可写子任务有全部浏览器工具，但 `browser_eval` 在子任务里会被拒绝（子任务的 confirm 一律返回 no）。
+- **已知限制**：所有会话和并行子任务**共用同一个面板**，都操作当前激活的标签页。如果多个子任务同时操作浏览器，会互相干扰。目前依靠模型自觉避免；如果实战中出问题，再改为每个任务或会话使用独立的标签页（请求里带上 `tabId`）。
 
 ## 4. 主要文件变化
 
