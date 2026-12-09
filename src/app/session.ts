@@ -64,13 +64,22 @@ export interface TurnEvents {
   onToolStart?(info: ToolCallStartInfo): void;
   /** Optional observer; persistence (log + store) always happens inside the runtime. */
   onToolEvent?(event: ToolCallEventInfo): void | Promise<void>;
+  onModelRequestStart?(input: { step: number }): void;
+  onModelRequestControl?(input: { step: number; abort: () => void }): void;
+  onModelFirstDelta?(input: {
+    step: number;
+    kind: "content" | "reasoning" | "tool_call";
+  }): void;
+  onModelRequestEnd?(input: { step: number }): void;
   onRouteDecided(info: RouteDecidedInfo): void;
   onMemoryInjected(info: MemoryInjectedInfo): void;
   /** A todo_write just changed this topic's todos — push a UI refresh. */
   onTodosChanged?(topicId: string): void;
+  /** log_for_user wrote/resolved pending user items — refresh UI badge/list. */
+  onPendingItemsChanged?(topicId: string, openCount: number): void;
   onStatus(line: string): void;
   /** Steer messages queued while the turn ran but never consumed (turn ended first). */
-  onSteerLeftover?(texts: string[]): void;
+  onSteerLeftover?(texts: Array<{ text: string; origin: "user" | "system" }>): void;
   /** Per-turn timing summary. */
   onTiming?(timing: TurnTimingSummary): void;
   /** Pre-formatted notice line (replaces scattered stdout writes). */
@@ -316,6 +325,32 @@ export class SessionRuntime {
           this.state.currentTopic = refreshed;
         }
       },
+      onLogForUser: ({ kind, summary, chosenDefault, impact, originMessageId }) => {
+        const topic = getTopic();
+        if (!topic) {
+          return "(user-pending ledger unavailable)";
+        }
+        const itemId = store.addUserPendingItem({
+          sessionId: session.id,
+          topicId: topic.id,
+          kind,
+          summary,
+          chosenDefault,
+          impact,
+          originMessageId: originMessageId ?? null,
+        });
+        const openCount = store.countOpenUserPendingItems(topic.id);
+        getEvents()?.onPendingItemsChanged?.(topic.id, openCount);
+        return JSON.stringify({
+          ok: true,
+          pending_id: itemId,
+          kind,
+          summary,
+          chosen_default: chosenDefault ?? null,
+          impact: impact ?? null,
+          open_count: openCount,
+        });
+      },
       onSnapshotFile: (snap) => {
         const bytes = snap.content === null ? null : new TextEncoder().encode(snap.content);
         store.saveFileSnapshot({
@@ -364,17 +399,21 @@ export class SessionRuntime {
   }
 
   /** Abort the in-flight turn(s); pass a topicId to abort only that topic's parallel turn. */
-  abortActiveTurn(topicId?: string): boolean {
+  abortActiveTurn(topicId?: string, reason: "user_stop" | "watchdog_model_stall" = "user_stop"): boolean {
     let aborted = false;
     if (topicId) {
       const ctrl = this.parallelAborts.get(topicId);
       if (ctrl) {
+        this.abortReasons.set(topicId, reason);
         ctrl.abort();
         this.parallelAborts.delete(topicId);
         aborted = true;
       }
     }
     if (this.activeTurn) {
+      if (this.state.currentTopic?.id) {
+        this.abortReasons.set(this.state.currentTopic.id, reason);
+      }
       this.activeTurn.abort();
       aborted = true;
     }
@@ -386,15 +425,26 @@ export class SessionRuntime {
    * Drained by the agent loop at the next step boundary (consumeNotifications)
    * and injected as a user message; leftovers surface via onSteerLeftover.
    */
-  private readonly steerInboxes = new Map<string, string[]>();
+  private readonly steerInboxes = new Map<string, Array<{ text: string; origin: "user" | "system" }>>();
+  private readonly modelRequestAborters = new Map<string, () => void>();
+  private readonly abortReasons = new Map<string, "user_stop" | "watchdog_model_stall">();
 
-  queueSteer(topicId: string, text: string): void {
+  queueSteer(topicId: string, text: string, origin: "user" | "system" = "user"): void {
     const list = this.steerInboxes.get(topicId) ?? [];
-    list.push(text);
+    list.push({ text, origin });
     this.steerInboxes.set(topicId, list);
   }
 
-  private drainSteer(topicId: string): string[] {
+  abortModelRequest(topicId: string): boolean {
+    const fn = this.modelRequestAborters.get(topicId);
+    if (!fn) {
+      return false;
+    }
+    fn();
+    return true;
+  }
+
+  private drainSteer(topicId: string): Array<{ text: string; origin: "user" | "system" }> {
     const list = this.steerInboxes.get(topicId);
     if (!list || list.length === 0) {
       return [];
@@ -898,6 +948,7 @@ export class SessionRuntime {
         tokenEstimate: memoryInjection.tokenEstimate,
       });
       const topicTodos = parseTopicTodos(topic);
+      const openPendingItems = store.listOpenUserPendingItems(topic.id, 12);
 
       const contextBuildStartedAt = performance.now();
       const context = buildMainContext({
@@ -925,6 +976,8 @@ export class SessionRuntime {
         pendingVerificationsBlock: taskService.buildPendingVerificationBlock(session.id),
         topicTodos,
         todoTokenBudget: 600,
+        pendingItems: openPendingItems,
+        pendingItemsTokenBudget: 400,
         persona: config.persona,
         language: config.language,
         modelId: this.ctx.currentMainModel,
@@ -1015,6 +1068,8 @@ export class SessionRuntime {
       }
       let answer = "";
       let reasoning = "";
+      let streamedAnswer = "";
+      let streamedReasoning = "";
       let usage: Usage | undefined;
       let steps = 1;
       let toolCalls = 0;
@@ -1057,9 +1112,11 @@ export class SessionRuntime {
           signal: streamingAbort.signal,
           showReasoning: config.showReasoning,
           onContent: (text) => {
+            streamedAnswer += text;
             events.onContent(text);
           },
           onReasoning: (text) => {
+            streamedReasoning += text;
             events.onReasoning(text);
           },
           onToolTrace: (text) => {
@@ -1071,9 +1128,19 @@ export class SessionRuntime {
           onModelRequestStart: ({ step }) => {
             timingSteps = Math.max(timingSteps, step);
             turnTiming.markFirstModelRequestStart();
+            events.onModelRequestStart?.({ step });
+          },
+          onModelRequestControl: ({ step, abort }) => {
+            this.modelRequestAborters.set(topic.id, abort);
+            events.onModelRequestControl?.({ step, abort });
+          },
+          onModelFirstDelta: ({ step, kind }) => {
+            events.onModelFirstDelta?.({ step, kind });
           },
           onModelRequestEnd: (event) => {
+            this.modelRequestAborters.delete(topic.id);
             turnTiming.addModelRequest(event);
+            events.onModelRequestEnd?.({ step: event.step });
           },
           onToolEvent: async (event) => {
             turnTiming.addToolCall(event.name, event.durationMs);
@@ -1107,24 +1174,38 @@ export class SessionRuntime {
             const steers = this.drainSteer(topic.id);
             const parts: string[] = [];
             if (steers.length > 0) {
-              for (const text of steers) {
+              const userInterjections: string[] = [];
+              const supervisorSteers: string[] = [];
+              for (const item of steers) {
                 store.addMessage({
                   sessionId: session.id,
                   topicId: topic.id,
                   role: "user",
-                  origin: "user",
-                  content: text,
-                  tokenEstimate: estimateTokens(text),
+                  origin: item.origin,
+                  content: item.text,
+                  tokenEstimate: estimateTokens(item.text),
                 });
+                if (item.origin === "system") {
+                  supervisorSteers.push(item.text);
+                } else {
+                  userInterjections.push(item.text);
+                }
               }
               await logger.log("steer_injected", {
                 session_id: session.id,
                 topic_id: topic.id,
                 count: steers.length,
               });
-              parts.push(
-                `[User interjection — the user sent this while you were working; take it into account immediately]\n${steers.join("\n")}`,
-              );
+              if (userInterjections.length > 0) {
+                parts.push(
+                  `[User interjection — the user sent this while you were working; take it into account immediately]\n${userInterjections.join("\n")}`,
+                );
+              }
+              if (supervisorSteers.length > 0) {
+                parts.push(
+                  `[Supervisor]\nObservations: ${supervisorSteers.join(" | ")}`,
+                );
+              }
             }
             const inbox = await taskService.consumeTopicInbox(topic.id);
             if (inbox.trim()) {
@@ -1180,6 +1261,7 @@ export class SessionRuntime {
           });
         }
       } finally {
+        this.modelRequestAborters.delete(topic.id);
         if (parallel) {
           if (this.parallelAborts.get(topic.id) === streamingAbort) {
             this.parallelAborts.delete(topic.id);
@@ -1197,9 +1279,13 @@ export class SessionRuntime {
         }
       }
       events.onContent("\n");
+      const abortReason = this.abortReasons.get(topic.id);
+      this.abortReasons.delete(topic.id);
+      const persistedAnswer = answer.trim() ? answer : streamedAnswer;
+      const persistedReasoning = reasoning || streamedReasoning || null;
 
       let assistantMessageId: number | null = null;
-      if (answer.trim()) {
+      if (persistedAnswer.trim()) {
         const kbMetaItems = (kbInjection.block.match(/^\[KB #.*$/gm) ?? [])
           .map((line) => ({
             kind: "kb",
@@ -1225,26 +1311,29 @@ export class SessionRuntime {
           sessionId: session.id,
           topicId: topic.id,
           role: "assistant",
-          content: answer,
-          reasoning: reasoning || null,
-          tokenEstimate: estimateTokens(answer),
-          meta: assistantMeta,
+          content: persistedAnswer,
+          reasoning: persistedReasoning,
+          tokenEstimate: estimateTokens(persistedAnswer),
+          meta: {
+            ...assistantMeta,
+            ...(abortReason ? { watchdogEnded: abortReason === "watchdog_model_stall" } : {}),
+          },
         });
       }
-      if (answer.trim()) {
+      if (persistedAnswer.trim()) {
         memoryService.insertExchangeChunk({
           sessionId: session.id,
           topicId: topic.id,
           userMessageId,
           assistantMessageId,
           userText: input,
-          assistantText: answer,
+          assistantText: persistedAnswer,
           cwd: session.cwd,
           speakerLabel: turnOrigin === "system" ? "system" : "user",
           source: turnOrigin === "system" ? "system_turn" : undefined,
         });
       }
-      if (turnOrigin === "user" && answer.trim()) {
+      if (turnOrigin === "user" && persistedAnswer.trim()) {
         const allTopicMessages = store.getAllTopicMessages(topic.id);
         const oldestTs = memoryService.getUserTurnWindowStart(allTopicMessages);
         if (oldestTs) {
@@ -1266,7 +1355,7 @@ export class SessionRuntime {
       // decisions — queue an arbitration that runs when the user's reply
       // arrives (triggered at the start of the next turn in this topic).
       if (!parallel && turnOrigin === "user") {
-        const markerAt = answer.indexOf("⚠ Possible conflict with earlier decisions");
+        const markerAt = persistedAnswer.indexOf("⚠ Possible conflict with earlier decisions");
         if (markerAt >= 0) {
           const conflictedIds = memoryInjection.items
             .filter((item) => item.kind === "fact" && item.status === "confirmed")
@@ -1274,7 +1363,7 @@ export class SessionRuntime {
           if (conflictedIds.length > 0) {
             this.setPendingArbitration(topic.id, {
               factIds: conflictedIds,
-              markerText: answer.slice(markerAt, markerAt + 2000),
+              markerText: persistedAnswer.slice(markerAt, markerAt + 2000),
               rounds: 0,
             });
           }
@@ -1301,7 +1390,7 @@ export class SessionRuntime {
       // Todo closure guard (program-driven): a finished turn must not leave
       // silent in_progress items — remind so the next action closes them or
       // records the blocker (paired with the Working-norms closure rule).
-      if (answer.trim()) {
+      if (persistedAnswer.trim()) {
         const openTodos = topicService
           .getTopicTodos(topic.id)
           .filter((t) => t.status === "in_progress" || t.status === "pending");
