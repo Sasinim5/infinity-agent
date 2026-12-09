@@ -169,10 +169,7 @@ export function buildMainContext(input: {
   const coreMemoryText = input.coreMemoryPrefix?.trim() ?? "";
   const rulesText = input.rulesBlock?.trim() ?? "";
   const selfConfigText = input.selfConfigBlock?.trim() ?? "";
-  const systemBaseText = [systemPrompt, coreMemoryText, cardText, workingStateText]
-    .filter((block) => block.length > 0)
-    .join("\n\n");
-  const mergedSystem = [systemPrompt, selfConfigText, rulesText, coreMemoryText, cardText, workingStateText]
+  const mergedSystem = [systemPrompt, selfConfigText, rulesText]
     .filter((block) => block.length > 0)
     .join("\n\n");
   messages.push({ role: "system", content: mergedSystem });
@@ -181,8 +178,8 @@ export function buildMainContext(input: {
   tokenEstimate += systemTokens;
   composition.push({
     block: "system",
-    source: "stable prompt + core memory + topic card + working state",
-    tokens: estimateTokens(systemBaseText),
+    source: "stable prompt",
+    tokens: estimateTokens(systemPrompt),
   });
   if (selfConfigText) {
     composition.push({
@@ -231,14 +228,46 @@ export function buildMainContext(input: {
     });
   }
 
-  /* Program-injected context (memory / KB / web / decisions / global tail /
-     todos) is delivered as a SEPARATE user-role message immediately before the
-     user's typed text, wrapped in explicit boundary labels — so the model never
-     mistakes injected memory for something the user said. Role "user" (not
-     "system") on purpose: the Anthropic adapter hoists system messages into the
-     top-level system param, which would move per-turn content out of its
-     recency position and break prompt caching. */
+  /* Program-injected context (core memory / topic card / working state /
+     memory / KB / web / decisions / global tail / todos) is delivered as a
+     SEPARATE user-role message immediately before the user's typed text,
+     wrapped in explicit boundary labels — so the model never mistakes injected
+     memory for something the user said. Role "user" (not "system") on
+     purpose: the Anthropic adapter hoists system messages into the top-level
+     system param, which would move per-turn content out of its recency
+     position and break prompt caching. */
   const contextBlocks: string[] = [];
+  if (coreMemoryText) {
+    const labeledCoreMemory = `[Core memory]\n${coreMemoryText}`;
+    contextBlocks.push(labeledCoreMemory);
+    const coreMemoryTokens = estimateTokens(labeledCoreMemory);
+    tokenEstimate += coreMemoryTokens;
+    composition.push({
+      block: "core-memory",
+      source: "memory-prefix",
+      tokens: coreMemoryTokens,
+    });
+  }
+  const labeledCardText = `[Topic card]\n${cardText}`;
+  contextBlocks.push(labeledCardText);
+  const cardTokens = estimateTokens(labeledCardText);
+  tokenEstimate += cardTokens;
+  composition.push({
+    block: "topic-card",
+    source: "topic-card",
+    tokens: cardTokens,
+  });
+  if (workingStateText) {
+    const labeledWorkingState = `[Working state]\n${workingStateText}`;
+    contextBlocks.push(labeledWorkingState);
+    const workingStateTokens = estimateTokens(labeledWorkingState);
+    tokenEstimate += workingStateTokens;
+    composition.push({
+      block: "working-state",
+      source: "topic-working-state",
+      tokens: workingStateTokens,
+    });
+  }
   const memoryPrefixBlocks = [
     input.pendingVerificationsBlock?.trim() ?? "",
     input.webResultsBlock?.trim() ?? "",
