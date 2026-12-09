@@ -1765,6 +1765,11 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                 description:
                   "Id of the earlier fact/decision this entry replaces (it gets closed/invalidated). Omit when this entry replaces nothing — never pass 0.",
               },
+              user_explicitly_asked: {
+                type: "boolean",
+                description:
+                  "Set true only when the user explicitly asked to remember/save this item. Required together with remember-intent to auto-confirm preference/correction memories.",
+              },
             },
             required: ["type", "content"],
           },
@@ -1792,6 +1797,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           : [];
         const supersedesRaw = this.readInteger(args, "supersedes_id");
         const supersedesId = supersedesRaw && supersedesRaw > 0 ? supersedesRaw : undefined;
+        const userExplicitlyAsked = args.user_explicitly_asked === true;
         const saved = this.memoryService.saveFact({
           type,
           content: redactSecrets(content),
@@ -1802,6 +1808,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           supersedesId,
           source: "agent_saved",
           userRememberIntent: this.turnContext.userRememberIntent,
+          userExplicitlyAsked,
           disallowAutoConfirm: this.externalToolObserved,
           evidence: this.turnContext.userMessage,
         });

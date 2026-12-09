@@ -1154,7 +1154,7 @@ NON-GOALS:
     }
     const since = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
     const messages = this.store.db
-      .query("SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' AND created_at > ?2")
+      .query("SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' AND origin = 'user' AND created_at > ?2")
       .all(sessionId, since) as Array<{ content: string }>;
     if (messages.length < 5) {
       return;

@@ -11,6 +11,7 @@ function makeMessage(id: number, tokenEstimate: number, role: MessageRow["role"]
     session_id: "s",
     topic_id: "t",
     role,
+    origin: "user",
     content: `m${id}`,
     reasoning: null,
     created_at: "2026-01-01T00:00:00.000Z",

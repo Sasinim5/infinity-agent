@@ -636,7 +636,7 @@ async function onHello(msg) {
     // the server's active-turn snapshot so live updates resume immediately.
     for (const at of msg.activeTurns || []) {
       if (!state.turns[at.turnId]) {
-        state.turns[at.turnId] = newTurnState(at.sessionId, at.turnId, at.topicId ?? null, null);
+        state.turns[at.turnId] = newTurnState(at.sessionId, at.turnId, at.topicId ?? null, null, null, at.origin || 'user');
       }
     }
     mountLiveTurn();
@@ -1210,6 +1210,12 @@ function buildTimingSummary(timing) {
 }
 function renderMessage(m, toolEventsOverride) {
   if (m.role === 'user') {
+    if (m.origin === 'system') {
+      return `<div class="msg system-notice"><div class="avatar">ⓘ</div><div class="msg-body">
+        <div class="bubble"><div class="sys-tag">${esc(t('msg.systemNotice'))}</div><div class="md">${md(m.content)}</div></div>
+        <div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(m.createdAt))}</time></div>
+      </div></div>`;
+    }
     let route = '';
     // routing is off (manual) by default — trivial manual/override "decisions"
     // are noise; only show real auto-routing (rule/similarity/llm) or corrections
@@ -1262,7 +1268,7 @@ function renderMessage(m, toolEventsOverride) {
 }
 
 /* ---------------- live turn ---------------- */
-function newTurnState(sessionId, turnId, topicId, userText, userImages) {
+function newTurnState(sessionId, turnId, topicId, userText, userImages, userOrigin) {
   const root = document.createElement('div');
   root.className = 'turn-live';
   const ts = {
@@ -1272,8 +1278,9 @@ function newTurnState(sessionId, turnId, topicId, userText, userImages) {
   };
   if (userText || (userImages && userImages.length)) {
     const u = document.createElement('div');
-    u.className = 'msg user';
-    u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble">${userText ? `<div class="md">${md(userText)}</div>` : ''}${msgImgsHtml(userImages)}</div><div class="route-slot"></div><div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(new Date().toISOString()))}</time></div></div>`;
+    const isSystem = userOrigin === 'system';
+    u.className = isSystem ? 'msg system-notice' : 'msg user';
+    u.innerHTML = `<div class="avatar">${isSystem ? 'ⓘ' : 'Y'}</div><div class="msg-body"><div class="bubble">${isSystem ? `<div class="sys-tag">${esc(t('msg.systemNotice'))}</div>` : ''}${userText ? `<div class="md">${md(userText)}</div>` : ''}${msgImgsHtml(userImages)}</div><div class="route-slot"></div><div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(new Date().toISOString()))}</time></div></div>`;
     root.appendChild(u);
   }
   const a = document.createElement('div');
@@ -1324,7 +1331,7 @@ function onTurnStart(msg) {
   const userText = msg.sessionId === state.currentSessionId ? (pendingUserText ?? msg.text ?? null) : (msg.text ?? null);
   const userImages = msg.sessionId === state.currentSessionId ? pendingUserImages : null;
   pendingUserImages = null;
-  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, userText, userImages);
+  const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, userText, userImages, msg.origin || 'user');
   state.turns[msg.turnId] = ts;
   if (msg.sessionId === state.currentSessionId) {
     if (!ts.topicId || ts.topicId === curTopicId()) mountLiveTurn();

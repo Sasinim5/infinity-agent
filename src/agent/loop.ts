@@ -30,7 +30,13 @@ export interface AgentLoopOptions {
   streakBlock?: number;
   /** Fired once per tool per turn when the streak reaches streakBlock — the
       host persists a failure-pattern memory so future turns avoid the loop. */
-  onStreakTrip?: (input: { toolName: string; failures: number; lastError: string }) => void;
+  onStreakTrip?: (input: {
+    toolName: string;
+    failures: number;
+    lastError: string;
+    lastArgs: string;
+  }) => void;
+  onToolSucceeded?: (input: { toolName: string; args: string }) => void;
   signal?: AbortSignal;
   showReasoning: boolean;
   onContent: (text: string) => void;
@@ -267,6 +273,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
               toolName: call.function.name,
               failures: streak,
               lastError: lastErrorLine,
+              lastArgs: call.function.arguments,
             });
           } catch {
             // memory write failures never break the loop
@@ -274,6 +281,14 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         }
       } else {
         failStreak.delete(call.function.name);
+        try {
+          options.onToolSucceeded?.({
+            toolName: call.function.name,
+            args: call.function.arguments,
+          });
+        } catch {
+          // observation resolution failures never break the loop
+        }
       }
       if (options.enrichToolError) {
         const key = `${call.function.name}\n${output.split(/\r?\n/)[0] ?? ""}`;

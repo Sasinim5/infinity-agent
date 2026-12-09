@@ -1,5 +1,6 @@
 import type { SearchConfig, TasksConfig } from "../config";
 import { runAgentLoop } from "../agent/loop";
+import { recordFailureObservation, resolveFailureObservationOnSuccess } from "../memory/failureObservation";
 import { estimateTokens } from "../util/tokens";
 import { canonicalPathForCompare } from "../util/paths";
 import { resolve } from "node:path";
@@ -677,6 +678,7 @@ export class TaskService {
         sessionId: task.session_id,
         topicId: task.topic_id,
         role: "user",
+        origin: "system",
         content: contextUpdate,
         tokenEstimate: estimateTokens(contextUpdate),
       });
@@ -837,6 +839,7 @@ export class TaskService {
         sessionId: task.session_id,
         topicId: task.topic_id,
         role: "user",
+        origin: "system",
         content: feedbackMessage,
         tokenEstimate: estimateTokens(feedbackMessage),
       });
@@ -1030,6 +1033,7 @@ export class TaskService {
         sessionId: task.session_id,
         topicId: topic.id,
         role: "user",
+        origin: "system",
         content: taskPrompt,
         tokenEstimate: estimateTokens(taskPrompt),
       });
@@ -1126,23 +1130,31 @@ export class TaskService {
         maxSteps: this.agentMaxSteps,
         streakWarn: this.streakWarn,
         streakBlock: this.streakBlock,
-        onStreakTrip: ({ toolName, failures, lastError }) => {
+        onStreakTrip: ({ toolName, lastError, lastArgs }) => {
           try {
-            this.memoryService.saveFact({
-              type: "correction",
-              content:
-                `Tool "${toolName}" failed ${failures} times consecutively in this workspace ` +
-                `(last error: ${lastError}). When this error pattern appears, do not retry the ` +
-                `same approach — switch tools/arguments or route around the blocker.`,
+            recordFailureObservation({
+              memoryService: this.memoryService,
               topicId: topic.id,
               sessionCwd: taskCwd,
-              scope: "project",
-              source: "agent_saved",
-              autoConfirm: true,
-              evidence: `failure-streak breaker trip in task #${task.id} (tool ${toolName})`,
+              turnRef: `task:${task.id}:msg:${userMessageId}`,
+              toolName,
+              lastArgs,
+              lastError,
             });
           } catch {
             // memory write failures never break the task
+          }
+        },
+        onToolSucceeded: ({ toolName, args }) => {
+          try {
+            resolveFailureObservationOnSuccess({
+              memoryService: this.memoryService,
+              sessionCwd: taskCwd,
+              toolName,
+              argsText: args,
+            });
+          } catch {
+            // observation resolution failures never break the task
           }
         },
         signal: controller.signal,
@@ -1254,6 +1266,7 @@ export class TaskService {
       userText: task.prompt,
       assistantText: resultText,
       cwd: taskCwd,
+      speakerLabel: "system",
       // 2C/TR2: the report chunk carries provenance so retrieval can label it
       // [子任务 #N 报告 · status] and revised reports stay out of injection.
       source: "subagent_report",

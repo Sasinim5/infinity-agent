@@ -289,7 +289,8 @@ export function buildMainContext(input: {
     );
     if (tailRows.length > 0) {
       const tailLines = tailRows.map(
-        (m) => `[topic:${m.topic_id}] ${m.role}: ${m.content.slice(0, 300)}`,
+        (m) =>
+          `[topic:${m.topic_id}] ${m.role === "user" && m.origin === "system" ? "[system notice]" : m.role}: ${m.content.slice(0, 300)}`,
       );
       const tailText = buildGlobalTailBlock(tailLines);
       contextBlocks.push(tailText);

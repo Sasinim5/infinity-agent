@@ -25,6 +25,8 @@ export interface MemoryItem {
   status?: FactStatus;
   type?: FactType;
   source?: FactSource;
+  evidence?: string;
+  observationTurns?: number;
   cwd?: string;
   /** MI7: display labels — topic title (fall back to id) and, for chunks
       from another session, that session's name. */
@@ -92,6 +94,12 @@ export interface ArbitrationVerdict {
   canonicalWording?: string;
 }
 
+export interface EndorsementCandidate {
+  id: number;
+  type: FactType;
+  content: string;
+}
+
 export interface MemorySaveInput {
   type: FactType;
   content: string;
@@ -102,31 +110,20 @@ export interface MemorySaveInput {
   source?: FactSource;
   supersedesId?: number;
   userRememberIntent?: boolean;
+  userExplicitlyAsked?: boolean;
   disallowAutoConfirm?: boolean;
-  /** Program-verified facts (e.g. streak-breaker failure records) skip the
-      proposed state — they are observations, not model claims. */
-  autoConfirm?: boolean;
   evidence?: string;
 }
 
-const CONFIRMATION_PHRASES = [
-  "就这样定了",
-  "就这么定",
-  "确定了",
-  "定了",
-  "你说得对",
-  "你说的对",
-  "没错",
-  "就这样吧",
-  "就这样",
-  "confirmed",
-  "let's go with",
-  "decided",
-  "exactly",
-  "good call",
-];
-
-const REMEMBER_PHRASES = ["记住", "remember", "以后都", "不要再", "别再"];
+export interface FailureObservationInput {
+  topicId: string;
+  sessionCwd: string;
+  signature: string;
+  toolName: string;
+  target: string;
+  normalizedError: string;
+  turnRef: string;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -280,15 +277,12 @@ function saturateBm25<T extends { bm25: number }>(rows: T[]): Array<T & { bm25No
   });
 }
 
-function hasPhrase(text: string, phrases: string[]): boolean {
-  const lower = normalizeLower(text);
-  return phrases.some((phrase) => lower.includes(phrase.toLowerCase()));
-}
-
 export class MemoryService {
   private readonly store: AgentStore;
   private readonly config: MemoryConfig;
   private readonly vectorStore: VectorStore | null;
+  private readonly failureOpenBySignature = new Map<string, number>();
+  private readonly failureOpenByToolTarget = new Map<string, number[]>();
 
   constructor(store: AgentStore, config: MemoryConfig, vectorStore?: VectorStore | null) {
     this.store = store;
@@ -296,12 +290,87 @@ export class MemoryService {
     this.vectorStore = vectorStore ?? null;
   }
 
-  hasConfirmationPhrase(text: string): boolean {
-    return hasPhrase(text, CONFIRMATION_PHRASES);
+  private failureScopeKey(sessionCwd: string): string {
+    return normalizeProjectScopeKey(sessionCwd);
+  }
+
+  private failureKey(scopeKey: string, signature: string): string {
+    return `${scopeKey}::${signature}`;
+  }
+
+  private failureToolTargetKey(scopeKey: string, toolName: string, target: string): string {
+    return `${scopeKey}::${toolName.toLowerCase()}::${target.toLowerCase()}`;
+  }
+
+  private ensureFailureCache(scopeKey: string): void {
+    const prefix = `${scopeKey}::`;
+    for (const key of this.failureOpenBySignature.keys()) {
+      if (key.startsWith(prefix)) {
+        return;
+      }
+    }
+    const rows = this.store.db
+      .query(
+        `SELECT fo.fact_id, fo.signature, fo.tool_name, fo.target_key
+         FROM failure_observations fo
+         JOIN facts f ON f.id = fo.fact_id
+         WHERE fo.scope_key = ?1 AND f.valid_to IS NULL AND f.status != 'rejected'`,
+      )
+      .all(scopeKey) as Array<{
+      fact_id: number;
+      signature: string;
+      tool_name: string;
+      target_key: string;
+    }>;
+    for (const row of rows) {
+      this.failureOpenBySignature.set(this.failureKey(scopeKey, row.signature), row.fact_id);
+      const toolTarget = this.failureToolTargetKey(scopeKey, row.tool_name, row.target_key);
+      const list = this.failureOpenByToolTarget.get(toolTarget) ?? [];
+      if (!list.includes(row.fact_id)) {
+        list.push(row.fact_id);
+      }
+      this.failureOpenByToolTarget.set(toolTarget, list);
+    }
+  }
+
+  private rememberFailureCache(scopeKey: string, signature: string, toolName: string, target: string, factId: number): void {
+    this.failureOpenBySignature.set(this.failureKey(scopeKey, signature), factId);
+    const toolTarget = this.failureToolTargetKey(scopeKey, toolName, target);
+    const list = this.failureOpenByToolTarget.get(toolTarget) ?? [];
+    if (!list.includes(factId)) {
+      list.push(factId);
+    }
+    this.failureOpenByToolTarget.set(toolTarget, list);
+  }
+
+  private forgetFailureCache(scopeKey: string, signature: string, toolName: string, target: string, factId: number): void {
+    this.failureOpenBySignature.delete(this.failureKey(scopeKey, signature));
+    const toolTarget = this.failureToolTargetKey(scopeKey, toolName, target);
+    const list = this.failureOpenByToolTarget.get(toolTarget) ?? [];
+    const next = list.filter((id) => id !== factId);
+    if (next.length > 0) {
+      this.failureOpenByToolTarget.set(toolTarget, next);
+    } else {
+      this.failureOpenByToolTarget.delete(toolTarget);
+    }
+
+    private purgeFailureIdFromToolTargets(factId: number): void {
+      for (const [key, list] of this.failureOpenByToolTarget.entries()) {
+        const next = list.filter((id) => id !== factId);
+        if (next.length > 0) {
+          this.failureOpenByToolTarget.set(key, next);
+        } else {
+          this.failureOpenByToolTarget.delete(key);
+        }
+      }
+    }
   }
 
   hasRememberPhrase(text: string): boolean {
-    return hasPhrase(text, REMEMBER_PHRASES);
+    const lower = normalizeLower(text);
+    return ["记住", "remember", "以后都", "不要再", "别再"].some((phrase) =>
+      lower.includes(phrase.toLowerCase()),
+    );
   }
 
   insertExchangeChunk(input: {
@@ -312,6 +381,7 @@ export class MemoryService {
     userText: string;
     assistantText: string;
     cwd: string;
+    speakerLabel?: "user" | "system";
     /** 2C/TR2: provenance for task reports (source/verification/task id). */
     source?: string;
     verification?: string;
@@ -319,7 +389,8 @@ export class MemoryService {
   }): number {
     const user = redactSecrets(input.userText);
     const assistant = redactSecrets(input.assistantText);
-    const exchangeText = `user: ${user}\nassistant: ${assistant}`;
+    const speaker = input.speakerLabel ?? "user";
+    const exchangeText = `${speaker}: ${user}\nassistant: ${assistant}`;
     const totalLen = user.length + assistant.length;
     const ts = nowIso();
     // MI5: store the workspace scope as the normalized project root so all
@@ -387,12 +458,13 @@ export class MemoryService {
     const parsedScope = parseScope(input.scope, input.topicId, input.sessionCwd);
     const shouldConfirmFromRemember =
       input.userRememberIntent &&
+      input.userExplicitlyAsked === true &&
       !input.disallowAutoConfirm &&
-      (input.type === "preference" || input.type === "correction" || input.type === "fact");
+      (input.type === "preference" || input.type === "correction");
     const status: FactStatus =
       input.type === "decision"
         ? "proposed"
-        : input.autoConfirm || shouldConfirmFromRemember
+        : shouldConfirmFromRemember
           ? "confirmed"
           : "proposed";
     const relatedFiles = (input.relatedFiles ?? []).map((file) => redactSecrets(file));
@@ -403,7 +475,7 @@ export class MemoryService {
     db.transaction(() => {
       // CR3: the old save-time closure ran only for confirmed DECISIONS, but
       // decisions are always saved 'proposed' — the branch was dead code. Any
-      // entry saved already-confirmed (autoConfirm / remember-intent paths,
+      // entry saved already-confirmed (remember-intent + explicit request,
       // any type) now closes its superseded predecessor in the same
       // transaction, under the same scope-compatibility guard as confirmFact.
       if (input.supersedesId && status === "confirmed") {
@@ -448,6 +520,142 @@ export class MemoryService {
       }
     })();
     return { id: insertedId, status };
+  }
+
+  recordFailureObservation(input: FailureObservationInput): { id: number; status: FactStatus; occurrences: number; distinctTurns: number } {
+    const scopeKey = this.failureScopeKey(input.sessionCwd);
+    this.ensureFailureCache(scopeKey);
+    const key = this.failureKey(scopeKey, input.signature);
+    const existingId = this.failureOpenBySignature.get(key);
+    const ts = nowIso();
+    const db = this.store.db;
+    if (existingId) {
+      const current = db
+        .query(
+          `SELECT f.status, fo.occurrences, fo.distinct_turns_json
+           FROM failure_observations fo
+           JOIN facts f ON f.id = fo.fact_id
+           WHERE fo.fact_id = ?1 AND f.valid_to IS NULL AND f.status != 'rejected'`,
+        )
+        .get(existingId) as { status: FactStatus; occurrences: number; distinct_turns_json: string } | null;
+      if (current) {
+        const distinctTurns = new Set<string>();
+        try {
+          for (const turn of JSON.parse(current.distinct_turns_json) as unknown[]) {
+            if (typeof turn === "string" && turn) {
+              distinctTurns.add(turn);
+            }
+          }
+        } catch {
+          // ignore malformed historical value
+        }
+        distinctTurns.add(input.turnRef);
+        const nextOccurrences = Math.max(1, current.occurrences) + 1;
+        const nextDistinct = [...distinctTurns].slice(-50);
+        const nextDistinctCount = nextDistinct.length;
+        const nextStatus: FactStatus =
+          current.status === "proposed" && nextDistinctCount >= 3
+            ? "not_contradicted"
+            : current.status;
+        const nextContent =
+          `In this project, \`${input.target}\` via ${input.toolName} failed with: ` +
+          `"${input.normalizedError}" (seen ${nextOccurrences} times across ${nextDistinctCount} turns, last ${ts.slice(0, 10)}). ` +
+          "Before retrying, check whether the cause (environment, dependency, arguments) is resolved.";
+        db.transaction(() => {
+          db.query("UPDATE facts SET content = ?1, status = ?2, evidence = ?3 WHERE id = ?4").run(
+            nextContent,
+            nextStatus,
+            `failure-observation:${input.signature}`,
+            existingId,
+          );
+          db.query(
+            "UPDATE failure_observations SET occurrences = ?1, distinct_turns_json = ?2, last_seen = ?3, last_error = ?4 WHERE fact_id = ?5",
+          ).run(nextOccurrences, JSON.stringify(nextDistinct), ts, input.normalizedError, existingId);
+          db.query("DELETE FROM facts_fts WHERE rowid = ?1").run(existingId);
+          db.query("INSERT INTO facts_fts(rowid, tokenized_text) VALUES(?1, ?2)").run(
+            existingId,
+            toHybridSearchText(nextContent),
+          );
+          if (this.vectorStore?.enabled) {
+            this.vectorStore.enqueueFact(existingId, nextContent);
+          }
+        })();
+        return {
+          id: existingId,
+          status: nextStatus,
+          occurrences: nextOccurrences,
+          distinctTurns: nextDistinctCount,
+        };
+      }
+      this.failureOpenBySignature.delete(key);
+      this.purgeFailureIdFromToolTargets(existingId);
+    }
+
+    const initialContent =
+      `In this project, \`${input.target}\` via ${input.toolName} failed with: ` +
+      `"${input.normalizedError}" (seen 1 times across 1 turns, last ${ts.slice(0, 10)}). ` +
+      "Before retrying, check whether the cause (environment, dependency, arguments) is resolved.";
+    const saved = this.saveFact({
+      type: "fact",
+      content: initialContent,
+      topicId: input.topicId,
+      sessionCwd: input.sessionCwd,
+      scope: "project",
+      source: "agent_saved",
+      evidence: `failure-observation:${input.signature}`,
+    });
+    db.query(
+      `INSERT OR REPLACE INTO failure_observations(
+         fact_id, scope_key, signature, tool_name, target_key, occurrences, distinct_turns_json, last_seen, last_error
+       ) VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)`,
+    ).run(
+      saved.id,
+      scopeKey,
+      input.signature,
+      input.toolName.toLowerCase(),
+      input.target.toLowerCase(),
+      JSON.stringify([input.turnRef]),
+      ts,
+      input.normalizedError,
+    );
+    this.rememberFailureCache(scopeKey, input.signature, input.toolName, input.target, saved.id);
+    return { id: saved.id, status: saved.status, occurrences: 1, distinctTurns: 1 };
+  }
+
+  resolveFailureObservation(input: { sessionCwd: string; toolName: string; target: string; note: string }): number[] {
+    const scopeKey = this.failureScopeKey(input.sessionCwd);
+    this.ensureFailureCache(scopeKey);
+    const toolTarget = this.failureToolTargetKey(scopeKey, input.toolName, input.target);
+    const ids = [...(this.failureOpenByToolTarget.get(toolTarget) ?? [])];
+    if (ids.length === 0) {
+      return [];
+    }
+    const ts = nowIso();
+    const db = this.store.db;
+    const resolved: number[] = [];
+    db.transaction(() => {
+      for (const id of ids) {
+        const row = db
+          .query(
+            "SELECT signature, tool_name, target_key FROM failure_observations WHERE fact_id = ?1 LIMIT 1",
+          )
+          .get(id) as { signature: string; tool_name: string; target_key: string } | null;
+        if (!row) {
+          continue;
+        }
+        db.query(
+          "UPDATE facts SET valid_to = ?1, evidence = ?2 WHERE id = ?3 AND valid_to IS NULL AND status != 'rejected'",
+        ).run(ts, `resolved: ${input.note}`, id);
+        const changed = db.query("SELECT changes() as c").get() as { c: number };
+        if ((changed.c ?? 0) > 0) {
+          resolved.push(id);
+          this.forgetFailureCache(scopeKey, row.signature, row.tool_name, row.target_key, id);
+        } else {
+          this.forgetFailureCache(scopeKey, row.signature, row.tool_name, row.target_key, id);
+        }
+      }
+    })();
+    return resolved;
   }
 
   forgetFact(id: number): void {
@@ -716,7 +924,7 @@ export class MemoryService {
            )
            AND (
              SELECT COUNT(*) FROM messages m
-             WHERE m.topic_id = f.topic_id AND m.role = 'user' AND m.created_at > f.created_at
+             WHERE m.topic_id = f.topic_id AND m.role = 'user' AND m.origin = 'user' AND m.created_at > f.created_at
            ) >= ?2
          ORDER BY f.id`,
       )
@@ -727,6 +935,49 @@ export class MemoryService {
     return rows.map((row) => row.id);
   }
 
+  getUserTurnWindowStart(topicMessages: MessageRow[]): string | null {
+    const lastThreeUser = topicMessages
+      .filter((msg) => msg.role === "user" && msg.origin === "user")
+      .slice(-3);
+    if (lastThreeUser.length === 0) {
+      return null;
+    }
+    return lastThreeUser[0].created_at;
+  }
+
+  listRecentTopicProposedCandidates(topicId: string, oldestTs: string): EndorsementCandidate[] {
+    return this.store.db
+      .query(
+        `SELECT id, type, content
+         FROM facts
+         WHERE topic_id = ?1
+           AND status = 'proposed'
+           AND valid_to IS NULL
+           AND created_at >= ?2
+         ORDER BY id ASC`,
+      )
+      .all(topicId, oldestTs) as EndorsementCandidate[];
+  }
+
+  applyEndorsementVerdict(input: {
+    candidates: EndorsementCandidate[];
+    endorsed: number[];
+    rejected: number[];
+  }): { endorsed: number[]; rejected: number[] } {
+    const allowed = new Set(input.candidates.map((item) => item.id));
+    const endorsed = [...new Set(input.endorsed.filter((id) => Number.isInteger(id) && allowed.has(id)))];
+    const rejected = [...new Set(input.rejected.filter((id) => Number.isInteger(id) && allowed.has(id)))].filter(
+      (id) => !endorsed.includes(id),
+    );
+    for (const id of endorsed) {
+      this.confirmFact(id);
+    }
+    for (const id of rejected) {
+      this.rejectFact(id);
+    }
+    return { endorsed, rejected };
+  }
+
   /** CR4/TR1: the ONLY state change behavioral auto-confirm may perform. */
   private upgradeToNotContradicted(id: number): void {
     this.store.db
@@ -734,42 +985,6 @@ export class MemoryService {
         "UPDATE facts SET status = 'not_contradicted' WHERE id = ?1 AND status = 'proposed' AND valid_to IS NULL",
       )
       .run(id);
-  }
-
-  /** Confirm recently proposed non-decision facts in a topic (conventions the
-      agent chose and saved as proposed; the user's approval phrase confirms). */
-  confirmRecentTopicProposedFacts(topicId: string, topicMessages: MessageRow[]): number {
-    const lastThreeUser = topicMessages.filter((msg) => msg.role === "user").slice(-3);
-    if (lastThreeUser.length === 0) {
-      return 0;
-    }
-    const oldestTs = lastThreeUser[0].created_at;
-    this.store.db
-      .query(
-        "UPDATE facts SET status = 'confirmed' WHERE topic_id = ?1 AND type != 'decision' AND status = 'proposed' AND created_at >= ?2 AND valid_to IS NULL",
-      )
-      .run(topicId, oldestTs);
-    const row = this.store.db
-      .query("SELECT changes() as c")
-      .get() as { c: number };
-    return row.c;
-  }
-
-  confirmRecentTopicProposedDecisions(topicId: string, topicMessages: MessageRow[]): number {
-    const lastThreeUser = topicMessages.filter((msg) => msg.role === "user").slice(-3);
-    if (lastThreeUser.length === 0) {
-      return 0;
-    }
-    const oldestTs = lastThreeUser[0].created_at;
-    this.store.db
-      .query(
-        "UPDATE facts SET status = 'confirmed' WHERE topic_id = ?1 AND type = 'decision' AND status = 'proposed' AND created_at >= ?2 AND valid_to IS NULL",
-      )
-      .run(topicId, oldestTs);
-    const row = this.store.db
-      .query("SELECT changes() as c")
-      .get() as { c: number };
-    return row.c ?? 0;
   }
 
   /** Recent exchange chunks for the memory panel (the memory body, not facts). */
@@ -1099,22 +1314,27 @@ export class MemoryService {
       content: string;
       status: FactStatus;
       source: FactSource;
+      evidence: string;
       scope: FactScope;
       scope_key: string;
       created_at: string;
       topic_id: string | null;
       bm25: number;
       topic_title: string;
+      observation_turns: number;
     };
     let factRows: FactRow[];
     if (ftsQuery) {
       factRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25,
-                  COALESCE(t.title, '') as topic_title
+          `SELECT f.id, f.type, f.content, f.status, f.source, COALESCE(f.evidence, '') as evidence,
+                  f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25,
+                  COALESCE(t.title, '') as topic_title,
+                  COALESCE(json_array_length(fo.distinct_turns_json), 0) as observation_turns
            FROM facts_fts
            JOIN facts f ON f.id = facts_fts.rowid
            LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE facts_fts MATCH ?1
              AND f.valid_to IS NULL
@@ -1134,10 +1354,13 @@ export class MemoryService {
         .join(" OR ");
       factRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25,
-                  COALESCE(t.title, '') as topic_title
+          `SELECT f.id, f.type, f.content, f.status, f.source, COALESCE(f.evidence, '') as evidence,
+                  f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25,
+                  COALESCE(t.title, '') as topic_title,
+                  COALESCE(json_array_length(fo.distinct_turns_json), 0) as observation_turns
            FROM facts f
            LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE f.valid_to IS NULL
              AND tmb.id IS NULL
@@ -1188,10 +1411,13 @@ export class MemoryService {
       const placeholders = missingFactIds.map(() => "?").join(", ");
       const vectorFactRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id,
-                  COALESCE(t.title, '') as topic_title
+          `SELECT f.id, f.type, f.content, f.status, f.source, COALESCE(f.evidence, '') as evidence,
+                  f.scope, f.scope_key, f.created_at, f.topic_id,
+                  COALESCE(t.title, '') as topic_title,
+                  COALESCE(json_array_length(fo.distinct_turns_json), 0) as observation_turns
            FROM facts f
            LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            WHERE f.id IN (${placeholders})
              AND f.valid_to IS NULL
              AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'fact' AND tmb.ref_id = f.id)`,
@@ -1202,11 +1428,13 @@ export class MemoryService {
         content: string;
         status: FactStatus;
         source: FactSource;
+        evidence: string;
         scope: FactScope;
         scope_key: string;
         created_at: string;
         topic_id: string | null;
         topic_title: string;
+        observation_turns: number;
       }>;
       for (const row of vectorFactRows) {
         if (
@@ -1258,7 +1486,9 @@ export class MemoryService {
       status: row.status,
       type: row.type,
       source: row.source,
+      evidence: row.evidence,
       topicTitle: row.topic_title,
+      observationTurns: row.observation_turns,
     }));
 
     const merged = [...normalizedChunks, ...normalizedFacts].sort((a, b) => b.score - a.score);
@@ -1304,11 +1534,12 @@ export class MemoryService {
     if (ftsQuery) {
       confirmedCandidateRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25,
-                  COALESCE(t.title, '') as topic_title
+          `SELECT f.id, f.type, f.content, f.status, f.source, COALESCE(f.evidence, '') as evidence, f.scope, f.scope_key, f.created_at, f.topic_id, bm25(facts_fts) as bm25,
+                  COALESCE(t.title, '') as topic_title, COALESCE(json_array_length(fo.distinct_turns_json), 0) as observation_turns
            FROM facts_fts
            JOIN facts f ON f.id = facts_fts.rowid
            LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE facts_fts MATCH ?1
              AND f.valid_to IS NULL
@@ -1330,9 +1561,10 @@ export class MemoryService {
         .join(" OR ");
       confirmedCandidateRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25,
-                  '' as topic_title
+          `SELECT f.id, f.type, f.content, f.status, f.source, COALESCE(f.evidence, '') as evidence, f.scope, f.scope_key, f.created_at, f.topic_id, 0 as bm25,
+                  '' as topic_title, COALESCE(json_array_length(fo.distinct_turns_json), 0) as observation_turns
            FROM facts f
+           LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
            WHERE f.valid_to IS NULL
              AND t.id IS NULL
@@ -1364,10 +1596,11 @@ export class MemoryService {
       const placeholders = missingConfirmedIds.map(() => "?").join(", ");
       const vectorConfirmedRows = this.store.db
         .query(
-          `SELECT f.id, f.type, f.content, f.status, f.source, f.scope, f.scope_key, f.created_at, f.topic_id,
-                  COALESCE(t.title, '') as topic_title
+          `SELECT f.id, f.type, f.content, f.status, f.source, COALESCE(f.evidence, '') as evidence, f.scope, f.scope_key, f.created_at, f.topic_id,
+                  COALESCE(t.title, '') as topic_title, COALESCE(json_array_length(fo.distinct_turns_json), 0) as observation_turns
            FROM facts f
            LEFT JOIN topics t ON t.id = f.topic_id
+           LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            WHERE f.id IN (${placeholders})
              AND f.valid_to IS NULL
              AND f.status = 'confirmed'
@@ -1380,11 +1613,13 @@ export class MemoryService {
         content: string;
         status: FactStatus;
         source: FactSource;
+        evidence: string;
         scope: FactScope;
         scope_key: string;
         created_at: string;
         topic_id: string | null;
         topic_title: string;
+        observation_turns: number;
       }>;
       for (const row of vectorConfirmedRows) {
         if (
@@ -1409,6 +1644,8 @@ export class MemoryService {
         status: row.status,
         type: row.type,
         source: row.source,
+        evidence: row.evidence,
+        observationTurns: row.observation_turns,
       }))
       .sort((a, b) => b.score - a.score);
     const CONFIRMED_BLOCK_TOKEN_BUDGET = 800;
@@ -1452,7 +1689,16 @@ export class MemoryService {
           ? `${item.type}/${item.status}/${item.source ?? "unknown"}`
           : "exchange";
       const taskPrefix = item.kind === "chunk" && item.taskReport ? `${item.taskReport} ` : "";
-      return `- [${relativeTimeText(item.createdAt)} · ${topicText}${crossSession} · ${sourceText}] ${taskPrefix}${item.text}`;
+      const observationLabel =
+        item.kind === "fact" && item.evidence?.startsWith("failure-observation:")
+          ? item.status === "not_contradicted"
+            ? `[auto-recorded observation — may be outdated; seen in ${Math.max(
+                1,
+                item.observationTurns ?? 1,
+              )} turns] `
+            : "[auto-recorded observation — may be outdated] "
+          : "";
+      return `- [${relativeTimeText(item.createdAt)} · ${topicText}${crossSession} · ${sourceText}] ${taskPrefix}${observationLabel}${item.text}`;
     });
 
     const confirmedLines = confirmed.map(

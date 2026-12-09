@@ -410,6 +410,7 @@ export async function handleRest(
       ) as Array<{
         id: number;
         role: string;
+        origin: "user" | "system";
         content: string;
         reasoning: string | null;
         created_at: string;
@@ -482,6 +483,7 @@ export async function handleRest(
         messages: page.map((row) => ({
           id: row.id,
           role: row.role,
+          origin: row.origin ?? "user",
           content: row.content,
           reasoning: row.reasoning,
           createdAt: row.created_at,
