@@ -48,6 +48,7 @@ export interface TopicRow {
   last_active_at: string;
   status: string;
   working_state: string | null;
+  history_window_start_message_id: number | null;
 }
 
 export interface MessageRow {
@@ -143,6 +144,7 @@ CREATE TABLE IF NOT EXISTS topics (
   last_active_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active',
   working_state TEXT NULL,
+  history_window_start_message_id INTEGER NULL,
   FOREIGN KEY(session_id) REFERENCES sessions(id)
 );
 CREATE INDEX IF NOT EXISTS idx_topics_session_active ON topics(session_id, status, last_active_at DESC);
@@ -393,6 +395,96 @@ function defaultCard(title: string): TopicCard {
   };
 }
 
+export const HISTORY_WINDOW_TRIM_RATIO = 0.6;
+
+function clampHistoryTrimRatio(value: number): number {
+  if (!Number.isFinite(value)) {
+    return HISTORY_WINDOW_TRIM_RATIO;
+  }
+  return Math.min(0.95, Math.max(0.2, value));
+}
+
+function takeRowsWithinBudget(
+  rows: MessageRow[],
+  tokenBudget: number,
+): { rows: MessageRow[]; overflowed: boolean } {
+  const selected: MessageRow[] = [];
+  let used = 0;
+  for (const row of rows) {
+    const tokenEstimate = Math.max(0, row.token_estimate);
+    if (used + tokenEstimate > tokenBudget) {
+      return { rows: selected, overflowed: true };
+    }
+    selected.push(row);
+    used += tokenEstimate;
+  }
+  return { rows: selected, overflowed: false };
+}
+
+export function selectSteppedHistoryWindow(input: {
+  rows: MessageRow[];
+  tokenBudget: number;
+  anchorMessageId?: number | null;
+  excludeIds?: readonly number[];
+  trimRatio?: number;
+}): { rows: MessageRow[]; anchorMessageId: number | null } {
+  const rows = input.rows;
+  const excluded = new Set(input.excludeIds ?? []);
+  if (rows.length === 0) {
+    return { rows: [], anchorMessageId: null };
+  }
+  const tokenBudget = Math.max(0, Math.floor(input.tokenBudget));
+  if (tokenBudget <= 0) {
+    return {
+      rows: [],
+      anchorMessageId:
+        typeof input.anchorMessageId === "number" ? input.anchorMessageId : rows[0]?.id ?? null,
+    };
+  }
+
+  let anchorIndex = 0;
+  if (typeof input.anchorMessageId === "number") {
+    const foundIndex = rows.findIndex((row) => row.id === input.anchorMessageId);
+    if (foundIndex >= 0) {
+      anchorIndex = foundIndex;
+    }
+  }
+
+  let window = takeRowsWithinBudget(rows.slice(anchorIndex), tokenBudget);
+  if (window.overflowed) {
+    const trimBudget = Math.max(
+      1,
+      Math.floor(tokenBudget * clampHistoryTrimRatio(input.trimRatio ?? HISTORY_WINDOW_TRIM_RATIO)),
+    );
+    let trimmedStart = rows.length;
+    let used = 0;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const tokenEstimate = Math.max(0, rows[i].token_estimate);
+      if (used + tokenEstimate > trimBudget) {
+        if (trimmedStart === rows.length && tokenEstimate <= tokenBudget) {
+          trimmedStart = i;
+        }
+        break;
+      }
+      used += tokenEstimate;
+      trimmedStart = i;
+    }
+    if (trimmedStart === rows.length) {
+      trimmedStart = rows.length - 1;
+    }
+    anchorIndex = Math.max(0, trimmedStart);
+    window = takeRowsWithinBudget(rows.slice(anchorIndex), tokenBudget);
+    while (window.overflowed && anchorIndex < rows.length - 1) {
+      anchorIndex += 1;
+      window = takeRowsWithinBudget(rows.slice(anchorIndex), tokenBudget);
+    }
+  }
+
+  const anchorMessageId = rows[anchorIndex]?.id ?? null;
+  const selectedRows = window.rows.filter((row) => !excluded.has(row.id));
+  return { rows: selectedRows, anchorMessageId };
+}
+
 function hasColumn(db: Database, table: string, column: string): boolean {
   const rows = db
     .query(`PRAGMA table_info(${table})`)
@@ -469,6 +561,9 @@ function rebuildFactsFts(db: Database): void {
 function applyMigrations(db: Database): void {
   if (!hasColumn(db, "topics", "working_state")) {
     db.exec("ALTER TABLE topics ADD COLUMN working_state TEXT NULL");
+  }
+  if (!hasColumn(db, "topics", "history_window_start_message_id")) {
+    db.exec("ALTER TABLE topics ADD COLUMN history_window_start_message_id INTEGER NULL");
   }
   if (!hasColumn(db, "topics", "todos_json")) {
     db.exec("ALTER TABLE topics ADD COLUMN todos_json TEXT NULL");
@@ -727,6 +822,7 @@ ORDER BY t.last_active_at DESC
       last_active_at: ts,
       status: "active",
       working_state: null,
+      history_window_start_message_id: null,
     };
   }
 
@@ -911,25 +1007,31 @@ ORDER BY t.last_active_at DESC
     tokenBudget: number,
     excludeIds?: number[],
   ): MessageRow[] {
+    const topic = this.db
+      .query("SELECT history_window_start_message_id FROM topics WHERE id = ?1 LIMIT 1")
+      .get(topicId) as { history_window_start_message_id: number | null } | null;
     const rows = this.db
       .query(
-        "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 ORDER BY id DESC LIMIT 240",
+        "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 ORDER BY id ASC",
       )
       .all(topicId) as MessageRow[];
-    const excluded = new Set(excludeIds ?? []);
-    const selected: MessageRow[] = [];
-    let used = 0;
-    for (const row of rows) {
-      if (excluded.has(row.id)) {
-        continue;
-      }
-      if (used + row.token_estimate > tokenBudget) {
-        break;
-      }
-      selected.push(row);
-      used += row.token_estimate;
+    const selected = selectSteppedHistoryWindow({
+      rows,
+      tokenBudget,
+      anchorMessageId: topic?.history_window_start_message_id ?? null,
+      excludeIds,
+      trimRatio: HISTORY_WINDOW_TRIM_RATIO,
+    });
+    if (
+      topic &&
+      (topic.history_window_start_message_id ?? null) !==
+        (selected.anchorMessageId ?? null)
+    ) {
+      this.db
+        .query("UPDATE topics SET history_window_start_message_id = ?1 WHERE id = ?2")
+        .run(selected.anchorMessageId, topicId);
     }
-    return selected.reverse();
+    return selected.rows;
   }
 
   getLastAssistantMessage(topicId: string): MessageRow | null {
