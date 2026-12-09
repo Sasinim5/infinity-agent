@@ -145,18 +145,6 @@ const READ_ONLY_TOOL_SET = [
   "browser_screenshot",
 ];
 
-const WRITE_TOOL_SET = [
-  ...READ_ONLY_TOOL_SET,
-  "edit_file",
-  "write_file",
-  "shell",
-  "kb_ingest",
-  "browser_open",
-  "browser_click",
-  "browser_type",
-  "browser_eval",
-];
-
 // Distilled from plan-feature-v3's Execution Boundary Contract + Executor
 // Mindset: the sub-agent implements the contract, nothing more.
 const EXECUTOR_CONTRACT = `You are a background executor, not a designer or architect.
@@ -1047,7 +1035,7 @@ export class TaskService {
       });
       contextUserMessage = taskPrompt;
     }
-    const allowedTools = this.config.allowWrite ? WRITE_TOOL_SET : READ_ONLY_TOOL_SET;
+    const allowedTools = this.config.allowWrite ? undefined : READ_ONLY_TOOL_SET;
     const autoApprove = this.config.allowWrite
       ? [
           "read_file",

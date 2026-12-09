@@ -8,7 +8,6 @@ import { maskApiKey } from "../auth/credentials";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { estimateTokens } from "../util/tokens";
 import { startDeviceFlow, pollDeviceFlowOnce } from "../model/copilot";
-import { detectSystemProxy } from "../util/sysproxy";
 import {
   getOAuthFlowStatus,
   serializeOAuthCredential,
@@ -797,12 +796,12 @@ export async function handleRest(
         return jsonError("key is required", 400);
       }
       const label = typeof body?.label === "string" ? body.label.trim() : undefined;
-      const id = await ctx.credentials.addKey(providerId, key, label);
-      if (ctx.mainSelection.provider === providerId) {
-        ctx.rebuildMainModel();
-      }
-      hub.broadcast({ type: "config.changed", keys: ["keys"] });
-      return json({ id, keys: ctx.credentials.listKeys(providerId) });
+      const result = (await ctx.agentConfigAddKey({
+        providerId,
+        key,
+        ...(label ? { label } : {}),
+      })) as { id: string; keys: unknown[] };
+      return json({ id: result.id, keys: result.keys });
     }
     const keysRotate = path.match(/^\/api\/providers\/([^/]+)\/keys\/rotate$/);
     if (keysRotate && method === "POST") {
@@ -1253,18 +1252,18 @@ export async function handleRest(
       hub.broadcast({ type: "config.changed", keys: ["dataDir"] });
       return json({ ok: true, pending: null });
     }
+    if (path === "/api/config/data-dir/error" && method === "DELETE") {
+      await clearFailedDataDirChange(ctx.configPath);
+      hub.broadcast({ type: "config.changed", keys: ["dataDir"] });
+      return json({ ok: true });
+    }
     if (path === "/api/config/router" && method === "PUT") {
       const body = await readJsonBody(req);
       const mode = body?.mode;
       if (mode !== "off" && mode !== "auto") {
         return jsonError('mode must be "off" or "auto"', 400);
       }
-      ctx.config.router.mode = mode;
-      await patchConfigFile(ctx, (raw) => {
-        const router = ensureObject(raw, "router");
-        router.mode = mode;
-      });
-      hub.broadcast({ type: "config.changed", keys: ["routerMode"] });
+      await ctx.agentConfigSetRouter(mode);
       return json({ routerMode: mode });
     }
     // ---- MCP servers (hot-reload) ----
@@ -1279,57 +1278,7 @@ export async function handleRest(
       if (!Array.isArray(body?.servers)) {
         return jsonError("servers must be an array of {name, command?|url?, enabled?}", 400);
       }
-      const existingByName = new Map(ctx.config.mcp.servers.map((s) => [s.name, s]));
-      const servers = (body.servers as unknown[])
-        .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
-        .map((raw) => {
-          const name = typeof raw.name === "string" ? raw.name.trim() : "";
-          const prev = existingByName.get(name);
-          return {
-            name,
-            command: Array.isArray(raw.command)
-              ? raw.command.filter((c): c is string => typeof c === "string" && c.length > 0)
-              : undefined,
-            url: typeof raw.url === "string" && raw.url.trim() ? raw.url.trim() : undefined,
-            enabled: typeof raw.enabled === "boolean" ? raw.enabled : undefined,
-            // env/headers are not editable in the UI (may hold secrets); keep
-            // the existing entry's values on update.
-            env: prev?.env,
-            headers: prev?.headers,
-            cwd: prev?.cwd,
-            enforceFor: Array.isArray(raw.enforceFor)
-              ? raw.enforceFor.filter((p): p is string => typeof p === "string")
-              : prev?.enforceFor,
-            enforceExtensions: Array.isArray(raw.enforceExtensions)
-              ? raw.enforceExtensions.filter((p): p is string => typeof p === "string")
-              : prev?.enforceExtensions,
-          };
-        })
-        .filter((s) => s.name.length > 0 && ((s.command?.length ?? 0) > 0 || !!s.url));
-      // Diff-apply to the live manager: remove absent, add/update the rest.
-      const wanted = new Set(servers.map((s) => s.name));
-      for (const state of ctx.mcpManager.listStates()) {
-        if (!wanted.has(state.name)) {
-          await ctx.mcpManager.removeServer(state.name);
-        }
-      }
-      ctx.config.mcp.servers = servers;
-      for (const server of servers) {
-        if (server.enabled === false) {
-          await ctx.mcpManager.removeServer(server.name);
-          continue;
-        }
-        ctx.mcpManager.addServer(server);
-      }
-      await patchConfigFile(ctx, (raw) => {
-        const mcp = ensureObject(raw, "mcp");
-        mcp.servers = servers;
-      });
-      hub.broadcast({ type: "mcp.changed" });
-      return json({
-        servers: redactUnknown(ctx.config.mcp.servers),
-        states: mcpServerSummaries(ctx),
-      });
+      return json(await ctx.agentConfigSetMcpServers(body.servers as unknown[]));
     }
     // ---- MCP servers ----
     if (path === "/api/mcp" && method === "GET") {
@@ -1525,31 +1474,12 @@ export async function handleRest(
         typeof body?.proxyAutoDetect === "boolean"
           ? body.proxyAutoDetect
           : ctx.config.search.proxyAutoDetect;
-      // Runtime effective value: explicit URL wins; otherwise auto-detect the
-      // system proxy immediately (same behavior as startup).
-      let effectiveProxy = proxyURL;
-      if (!effectiveProxy && proxyAutoDetect) {
-        effectiveProxy = detectSystemProxy();
-      }
-      ctx.config.search.proxyURL = effectiveProxy;
-      ctx.config.search.proxyAutoDetect = proxyAutoDetect;
-      // Shared by reference: search tools, OAuth flows and future model
-      // constructions all read the same config object.
-      ctx.modelRuntime.proxyURL = effectiveProxy;
-      await patchConfigFile(ctx, (raw) => {
-        const search = ensureObject(raw, "search");
-        search.proxyURL = proxyURL;
-        search.proxyAutoDetect = proxyAutoDetect;
-      });
-      // Rebuild the main model so its adapter picks up the new proxy now.
-      const rebuildError = ctx.rebuildMainModel();
-      hub.broadcast({ type: "config.changed", keys: ["search"] });
-      return json({
-        proxyURL: effectiveProxy,
-        configured: proxyURL,
-        proxyAutoDetect,
-        ...(rebuildError ? { rebuildError } : {}),
-      });
+      return json(
+        await ctx.agentConfigSetSearch({
+          proxyURL,
+          proxyAutoDetect,
+        }),
+      );
     }
     if (path === "/api/route/stats" && method === "GET") {
       const sessionId = url.searchParams.get("sessionId") ?? ctx.initialSession.id;

@@ -3004,7 +3004,7 @@ window.ddRestartNow = ddRestartNow;
 window.ddCancelPending = ddCancelPending;
 async function ddAcknowledgeError() {
   try {
-    await api('/api/config/data-dir', { method: 'DELETE' });
+    await api('/api/config/data-dir/error', { method: 'DELETE' });
     loadDataDir();
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
