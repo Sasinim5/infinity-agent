@@ -170,6 +170,57 @@ describe("A) no miss", () => {
 });
 
 describe("B) no false kill", () => {
+  test("routine continuation is advancing, not attention", () => {
+    const planned = planSupervisorAction(baseSnapshot({ turnJustEnded: true }), cfg, {
+      observations_for_main: [],
+      calls: [],
+      next_check_seconds: null,
+    });
+    expect(planned.anomaly).toBe(false);
+    expect(planned.statusHint).toBe("advancing");
+  });
+
+  test("repeated failures set attention", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        repeatedFailureSignals: ["tool shell repeated failure on same arguments (3x)"],
+      }),
+      cfg,
+      {
+        observations_for_main: [],
+        calls: [],
+        next_check_seconds: null,
+      },
+    );
+    expect(planned.anomaly).toBe(true);
+    expect(planned.statusHint).toBe("attention");
+  });
+
+  test("terminations set attention", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [
+          {
+            id: "model:hard-status",
+            kind: "model",
+            elapsedSeconds: 31 * 60,
+            secondsSinceOutput: 20,
+            hasOutputStream: true,
+            outputTailLines: [],
+            cpuBusy: null,
+            ownTimeoutSeconds: null,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      null,
+    );
+    expect(planned.callActions.some((x) => x.action === "terminate")).toBe(true);
+    expect(planned.anomaly).toBe(true);
+    expect(planned.statusHint).toBe("attention");
+  });
+
   test("null secondsSinceOutput is treated as elapsedSeconds in evidence gate", () => {
     const snapshot = baseSnapshot({
       runningCalls: [

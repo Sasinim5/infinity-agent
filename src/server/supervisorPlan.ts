@@ -71,6 +71,8 @@ export interface SupervisorPlanResult {
   shouldCallModel: boolean;
   fallbackUsed: boolean;
   coalesced: boolean;
+  anomaly: boolean;
+  statusHint: "ok" | "advancing" | "attention";
   observationsForMain: string[];
   continuationMessage: string | null;
   steerMessage: string | null;
@@ -321,6 +323,8 @@ export function planSupervisorAction(
       shouldCallModel: false,
       fallbackUsed: false,
       coalesced: false,
+      anomaly: hardTerminationsNow.length > 0,
+      statusHint: hardTerminationsNow.length > 0 ? "attention" : "ok",
       observationsForMain: [],
       continuationMessage: null,
       steerMessage: null,
@@ -343,6 +347,8 @@ export function planSupervisorAction(
       shouldCallModel: false,
       fallbackUsed: false,
       coalesced: false,
+      anomaly: hardTerminationsNow.length > 0,
+      statusHint: hardTerminationsNow.length > 0 ? "attention" : "ok",
       observationsForMain: [],
       continuationMessage: null,
       steerMessage: null,
@@ -459,12 +465,24 @@ export function planSupervisorAction(
     !railStopsSteer(snapshot)
       ? `[Supervisor] Observations: ${[...new Set(snapshot.repeatedFailureSignals)].join(" | ")}`
       : null;
+  const anomaly =
+    snapshot.repeatedFailureSignals.length > 0 ||
+    snapshot.taskAnomalySignals.length > 0 ||
+    chainIdleSignal ||
+    callActions.some((action) => action.action === "terminate");
+  const statusHint: "ok" | "advancing" | "attention" = anomaly
+    ? "attention"
+    : snapshot.chainActive && snapshot.hasOpenNonBlockedTodos
+      ? "advancing"
+      : "ok";
 
   return {
     shouldRunCheck,
     shouldCallModel,
     fallbackUsed: useFallback,
     coalesced,
+    anomaly,
+    statusHint,
     observationsForMain,
     continuationMessage,
     steerMessage,

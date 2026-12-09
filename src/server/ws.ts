@@ -1100,10 +1100,9 @@ async function runSupervisorHealthCheck(input: {
     });
   }
   const chainRow = ctx.store.getSupervisorChain(topic.id);
-  const hasTermination = plan.callActions.some((action) => action.action === "terminate");
   const desiredState = supervisorFailed
     ? "error"
-    : (plan.observationsForMain.length > 0 || hasTermination)
+    : plan.statusHint === "attention"
       ? "attention"
       : "ok";
   const previousState = chainRow?.supervisor_state ?? "ok";
