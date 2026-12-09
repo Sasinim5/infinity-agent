@@ -4,6 +4,7 @@ import type { SessionRuntime, TurnEvents } from "../app/session";
 import type { TopicRow, SessionRow } from "../store/db";
 import type { ImageContent } from "../model/port";
 import { redactSecrets, redactUnknown } from "../util/redact";
+import { ToolRegistry } from "../tools";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
 import { sessionSummaries, parseMessageMeta } from "./rest";
@@ -87,10 +88,15 @@ export function buildHello(
   approvals: ApprovalRegistry,
 ): Record<string, unknown> {
   const sessions = sessionSummaries(ctx);
+  const persisted = ctx.getPersistedUiState();
+  const hasPersisted = persisted.currentSessionId
+    ? sessions.some((session) => session.id === persisted.currentSessionId)
+    : false;
   return {
     type: "hello",
     sessions,
-    lastActiveSessionId: sessions[0]?.id ?? null,
+    lastActiveSessionId: hasPersisted ? persisted.currentSessionId : sessions[0]?.id ?? null,
+    uiState: persisted,
     activeTurns: activeTurnSnapshot(),
     pendingApprovals: approvals.list(),
     config: { routerMode: ctx.config.router.mode },
@@ -146,9 +152,22 @@ export async function handleWsMessage(
     case "task.cancel":
       handleTaskCancel(ctx, hub, ws, msg);
       return;
+    case "shell.kill":
+      handleShellKill(hub, ws, msg);
+      return;
     default:
       hub.send(ws, errorEnvelope(`unknown message type: ${String(msg.type)}`));
   }
+}
+
+function handleShellKill(hub: Hub, ws: Socket, msg: WsMessage): void {
+  const callId = typeof msg.callId === "string" ? msg.callId.trim() : "";
+  if (!callId) {
+    hub.send(ws, errorEnvelope("callId is required", "shell.kill"));
+    return;
+  }
+  const ok = ToolRegistry.killLiveShellByCallId(callId);
+  hub.send(ws, { type: "shell.kill.result", callId, ok });
 }
 
 /**
@@ -359,6 +378,7 @@ async function runTurn(
         tool: info.name,
         args: redactUnknown(args),
         badge: runtime.toolRegistry.approvalBadge(info.name, args),
+        startedAt: Date.now(),
       });
     },
     onToolEvent: (event) => {

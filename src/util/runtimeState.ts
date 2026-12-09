@@ -4,6 +4,10 @@ import { join } from "node:path";
 export interface RuntimeState {
   /** Last selected main model as "provider/modelId" (persisted across restarts). */
   mainModel?: string;
+  /** Last selected workspace/session in the UI. */
+  currentSessionId?: string;
+  /** Last selected topic per session in the UI. */
+  viewTopicBySession?: Record<string, string>;
 }
 
 const FILE_NAME = "runtime-state.json";

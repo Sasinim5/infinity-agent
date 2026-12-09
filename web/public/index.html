@@ -503,6 +503,14 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 .tool-badge.auto{color:var(--green);border-color:rgba(76,195,138,.3);background:var(--green-soft)}
 .tool-badge.approved{color:var(--amber);border-color:rgba(224,163,78,.3);background:var(--amber-soft)}
 .tool-badge.always{color:var(--acc);border-color:var(--acc-line);background:var(--acc-soft)}
+.tool-shell-ctl{
+  flex:none;font-size:10px;font-family:var(--mono);
+  color:var(--red);border:1px solid rgba(229,83,75,.35);border-radius:5px;
+  padding:1px 6px;background:rgba(229,83,75,.08);cursor:pointer;
+}
+.tool-shell-ctl:hover{background:rgba(229,83,75,.14)}
+.tool-shell-ctl.pending{opacity:.7;pointer-events:none}
+.tool-shell-elapsed{flex:none;font-size:10px;color:var(--t-3);min-width:36px;text-align:right}
 .tool-dur{flex:none;font-family:var(--mono);font-size:10px;color:var(--t-3)}
 .tool-body{display:none;border-top:1px solid var(--line)}
 .tool.open .tool-body{display:block}
@@ -1403,17 +1411,6 @@ details.args-fold>summary:hover{color:var(--t-1)}
             <button onclick="wsShowForm('new')" data-i18n="ws.new">＋ New workspace</button>
             <button onclick="wsShowForm('rename')" data-i18n="ws.rename">✎ Rename</button>
           </div>
-          <div class="ws-form" id="wsNewForm" style="display:none">
-            <div style="display:flex;gap:6px">
-              <input id="wsNewPath" style="flex:1;min-width:0" placeholder="Path — e.g. D:\projects\api" data-i18n-ph="ws.newPathPh" autocomplete="off">
-              <button class="mini-btn" id="wsBrowseBtn" data-i18n="ws.browse">Browse…</button>
-            </div>
-            <input id="wsNewTitle" placeholder="Title (optional)" data-i18n-ph="ws.newTitlePh" autocomplete="off">
-            <div class="ws-form-acts">
-              <button class="primary" onclick="wsCreate()" data-i18n="ws.createSwitch">Create &amp; switch</button>
-              <button onclick="wsHideForms()" data-i18n="ws.cancel">Cancel</button>
-            </div>
-          </div>
           <div class="ws-form" id="wsRenForm" style="display:none">
             <input id="wsRenName" placeholder="Workspace title" data-i18n-ph="ws.renamePh" autocomplete="off">
             <div class="ws-form-acts">
@@ -1779,6 +1776,7 @@ details.args-fold>summary:hover{color:var(--t-1)}
 
         <div class="st-label" data-i18n="settings.dataDir">Data directory</div>
         <div class="cat-meta" id="dataDirStatus" style="margin-bottom:8px">…</div>
+        <div class="cat-meta" id="dataDirError" style="margin-bottom:8px;display:none;color:var(--red)"></div>
         <div style="display:flex;gap:8px;align-items:center">
           <input id="dataDirInput" class="pvd-url-input" style="flex:1" autocomplete="off" spellcheck="false" data-i18n-ph="settings.dataDirPh" placeholder="Absolute path — e.g. D:\infinity-data">
           <button class="mini-btn" id="dataDirBrowseBtn" data-i18n="settings.dataDirBrowse">Browse…</button>

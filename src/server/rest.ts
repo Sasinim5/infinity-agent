@@ -21,7 +21,9 @@ import { fetchProviderQuota, type ProviderQuota } from "../model/quota";
 import {
   assertDataDirPaths,
   cancelPendingDataDirChange,
+  clearFailedDataDirChange,
   inspectDataDirState,
+  readFailedDataDirChange,
   readPendingDataDirChange,
   writePendingDataDirChange,
   type DataDirChangeAction,
@@ -103,10 +105,12 @@ function samePath(a: string, b: string): boolean {
 
 async function dataDirPayload(ctx: AppContext): Promise<Record<string, unknown>> {
   const pending = await readPendingDataDirChange(ctx.configPath);
+  const lastError = await readFailedDataDirChange(ctx.configPath);
   return {
     dataDir: ctx.dataDirAbs,
     configuredDataDir: ctx.config.dataDir,
     pending: pending ? { target: pending.target, action: pending.action } : null,
+    lastError,
   };
 }
 
@@ -246,6 +250,30 @@ export async function handleRest(
     // ---- Sessions ----
     if (path === "/api/sessions" && method === "GET") {
       return json(sessionSummaries(ctx));
+    }
+    if (path === "/api/ui-state" && method === "PUT") {
+      const body = await readJsonBody(req);
+      const currentSessionId =
+        typeof body?.currentSessionId === "string"
+          ? body.currentSessionId.trim()
+          : body?.currentSessionId === null
+            ? null
+            : undefined;
+      const viewTopicRaw =
+        body?.viewTopic && typeof body.viewTopic === "object"
+          ? (body.viewTopic as Record<string, unknown>)
+          : null;
+      const viewTopic =
+        viewTopicRaw &&
+        typeof viewTopicRaw.sessionId === "string" &&
+        typeof viewTopicRaw.topicId === "string"
+          ? { sessionId: viewTopicRaw.sessionId, topicId: viewTopicRaw.topicId }
+          : null;
+      await ctx.savePersistedUiState({
+        ...(currentSessionId !== undefined ? { currentSessionId } : {}),
+        ...(viewTopic ? { viewTopic } : {}),
+      });
+      return json({ ok: true, uiState: ctx.getPersistedUiState() });
     }
     if (path === "/api/sessions" && method === "POST") {
       const body = await readJsonBody(req);
@@ -1221,6 +1249,7 @@ export async function handleRest(
     }
     if (path === "/api/config/data-dir" && method === "DELETE") {
       await cancelPendingDataDirChange(ctx.configPath);
+      await clearFailedDataDirChange(ctx.configPath);
       hub.broadcast({ type: "config.changed", keys: ["dataDir"] });
       return json({ ok: true, pending: null });
     }
