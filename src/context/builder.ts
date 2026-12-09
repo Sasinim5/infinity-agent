@@ -169,7 +169,7 @@ export function buildMainContext(input: {
   const coreMemoryText = input.coreMemoryPrefix?.trim() ?? "";
   const rulesText = input.rulesBlock?.trim() ?? "";
   const selfConfigText = input.selfConfigBlock?.trim() ?? "";
-  const mergedSystem = [systemPrompt, selfConfigText, rulesText]
+  const mergedSystem = [systemPrompt, selfConfigText, rulesText, coreMemoryText]
     .filter((block) => block.length > 0)
     .join("\n\n");
   messages.push({ role: "system", content: mergedSystem });
@@ -193,6 +193,13 @@ export function buildMainContext(input: {
       block: "rules",
       source: "session-rules",
       tokens: estimateTokens(rulesText),
+    });
+  }
+  if (coreMemoryText) {
+    composition.push({
+      block: "core-memory",
+      source: "memory-prefix (system authority)",
+      tokens: estimateTokens(coreMemoryText),
     });
   }
 
@@ -228,8 +235,8 @@ export function buildMainContext(input: {
     });
   }
 
-  /* Program-injected context (core memory / topic card / working state /
-     memory / KB / web / decisions / global tail / todos) is delivered as a
+  /* Program-injected context (topic card / working state / memory / KB / web /
+     decisions / global tail / todos) is delivered as a
      SEPARATE user-role message immediately before the user's typed text,
      wrapped in explicit boundary labels — so the model never mistakes injected
      memory for something the user said. Role "user" (not "system") on
@@ -237,17 +244,6 @@ export function buildMainContext(input: {
      system param, which would move per-turn content out of its recency
      position and break prompt caching. */
   const contextBlocks: string[] = [];
-  if (coreMemoryText) {
-    const labeledCoreMemory = `[Core memory]\n${coreMemoryText}`;
-    contextBlocks.push(labeledCoreMemory);
-    const coreMemoryTokens = estimateTokens(labeledCoreMemory);
-    tokenEstimate += coreMemoryTokens;
-    composition.push({
-      block: "core-memory",
-      source: "memory-prefix",
-      tokens: coreMemoryTokens,
-    });
-  }
   const labeledCardText = `[Topic card]\n${cardText}`;
   contextBlocks.push(labeledCardText);
   const cardTokens = estimateTokens(labeledCardText);
