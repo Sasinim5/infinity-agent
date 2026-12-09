@@ -120,17 +120,22 @@ export class TurnTimingCollector {
   addModelRequest(input: ModelRequestTimingInput): void {
     const outputTokens = input.usage?.outputTokens;
     const totalMs = clampMs(input.totalMs);
+    const timeToFirstTokenMs =
+      typeof input.timeToFirstTokenMs === "number"
+        ? clampMs(input.timeToFirstTokenMs)
+        : undefined;
+    const generationMs =
+      typeof timeToFirstTokenMs === "number"
+        ? Math.max(0, totalMs - timeToFirstTokenMs)
+        : totalMs;
     const tokensPerSecond =
-      typeof outputTokens === "number" && outputTokens > 0 && totalMs > 0
-        ? outputTokens / (totalMs / 1000)
+      typeof outputTokens === "number" && outputTokens > 0 && generationMs > 0
+        ? outputTokens / (generationMs / 1000)
         : undefined;
     this.modelRequests.push({
       step: input.step,
       totalMs,
-      timeToFirstTokenMs:
-        typeof input.timeToFirstTokenMs === "number"
-          ? clampMs(input.timeToFirstTokenMs)
-          : undefined,
+      timeToFirstTokenMs,
       reasoningMs:
         typeof input.reasoningMs === "number" ? clampMs(input.reasoningMs) : undefined,
       inputTokens: input.usage?.inputTokens,
