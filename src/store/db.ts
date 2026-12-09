@@ -26,6 +26,7 @@ export interface ToolEventInsert {
   argumentsText: string;
   result: string;
   isError: boolean;
+  durationMs?: number;
 }
 
 export interface TopicCard {
@@ -744,6 +745,9 @@ function applyMigrations(db: Database): void {
   }
   if (!hasColumn(db, "tasks", "report_attempt_id")) {
     db.exec("ALTER TABLE tasks ADD COLUMN report_attempt_id INTEGER NULL");
+  }
+  if (!hasColumn(db, "tool_events", "duration_ms")) {
+    db.exec("ALTER TABLE tool_events ADD COLUMN duration_ms INTEGER NULL");
   }
   if (!hasColumn(db, "tasks", "facts_json")) {
     db.exec("ALTER TABLE tasks ADD COLUMN facts_json TEXT NULL");
@@ -1493,7 +1497,7 @@ LIMIT ?3
     const redactedResult = redactSecrets(input.result);
     this.db
       .query(
-        "INSERT INTO tool_events(session_id, topic_id, user_message_id, step, tool_name, arguments, result, is_error, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO tool_events(session_id, topic_id, user_message_id, step, tool_name, arguments, result, is_error, created_at, duration_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
       )
       .run(
         input.sessionId,
@@ -1505,6 +1509,7 @@ LIMIT ?3
         redactedResult,
         input.isError ? 1 : 0,
         ts,
+        input.durationMs ?? null,
       );
     const row = this.db
       .query("SELECT last_insert_rowid() as id")

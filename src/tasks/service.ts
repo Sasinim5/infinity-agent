@@ -783,7 +783,22 @@ export class TaskService {
         rejectPromise(error);
         return;
       }
-      const child = spawn(cmd, { cwd, shell: true, windowsHide: true });
+      const child = (() => {
+        // Match the agent's interactive shell (PowerShell on Windows, bash
+        // elsewhere) so verify_commands written in the agent's daily syntax
+        // actually run — `shell: true` would be cmd.exe and break them.
+        const isWin = process.platform === "win32";
+        return spawn(
+          isWin ? "powershell" : "bash",
+          isWin ? ["-NoProfile", "-Command", cmd] : ["-lc", cmd],
+          {
+            cwd,
+            windowsHide: true,
+            // Own process group so timeout/abort can kill the whole tree (POSIX).
+            ...(isWin ? {} : { detached: true }),
+          },
+        );
+      })();
       let stdout = "";
       let stderr = "";
       let settled = false;
@@ -1310,6 +1325,7 @@ export class TaskService {
             argumentsText: truncate(event.argumentsText, 20000),
             result: truncate(event.result, 20000),
             isError: event.isError,
+            durationMs: event.durationMs,
           });
           this.emitLive(task, "tool.end", {
             callId: event.callId,
