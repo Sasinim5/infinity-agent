@@ -3,11 +3,16 @@ export type SupervisorOrigin = "system";
 export interface RunningCallSnapshot {
   id: string;
   kind: "tool" | "model";
+  toolName?: string;
+  argsSummary?: string;
   elapsedSeconds: number;
   startedAtMs?: number;
   secondsSinceOutput: number | null;
   lastOutputAtMs?: number | null;
+  hasOutputStream?: boolean;
+  outputTailLines?: string[];
   cpuBusy: boolean | null;
+  cpuDeltaMs?: number | null;
   ownTimeoutSeconds?: number | null;
   nextPatrolAt?: number | null;
 }
@@ -23,7 +28,9 @@ export interface SupervisorSnapshot {
   doneTodoCount: number;
   totalTodoCount: number;
   hasOpenNonBlockedTodos: boolean;
+  openTodoItems?: Array<{ content: string; status: string }>;
   turnJustEnded: boolean;
+  turnRunning: boolean;
   lastCheckAtMs: number | null;
   checkRunning: boolean;
   hasPendingApproval: boolean;
@@ -56,6 +63,7 @@ export interface SupervisorPlanConfig {
   autoContinueMaxMinutes: number;
   autoContinueHardMaxTurns: number;
   modelHardMaxMinutes: number;
+  modelSuspectSeconds: number;
 }
 
 export interface SupervisorPlanResult {
@@ -71,6 +79,10 @@ export interface SupervisorPlanResult {
     action: "wait" | "terminate";
     reason: string;
   }>;
+  rejectedTerminations: Array<{
+    id: string;
+    reason: string;
+  }>;
   nextCheckSeconds: number | null;
   stopChain: boolean;
 }
@@ -82,12 +94,55 @@ function clampRecheckSeconds(value: number | null | undefined): number | null {
   return Math.max(60, Math.min(1800, Math.floor(value)));
 }
 
-function composeFallbackObservations(snapshot: SupervisorSnapshot): string[] {
-  const out: string[] = [];
-  if (snapshot.turnJustEnded && snapshot.hasOpenNonBlockedTodos) {
-    out.push(`turn ended while ${snapshot.openTodoCount} todos are still open`);
+function hardCeilingTerminations(
+  snapshot: SupervisorSnapshot,
+  config: SupervisorPlanConfig,
+): Array<{ id: string; action: "terminate"; reason: string }> {
+  return snapshot.runningCalls
+    .filter((call) => {
+      if (call.kind === "model") {
+        return config.modelHardMaxMinutes > 0 && call.elapsedSeconds >= config.modelHardMaxMinutes * 60;
+      }
+      if (typeof call.ownTimeoutSeconds === "number" && call.ownTimeoutSeconds > 0) {
+        return call.elapsedSeconds >= call.ownTimeoutSeconds;
+      }
+      return false;
+    })
+    .map((call) => ({
+      id: call.id,
+      action: "terminate" as const,
+      reason:
+        call.kind === "model"
+          ? `hard ceiling: model request exceeded ${config.modelHardMaxMinutes} minutes`
+          : "hard ceiling: tool timeout reached",
+    }));
+}
+
+function deterministicOpenTodoObservation(snapshot: SupervisorSnapshot): string | null {
+  if (!(snapshot.turnJustEnded && snapshot.hasOpenNonBlockedTodos)) {
+    return null;
   }
-  if (snapshot.chainIdleSeconds >= 120 && snapshot.hasOpenNonBlockedTodos) {
+  const list = (snapshot.openTodoItems ?? [])
+    .slice(0, 6)
+    .map((todo, idx) => `${idx + 1}. [${todo.status}] ${todo.content}`)
+    .join(" | ");
+  return `the main agent stopped while ${snapshot.openTodoCount} todos are open${list ? `: ${list}` : ""}`;
+}
+
+function composeFallbackObservations(
+  snapshot: SupervisorSnapshot,
+  config: SupervisorPlanConfig,
+): string[] {
+  const out: string[] = [];
+  const openTodosLine = deterministicOpenTodoObservation(snapshot);
+  if (openTodosLine) {
+    out.push(openTodosLine);
+  }
+  if (
+    snapshot.chainIdleSeconds >= config.chainIdleSeconds &&
+    snapshot.hasOpenNonBlockedTodos &&
+    !snapshot.turnRunning
+  ) {
     out.push(`chain idle for ${snapshot.chainIdleSeconds}s with open todos`);
   }
   for (const signal of snapshot.repeatedFailureSignals) {
@@ -96,11 +151,6 @@ function composeFallbackObservations(snapshot: SupervisorSnapshot): string[] {
   for (const signal of snapshot.taskAnomalySignals) {
     out.push(signal);
   }
-  for (const call of snapshot.runningCalls) {
-    if (call.elapsedSeconds >= 300) {
-      out.push(`${call.kind} call ${call.id} running ${call.elapsedSeconds}s`);
-    }
-  }
   return [...new Set(out)].slice(0, 20);
 }
 
@@ -108,7 +158,11 @@ function hasAttentionSignal(snapshot: SupervisorSnapshot, config: SupervisorPlan
   if (snapshot.turnJustEnded && snapshot.hasOpenNonBlockedTodos) {
     return true;
   }
-  if (snapshot.chainIdleSeconds >= config.chainIdleSeconds && snapshot.hasOpenNonBlockedTodos) {
+  if (
+    snapshot.chainIdleSeconds >= config.chainIdleSeconds &&
+    snapshot.hasOpenNonBlockedTodos &&
+    !snapshot.turnRunning
+  ) {
     return true;
   }
   if (snapshot.repeatedFailureSignals.length > 0) {
@@ -118,10 +172,11 @@ function hasAttentionSignal(snapshot: SupervisorSnapshot, config: SupervisorPlan
     return true;
   }
   for (const call of snapshot.runningCalls) {
-    if (call.elapsedSeconds >= config.patrolStartSeconds) {
-      if (call.nextPatrolAt == null || snapshot.nowMs / 1000 >= call.nextPatrolAt) {
-        return true;
-      }
+    if (call.elapsedSeconds < config.patrolStartSeconds) {
+      continue;
+    }
+    if (call.nextPatrolAt == null || snapshot.nowMs / 1000 >= call.nextPatrolAt) {
+      return true;
     }
   }
   return false;
@@ -137,6 +192,72 @@ function railStopsContinuation(snapshot: SupervisorSnapshot): boolean {
     snapshot.hasQueuedUserMessage ||
     snapshot.hasRunningOrQueuedTask
   );
+}
+
+function validateModelCallAction(
+  call: RunningCallSnapshot,
+  decision: "wait" | "terminate",
+  reason: string,
+  config: SupervisorPlanConfig,
+): {
+  accepted: { id: string; action: "wait" | "terminate"; reason: string };
+  rejected?: { id: string; reason: string };
+} {
+  if (decision === "wait") {
+    return {
+      accepted: {
+        id: call.id,
+        action: "wait",
+        reason,
+      },
+    };
+  }
+  if (call.kind === "tool") {
+    const allowTerminate =
+      ((call.secondsSinceOutput ?? 0) >= 600 || call.hasOutputStream === false) &&
+      call.cpuBusy !== true;
+    if (!allowTerminate) {
+      return {
+        accepted: {
+          id: call.id,
+          action: "wait",
+          reason: "evidence gate rejected terminate",
+        },
+        rejected: {
+          id: call.id,
+          reason: "tool terminate rejected by evidence gate",
+        },
+      };
+    }
+    return {
+      accepted: {
+        id: call.id,
+        action: "terminate",
+        reason,
+      },
+    };
+  }
+  const allowTerminate = (call.secondsSinceOutput ?? 0) >= config.modelSuspectSeconds;
+  if (!allowTerminate) {
+    return {
+      accepted: {
+        id: call.id,
+        action: "wait",
+        reason: "suspect threshold not reached",
+      },
+      rejected: {
+        id: call.id,
+        reason: "model terminate rejected by suspect threshold",
+      },
+    };
+  }
+  return {
+    accepted: {
+      id: call.id,
+      action: "terminate",
+      reason,
+    },
+  };
 }
 
 export function planSupervisorAction(
@@ -155,6 +276,7 @@ export function planSupervisorAction(
       continuationMessage: null,
       continuationOrigin: null,
       callActions: [],
+      rejectedTerminations: [],
       nextCheckSeconds: null,
       stopChain: false,
     };
@@ -175,75 +297,117 @@ export function planSupervisorAction(
       continuationMessage: null,
       continuationOrigin: null,
       callActions: [],
+      rejectedTerminations: [],
       nextCheckSeconds: null,
       stopChain: true,
     };
   }
 
   const signal = hasAttentionSignal(snapshot, config);
+  const hardTerminationsNow = hardCeilingTerminations(snapshot, config);
   const recentCheck =
     snapshot.lastCheckAtMs !== null &&
     snapshot.nowMs - snapshot.lastCheckAtMs < config.debounceSeconds * 1000;
   const coalesced = snapshot.checkRunning || recentCheck;
-  const shouldRunCheck = signal && !coalesced;
-  const shouldCallModel = shouldRunCheck;
+  const shouldRunCheck = hardTerminationsNow.length > 0 || (signal && !coalesced);
+  const shouldCallModel = shouldRunCheck && hardTerminationsNow.length === 0;
 
-  const fallbackObservations = composeFallbackObservations(snapshot);
+  const fallbackObservations = composeFallbackObservations(snapshot, config);
   const useFallback =
     shouldRunCheck &&
     (!supervisorResult ||
       !Array.isArray(supervisorResult.observations_for_main) ||
       !Array.isArray(supervisorResult.calls));
 
-  const observations = shouldRunCheck
-    ? (useFallback
-        ? fallbackObservations
-        : supervisorResult!.observations_for_main.filter((v) => typeof v === "string" && v.trim()).slice(0, 20))
+  const modelObservations = shouldRunCheck && !useFallback
+    ? supervisorResult!.observations_for_main
+        .filter((v) => typeof v === "string" && v.trim())
+        .map((v) => v.trim())
+        .slice(0, 20)
     : [];
-  const callActions = shouldRunCheck && !useFallback
-    ? supervisorResult!.calls
-        .filter((entry) => entry && typeof entry.id === "string" && (entry.decision === "wait" || entry.decision === "terminate"))
-        .map((entry) => ({
-          id: entry.id,
-          action: entry.decision,
-          reason: typeof entry.reason === "string" && entry.reason.trim() ? entry.reason.trim() : "supervisor decision",
-        }))
-    : snapshot.runningCalls
-        .filter((call) => {
-          if (call.kind === "model") {
-            return config.modelHardMaxMinutes > 0 && call.elapsedSeconds >= config.modelHardMaxMinutes * 60;
-          }
-          if (typeof call.ownTimeoutSeconds === "number" && call.ownTimeoutSeconds > 0) {
-            return call.elapsedSeconds >= call.ownTimeoutSeconds;
-          }
-          return false;
-        })
-        .map((call) => ({
-          id: call.id,
-          action: "terminate" as const,
-          reason: "hard ceiling reached",
-        }));
+  const observationsForMain = [...new Set((useFallback ? fallbackObservations : modelObservations))];
+  const openTodosLine = deterministicOpenTodoObservation(snapshot);
+  if (openTodosLine && !observationsForMain.includes(openTodosLine)) {
+    observationsForMain.unshift(openTodosLine);
+  }
+  const chainIdleSignal =
+    snapshot.chainIdleSeconds >= config.chainIdleSeconds &&
+    snapshot.hasOpenNonBlockedTodos &&
+    !snapshot.turnRunning;
+  const patrolOnlySignal =
+    !snapshot.turnJustEnded &&
+    !chainIdleSignal &&
+    snapshot.repeatedFailureSignals.length === 0 &&
+    snapshot.taskAnomalySignals.length === 0;
+  if (patrolOnlySignal) {
+    observationsForMain.splice(0, observationsForMain.length);
+  }
 
-  const nextCheckSeconds = shouldRunCheck && !useFallback
-    ? clampRecheckSeconds(supervisorResult!.next_check_seconds)
+  const hardTerminations = hardTerminationsNow;
+  const hardTerminatedIds = new Set(hardTerminations.map((x) => x.id));
+  const callActions: Array<{ id: string; action: "wait" | "terminate"; reason: string }> = [];
+  const rejectedTerminations: Array<{ id: string; reason: string }> = [];
+  if (shouldRunCheck && !useFallback) {
+    for (const entry of supervisorResult!.calls) {
+      if (
+        !entry ||
+        typeof entry.id !== "string" ||
+        (entry.decision !== "wait" && entry.decision !== "terminate")
+      ) {
+        continue;
+      }
+      const call = snapshot.runningCalls.find((item) => item.id === entry.id);
+      if (!call) {
+        continue;
+      }
+      if (hardTerminatedIds.has(entry.id)) {
+        continue;
+      }
+      const reason =
+        typeof entry.reason === "string" && entry.reason.trim()
+          ? entry.reason.trim()
+          : "supervisor decision";
+      const validated = validateModelCallAction(call, entry.decision, reason, config);
+      callActions.push(validated.accepted);
+      if (validated.rejected) {
+        rejectedTerminations.push(validated.rejected);
+      }
+    }
+  }
+  for (const hard of hardTerminations) {
+    callActions.push(hard);
+  }
+
+  const shouldScheduleFallbackPatrol =
+    shouldRunCheck &&
+    useFallback &&
+    snapshot.runningCalls.some((call) => call.elapsedSeconds >= config.patrolStartSeconds);
+  const nextCheckSeconds =
+    shouldRunCheck && !useFallback
+      ? clampRecheckSeconds(supervisorResult!.next_check_seconds)
+      : shouldScheduleFallbackPatrol
+        ? config.patrolStartSeconds
+        : null;
+
+  const canContinue =
+    !snapshot.turnRunning &&
+    snapshot.hasOpenNonBlockedTodos &&
+    observationsForMain.length > 0 &&
+    !railStopsContinuation(snapshot);
+  const continuationMessage = canContinue
+    ? `[Supervisor] Observations: ${observationsForMain.join(" | ")}`
     : null;
-
-  const canContinue = snapshot.hasOpenNonBlockedTodos && !railStopsContinuation(snapshot);
-  const attentionObservations = observations.length > 0;
-  const continuationMessage =
-    canContinue && attentionObservations
-      ? `[Supervisor] Observations: ${observations.join(" | ")}`
-      : null;
 
   return {
     shouldRunCheck,
     shouldCallModel,
     fallbackUsed: useFallback,
     coalesced,
-    observationsForMain: observations,
+    observationsForMain,
     continuationMessage,
     continuationOrigin: continuationMessage ? "system" : null,
     callActions,
+    rejectedTerminations,
     nextCheckSeconds,
     stopChain: false,
   };

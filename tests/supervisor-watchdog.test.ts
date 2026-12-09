@@ -13,6 +13,7 @@ const cfg: SupervisorPlanConfig = {
   autoContinueMaxMinutes: 360,
   autoContinueHardMaxTurns: 100,
   modelHardMaxMinutes: 30,
+  modelSuspectSeconds: 180,
 };
 
 function baseSnapshot(overrides: Partial<SupervisorSnapshot> = {}): SupervisorSnapshot {
@@ -28,7 +29,12 @@ function baseSnapshot(overrides: Partial<SupervisorSnapshot> = {}): SupervisorSn
     doneTodoCount: 1,
     totalTodoCount: 3,
     hasOpenNonBlockedTodos: true,
+    openTodoItems: [
+      { content: "finish mvp", status: "in_progress" },
+      { content: "ship report", status: "pending" },
+    ],
     turnJustEnded: false,
+    turnRunning: false,
     lastCheckAtMs: null,
     checkRunning: false,
     hasPendingApproval: false,
@@ -47,126 +53,159 @@ function baseSnapshot(overrides: Partial<SupervisorSnapshot> = {}): SupervisorSn
 }
 
 describe("A) no miss", () => {
-  test("turn-ended open todos triggers check and continuation (model path)", () => {
-    const snapshot = baseSnapshot({ turnJustEnded: true });
-    const supervisor: SupervisorHealthOutput = {
-      observations_for_main: ["stopped while todos open"],
+  test("turn-ended open todos always produce deterministic observation and continuation", () => {
+    const planned = planSupervisorAction(baseSnapshot({ turnJustEnded: true }), cfg, {
+      observations_for_main: [],
       calls: [],
       next_check_seconds: null,
-    };
-    const planned = planSupervisorAction(snapshot, cfg, supervisor);
+    });
     expect(planned.shouldRunCheck).toBe(true);
-    expect(planned.continuationMessage).toContain("stopped while todos open");
-    expect(planned.continuationOrigin).toBe("system");
-  });
-
-  test("turn-ended open todos still continues on fallback path", () => {
-    const snapshot = baseSnapshot({ turnJustEnded: true });
-    const planned = planSupervisorAction(snapshot, cfg, null);
-    expect(planned.shouldRunCheck).toBe(true);
-    expect(planned.fallbackUsed).toBe(true);
-    expect(planned.continuationMessage).toContain("turn ended while 2 todos are still open");
+    expect(planned.observationsForMain[0]).toContain("the main agent stopped while 2 todos are open");
+    expect(planned.continuationMessage).toContain("the main agent stopped while 2 todos are open");
   });
 
   test("lost trigger (chain idle) triggers check", () => {
-    const snapshot = baseSnapshot({ chainIdleSeconds: 121 });
-    const planned = planSupervisorAction(snapshot, cfg, null);
+    const planned = planSupervisorAction(baseSnapshot({ chainIdleSeconds: 121 }), cfg, null);
     expect(planned.shouldRunCheck).toBe(true);
     expect(planned.observationsForMain.join(" | ")).toContain("chain idle");
   });
 
-  test("long-running call patrol and recheck", () => {
+  test("patrol schedules next check by supervisor recheck window", () => {
     const snapshot = baseSnapshot({
       runningCalls: [
         {
-          id: "tool-1",
+          id: "tool:1",
           kind: "tool",
-          elapsedSeconds: 301,
-          secondsSinceOutput: 10,
-          cpuBusy: true,
-          ownTimeoutSeconds: 1200,
-          nextPatrolAt: null,
-        },
-      ],
-    });
-    const supervisor: SupervisorHealthOutput = {
-      observations_for_main: [],
-      calls: [{ id: "tool-1", decision: "wait", reason: "still active" }],
-      next_check_seconds: 420,
-    };
-    const planned = planSupervisorAction(snapshot, cfg, supervisor);
-    expect(planned.shouldRunCheck).toBe(true);
-    expect(planned.nextCheckSeconds).toBe(420);
-    expect(planned.callActions[0]?.action).toBe("wait");
-  });
-
-  test("supervisor exception -> fallback observations still emitted", () => {
-    const snapshot = baseSnapshot({
-      repeatedFailureSignals: ["same shell command failed 3 times"],
-    });
-    const planned = planSupervisorAction(snapshot, cfg, null);
-    expect(planned.fallbackUsed).toBe(true);
-    expect(planned.observationsForMain).toContain("same shell command failed 3 times");
-  });
-});
-
-describe("B) no false kill", () => {
-  test("fallback never terminates patrol calls on suspicion", () => {
-    const snapshot = baseSnapshot({
-      runningCalls: [
-        {
-          id: "tool-2",
-          kind: "tool",
-          elapsedSeconds: 900,
-          secondsSinceOutput: 5,
+          elapsedSeconds: 600,
+          secondsSinceOutput: 20,
+          hasOutputStream: true,
+          outputTailLines: ["compiling..."],
           cpuBusy: true,
           ownTimeoutSeconds: 1800,
           nextPatrolAt: null,
         },
       ],
     });
-    const planned = planSupervisorAction(snapshot, cfg, null);
-    const terminations = planned.callActions.filter((a) => a.action === "terminate");
-    expect(terminations.length).toBe(0);
+    const model: SupervisorHealthOutput = {
+      observations_for_main: [],
+      calls: [{ id: "tool:1", decision: "wait", reason: "still busy" }],
+      next_check_seconds: 420,
+    };
+    const planned = planSupervisorAction(snapshot, cfg, model);
+    expect(planned.shouldRunCheck).toBe(true);
+    expect(planned.nextCheckSeconds).toBe(420);
+    expect(planned.callActions.find((x) => x.id === "tool:1")?.action).toBe("wait");
   });
 
-  test("fallback only applies hard ceilings", () => {
+  test("supervisor parse failure falls back and still continues", () => {
+    const planned = planSupervisorAction(baseSnapshot({ turnJustEnded: true }), cfg, null);
+    expect(planned.fallbackUsed).toBe(true);
+    expect(planned.continuationOrigin).toBe("system");
+  });
+});
+
+describe("B) no false kill", () => {
+  test("model terminate on tool is rejected without evidence", () => {
     const snapshot = baseSnapshot({
       runningCalls: [
         {
-          id: "model-hard",
+          id: "tool:1",
+          kind: "tool",
+          elapsedSeconds: 700,
+          secondsSinceOutput: 30,
+          hasOutputStream: true,
+          outputTailLines: ["still running"],
+          cpuBusy: true,
+          ownTimeoutSeconds: 1800,
+          nextPatrolAt: null,
+        },
+      ],
+    });
+    const model: SupervisorHealthOutput = {
+      observations_for_main: [],
+      calls: [{ id: "tool:1", decision: "terminate", reason: "looks long" }],
+      next_check_seconds: 300,
+    };
+    const planned = planSupervisorAction(snapshot, cfg, model);
+    expect(planned.callActions.find((x) => x.id === "tool:1")?.action).toBe("wait");
+    expect(planned.rejectedTerminations.find((x) => x.id === "tool:1")).toBeTruthy();
+  });
+
+  test("hard ceiling always overrides model wait", () => {
+    const snapshot = baseSnapshot({
+      runningCalls: [
+        {
+          id: "model:1",
           kind: "model",
           elapsedSeconds: 31 * 60,
-          secondsSinceOutput: 600,
-          cpuBusy: false,
+          secondsSinceOutput: 20,
+          hasOutputStream: true,
+          outputTailLines: [],
+          cpuBusy: null,
           ownTimeoutSeconds: null,
           nextPatrolAt: null,
         },
       ],
     });
-    const planned = planSupervisorAction(snapshot, cfg, null);
-    const terminations = planned.callActions.filter((a) => a.action === "terminate");
-    expect(terminations.length).toBe(1);
-    expect(terminations[0]?.id).toBe("model-hard");
+    const model: SupervisorHealthOutput = {
+      observations_for_main: [],
+      calls: [{ id: "model:1", decision: "wait", reason: "continue waiting" }],
+      next_check_seconds: null,
+    };
+    const planned = planSupervisorAction(snapshot, cfg, model);
+    expect(planned.callActions.some((x) => x.id === "model:1" && x.action === "terminate")).toBe(true);
   });
 
-  test("no signals -> no model call and no message", () => {
+  test("fallback never terminates long calls unless hard ceiling", () => {
     const snapshot = baseSnapshot({
-      hasOpenNonBlockedTodos: false,
-      openTodoCount: 0,
-      totalTodoCount: 1,
-      doneTodoCount: 1,
-      chainIdleSeconds: 0,
+      runningCalls: [
+        {
+          id: "tool:2",
+          kind: "tool",
+          elapsedSeconds: 900,
+          secondsSinceOutput: 5,
+          hasOutputStream: true,
+          outputTailLines: ["building..."],
+          cpuBusy: true,
+          ownTimeoutSeconds: 3600,
+          nextPatrolAt: null,
+        },
+      ],
     });
     const planned = planSupervisorAction(snapshot, cfg, null);
-    expect(planned.shouldRunCheck).toBe(false);
-    expect(planned.shouldCallModel).toBe(false);
+    expect(planned.callActions.filter((x) => x.action === "terminate").length).toBe(0);
+    expect(planned.nextCheckSeconds).toBe(300);
+  });
+
+  test("patrol-only checks do not emit observations_for_main", () => {
+    const snapshot = baseSnapshot({
+      runningCalls: [
+        {
+          id: "tool:3",
+          kind: "tool",
+          elapsedSeconds: 450,
+          secondsSinceOutput: 12,
+          hasOutputStream: true,
+          outputTailLines: ["busy"],
+          cpuBusy: true,
+          ownTimeoutSeconds: 1000,
+          nextPatrolAt: null,
+        },
+      ],
+    });
+    const model: SupervisorHealthOutput = {
+      observations_for_main: ["tool call running 450s"],
+      calls: [{ id: "tool:3", decision: "wait", reason: "normal build" }],
+      next_check_seconds: 180,
+    };
+    const planned = planSupervisorAction(snapshot, cfg, model);
+    expect(planned.observationsForMain.length).toBe(0);
     expect(planned.continuationMessage).toBeNull();
   });
 });
 
 describe("C) safe failure", () => {
-  test("stop/cancel/user/preemption rails block continuation", () => {
+  test("rails block continuation", () => {
     const variants: Array<Partial<SupervisorSnapshot>> = [
       { hardStopRequested: true },
       { queuedCancelRequested: true },
@@ -174,51 +213,49 @@ describe("C) safe failure", () => {
       { hasPendingApproval: true },
       { hasRunningOrQueuedTask: true },
       { hasQueuedUserMessage: true },
+      { chainStoppedUntilUser: true },
+      { turnRunning: true },
     ];
     for (const patch of variants) {
-      const snapshot = baseSnapshot({ turnJustEnded: true, ...patch });
-      const planned = planSupervisorAction(snapshot, cfg, null);
+      const planned = planSupervisorAction(baseSnapshot({ turnJustEnded: true, ...patch }), cfg, null);
       expect(planned.continuationMessage).toBeNull();
     }
   });
 
-  test("time cap and hard max stop chain", () => {
-    const s1 = baseSnapshot({
-      chainStartedAtMs: 1_000_000 - 361 * 60_000,
-      nowMs: 1_000_000,
-    });
-    expect(planSupervisorAction(s1, cfg, null).stopChain).toBe(true);
-    const s2 = baseSnapshot({ continuationTurns: 100 });
-    expect(planSupervisorAction(s2, cfg, null).stopChain).toBe(true);
-  });
-
-  test("coalescing within 30s suppresses duplicate checks", () => {
-    const snapshot = baseSnapshot({
-      turnJustEnded: true,
-      lastCheckAtMs: 1_000_000 - 10_000,
-    });
-    const planned = planSupervisorAction(snapshot, cfg, null);
+  test("coalescing within debounce suppresses duplicate checks", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        turnJustEnded: true,
+        lastCheckAtMs: 1_000_000 - 10_000,
+      }),
+      cfg,
+      null,
+    );
     expect(planned.shouldRunCheck).toBe(false);
     expect(planned.coalesced).toBe(true);
   });
 
-  test("invalid supervisor result shape falls back", () => {
-    const snapshot = baseSnapshot({ turnJustEnded: true });
+  test("invalid supervisor payload falls back", () => {
     const invalid = {
       observations_for_main: "bad",
       calls: "bad",
       next_check_seconds: null,
     } as unknown as SupervisorHealthOutput;
-    const planned = planSupervisorAction(snapshot, cfg, invalid);
+    const planned = planSupervisorAction(baseSnapshot({ turnJustEnded: true }), cfg, invalid);
     expect(planned.fallbackUsed).toBe(true);
     expect(planned.continuationOrigin).toBe("system");
   });
 
-  test("supervisor-originated messages are always system-origin", () => {
-    const snapshot = baseSnapshot({ turnJustEnded: true });
-    const planned = planSupervisorAction(snapshot, cfg, null);
-    if (planned.continuationMessage) {
-      expect(planned.continuationOrigin).toBe("system");
-    }
+  test("time cap and hard max stop chain", () => {
+    const cappedByTime = planSupervisorAction(
+      baseSnapshot({
+        chainStartedAtMs: 1_000_000 - 361 * 60_000,
+      }),
+      cfg,
+      null,
+    );
+    expect(cappedByTime.stopChain).toBe(true);
+    const cappedByTurns = planSupervisorAction(baseSnapshot({ continuationTurns: 100 }), cfg, null);
+    expect(cappedByTurns.stopChain).toBe(true);
   });
 });
