@@ -2533,7 +2533,9 @@ function renderTopicPatrolBar(data) {
     return;
   }
   const status = chain.chainStatus;
-  const collapsed = !!state.patrolCollapsedByTopic[topicId];
+  // Default to collapsed when the bar first appears; only an explicit user
+  // expand (stored false) opens it.
+  const collapsed = state.patrolCollapsedByTopic[topicId] !== false;
   bar.classList.toggle('compact', collapsed);
   bar.style.display = '';
   $('topicPatrolTitle').textContent = `🛡 ${t('insp.supervisor')} · ${supervisorStateLabel(status)}`;
@@ -3819,7 +3821,9 @@ function bind() {
   $('topicPatrolHead')?.addEventListener('click', () => {
     const topicId = curTopicId();
     if (!topicId) return;
-    state.patrolCollapsedByTopic[topicId] = !state.patrolCollapsedByTopic[topicId];
+    // Effective state: undefined means collapsed-by-default, so flip against that.
+    const effectiveCollapsed = state.patrolCollapsedByTopic[topicId] !== false;
+    state.patrolCollapsedByTopic[topicId] = !effectiveCollapsed;
     try { localStorage.setItem('ia.patrolCollapsedByTopic', JSON.stringify(state.patrolCollapsedByTopic)); } catch {}
     renderTopicPatrolBar(state.supervisorByTopic[topicId] || null);
   });
