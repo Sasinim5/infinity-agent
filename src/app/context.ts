@@ -1,3 +1,4 @@
+import { readFile, writeFile } from "node:fs/promises";
 import { loadConfig, type AgentConfig } from "../config";
 import type { ModelOption } from "../cli/commands";
 import type { ContextCompositionEntry } from "../context/builder";
@@ -30,7 +31,11 @@ import {
 import { Router } from "../router/router";
 import { openStore, type SessionRow, type TopicRow } from "../store/db";
 import { detectSystemProxy } from "../util/sysproxy";
-import { loadRuntimeState, saveRuntimeState } from "../util/runtimeState";
+import {
+  loadRuntimeState,
+  saveRuntimeState,
+  type RuntimeState as PersistedRuntimeState,
+} from "../util/runtimeState";
 import { TopicService } from "../topics/topics";
 import { MemoryService, type LastInjectionDebug } from "../memory/service";
 import { createVectorStore } from "../memory/vectors";
@@ -296,6 +301,8 @@ export interface AppContext {
   readonly runtimes: Map<string, SessionRuntime>;
   /** Global main model label ("provider/model"); main model is shared across sessions. */
   currentMainModel: string;
+  emitConfigChanged: (keys: string[]) => void;
+  emitMcpChanged: () => void;
   /** Interactive prompt; host (CLI/Web) must install an implementation. */
   prompt: (text: string) => Promise<string>;
   getCatalogSnapshot(): CatalogSnapshot | null;
@@ -320,6 +327,26 @@ export interface AppContext {
   logoutProvider(providerId: string): Promise<string>;
   listKeys(): string;
   switchMainModel(specifier: string): string;
+  getPersistedUiState(): {
+    currentSessionId: string | null;
+    viewTopicBySession: Record<string, string>;
+  };
+  savePersistedUiState(input: {
+    currentSessionId?: string | null;
+    viewTopic?: { sessionId: string; topicId: string } | null;
+  }): Promise<void>;
+  agentConfigGet(section: "mcp" | "search" | "router" | "keys"): Record<string, unknown>;
+  agentConfigSetMcpServers(servers: unknown[]): Promise<Record<string, unknown>>;
+  agentConfigSetSearch(input: {
+    proxyURL?: string | null;
+    proxyAutoDetect?: boolean;
+  }): Promise<Record<string, unknown>>;
+  agentConfigSetRouter(mode: "off" | "auto"): Promise<Record<string, unknown>>;
+  agentConfigAddKey(input: {
+    providerId: string;
+    key: string;
+    label?: string;
+  }): Promise<Record<string, unknown>>;
   shutdown(): Promise<void>;
 }
 
@@ -369,7 +396,11 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
   }
 
   const store = await openStore(dataDirAbs);
-  const runtimeState = await loadRuntimeState(dataDirAbs);
+  let runtimeState: PersistedRuntimeState = await loadRuntimeState(dataDirAbs);
+  const persistRuntimeState = (patch: Partial<PersistedRuntimeState>): void => {
+    runtimeState = { ...runtimeState, ...patch };
+    void saveRuntimeState(dataDirAbs, runtimeState);
+  };
   const mainSelection: ModelSelection = { ...config.models.main };
   if (runtimeState.mainModel) {
     const [savedProvider, savedModel] = runtimeState.mainModel.split("/");
@@ -404,7 +435,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       process.stdout.write(`${m}\n`);
     },
   });
-  const initialSession = store.getOrCreateSession(startupCwd);
+  const initialSession = store.getOrCreateSession(startupCwd, { touchExisting: false });
   const vectorStore = createVectorStore(
     store.db,
     "embedding" in similarity ? similarity.embedding : null,
@@ -667,6 +698,28 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
 
   // Assigned before return; closures below only run after createAppContext resolves.
   let ctx!: AppContext;
+  const ensureObject = (raw: Record<string, unknown>, key: string): Record<string, unknown> => {
+    const value = raw[key];
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+    const created: Record<string, unknown> = {};
+    raw[key] = created;
+    return created;
+  };
+  const patchConfigFile = async (mutate: (raw: Record<string, unknown>) => void): Promise<void> => {
+    let raw: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(await readFile(configPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        raw = parsed as Record<string, unknown>;
+      }
+    } catch {
+      raw = {};
+    }
+    mutate(raw);
+    await writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+  };
 
   const providerIdsSorted = (): string[] => {
     return Object.keys(providerState).sort((a, b) => a.localeCompare(b));
@@ -815,6 +868,8 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     initialSession,
     runtimes,
     currentMainModel: `${initialMainModelInfo.providerName}/${initialMainModelInfo.modelId}`,
+    emitConfigChanged: () => {},
+    emitMcpChanged: () => {},
     prompt: async () => {
       throw new Error("AppContext.prompt not initialized by host");
     },
@@ -922,7 +977,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         for (const runtime of runtimes.values()) {
           runtime.state.coreMemoryTopicId = null;
         }
-        void saveRuntimeState(dataDirAbs, { mainModel: ctx.currentMainModel });
+        persistRuntimeState({ mainModel: ctx.currentMainModel });
         // Remember this model on the active key of the provider: switching
         // keys later restores "the model last used with that key".
         const activeKey = credentials.listKeys(provider).find((k) => k.active);
@@ -933,6 +988,171 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       } catch (error) {
         return `Model switch failed: ${error instanceof Error ? error.message : String(error)}`;
       }
+    },
+    getPersistedUiState: () => ({
+      currentSessionId:
+        typeof runtimeState.currentSessionId === "string" && runtimeState.currentSessionId
+          ? runtimeState.currentSessionId
+          : null,
+      viewTopicBySession:
+        runtimeState.viewTopicBySession && typeof runtimeState.viewTopicBySession === "object"
+          ? runtimeState.viewTopicBySession
+          : {},
+    }),
+    savePersistedUiState: async (input) => {
+      const nextView = {
+        ...(runtimeState.viewTopicBySession && typeof runtimeState.viewTopicBySession === "object"
+          ? runtimeState.viewTopicBySession
+          : {}),
+      };
+      if (input.viewTopic) {
+        nextView[input.viewTopic.sessionId] = input.viewTopic.topicId;
+      }
+      runtimeState = {
+        ...runtimeState,
+        ...(input.currentSessionId !== undefined
+          ? {
+              ...(input.currentSessionId ? { currentSessionId: input.currentSessionId } : {}),
+            }
+          : {}),
+        viewTopicBySession: nextView,
+      };
+      if (input.currentSessionId === null) {
+        delete runtimeState.currentSessionId;
+      }
+      await saveRuntimeState(dataDirAbs, runtimeState);
+    },
+    agentConfigGet: (section) => {
+      if (section === "keys") {
+        return {
+          providers: ctx.providerIdsSorted().map((id) => ({
+            provider: id,
+            keys: ctx.credentials.listKeys(id),
+          })),
+        };
+      }
+      if (section === "router") {
+        return { mode: ctx.config.router.mode };
+      }
+      if (section === "search") {
+        return {
+          proxyURL: ctx.config.search.proxyURL,
+          proxyAutoDetect: ctx.config.search.proxyAutoDetect,
+        };
+      }
+      return {
+        servers: ctx.config.mcp.servers,
+        states: ctx.mcpManager.listStates().map((s) => ({
+          name: s.name,
+          transport: s.transport,
+          status: s.status,
+          toolCount: s.toolCount,
+          tools: s.tools.map((t) => t.name),
+          error: s.error,
+          autoEnforce: s.autoEnforce,
+          attachedProject: s.attachedProject,
+        })),
+      };
+    },
+    agentConfigSetMcpServers: async (serversRaw) => {
+      const existingByName = new Map(ctx.config.mcp.servers.map((s) => [s.name, s]));
+      const servers = serversRaw
+        .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
+        .map((raw) => {
+          const name = typeof raw.name === "string" ? raw.name.trim() : "";
+          const prev = existingByName.get(name);
+          return {
+            name,
+            command: Array.isArray(raw.command)
+              ? raw.command.filter((c): c is string => typeof c === "string" && c.length > 0)
+              : undefined,
+            url: typeof raw.url === "string" && raw.url.trim() ? raw.url.trim() : undefined,
+            enabled: typeof raw.enabled === "boolean" ? raw.enabled : undefined,
+            env: prev?.env,
+            headers: prev?.headers,
+            cwd: prev?.cwd,
+            enforceFor: Array.isArray(raw.enforceFor)
+              ? raw.enforceFor.filter((p): p is string => typeof p === "string")
+              : prev?.enforceFor,
+            enforceExtensions: Array.isArray(raw.enforceExtensions)
+              ? raw.enforceExtensions.filter((p): p is string => typeof p === "string")
+              : prev?.enforceExtensions,
+          };
+        })
+        .filter((s) => s.name.length > 0 && ((s.command?.length ?? 0) > 0 || !!s.url));
+      const wanted = new Set(servers.map((s) => s.name));
+      for (const state of ctx.mcpManager.listStates()) {
+        if (!wanted.has(state.name)) {
+          await ctx.mcpManager.removeServer(state.name);
+        }
+      }
+      ctx.config.mcp.servers = servers;
+      for (const server of servers) {
+        if (server.enabled === false) {
+          await ctx.mcpManager.removeServer(server.name);
+          continue;
+        }
+        ctx.mcpManager.addServer(server);
+      }
+      await patchConfigFile((raw) => {
+        const mcp = ensureObject(raw, "mcp");
+        mcp.servers = servers;
+      });
+      ctx.emitMcpChanged();
+      return ctx.agentConfigGet("mcp");
+    },
+    agentConfigSetSearch: async (input) => {
+      let proxyURL: string | null = null;
+      if (typeof input.proxyURL === "string" && input.proxyURL.trim()) {
+        const candidate = input.proxyURL.trim();
+        if (!/^(https?|socks5h?):\/\/\S+$/i.test(candidate)) {
+          throw new Error("proxyURL must start with http://, https://, socks5:// or socks5h://");
+        }
+        proxyURL = candidate;
+      }
+      const proxyAutoDetect =
+        typeof input.proxyAutoDetect === "boolean"
+          ? input.proxyAutoDetect
+          : ctx.config.search.proxyAutoDetect;
+      let effectiveProxy = proxyURL;
+      if (!effectiveProxy && proxyAutoDetect) {
+        effectiveProxy = detectSystemProxy();
+      }
+      ctx.config.search.proxyURL = effectiveProxy;
+      ctx.config.search.proxyAutoDetect = proxyAutoDetect;
+      ctx.modelRuntime.proxyURL = effectiveProxy;
+      await patchConfigFile((raw) => {
+        const search = ensureObject(raw, "search");
+        search.proxyURL = proxyURL;
+        search.proxyAutoDetect = proxyAutoDetect;
+      });
+      const rebuildError = ctx.rebuildMainModel();
+      ctx.emitConfigChanged(["search"]);
+      return { ...ctx.agentConfigGet("search"), ...(rebuildError ? { rebuildError } : {}) };
+    },
+    agentConfigSetRouter: async (mode) => {
+      ctx.config.router.mode = mode;
+      await patchConfigFile((raw) => {
+        const router = ensureObject(raw, "router");
+        router.mode = mode;
+      });
+      ctx.emitConfigChanged(["routerMode"]);
+      return ctx.agentConfigGet("router");
+    },
+    agentConfigAddKey: async (input) => {
+      if (!ctx.getProviderState()[input.providerId]) {
+        throw new Error("unknown provider");
+      }
+      const id = await ctx.credentials.addKey(input.providerId, input.key, input.label);
+      if (ctx.mainSelection.provider === input.providerId) {
+        ctx.rebuildMainModel();
+      }
+      ctx.emitConfigChanged(["keys"]);
+      return {
+        provider: input.providerId,
+        id,
+        keys: ctx.credentials.listKeys(input.providerId),
+      };
     },
     shutdown: async () => {
       taskService.stop();

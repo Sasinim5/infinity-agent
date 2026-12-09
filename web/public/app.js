@@ -170,6 +170,73 @@ const state = {
   dataDir: null,     // GET /api/config/data-dir → {dataDir, configuredDataDir, pending}
   helloDone: false,
 };
+let uiStateSaveTimer = null;
+function queueUiStateSave(payload = {}) {
+  if (!state.currentSessionId) return;
+  const body = {
+    currentSessionId: state.currentSessionId,
+    ...(payload.viewTopic ? { viewTopic: payload.viewTopic } : {}),
+  };
+  if (uiStateSaveTimer) clearTimeout(uiStateSaveTimer);
+  uiStateSaveTimer = setTimeout(() => {
+    uiStateSaveTimer = null;
+    api('/api/ui-state', { method: 'PUT', body }).catch(() => {});
+  }, 250);
+}
+
+const runningShellCards = new Map(); // callId -> {elapsedEl, actionEl, startedAt}
+let runningShellTicker = null;
+
+function updateRunningShellElapsed() {
+  const now = Date.now();
+  for (const [callId, info] of runningShellCards.entries()) {
+    if (!info.elapsedEl || !info.elapsedEl.isConnected) {
+      runningShellCards.delete(callId);
+      continue;
+    }
+    const secs = Math.max(0, Math.floor((now - info.startedAt) / 1000));
+    info.elapsedEl.textContent = t('tool.elapsed', { n: secs });
+  }
+  if (runningShellCards.size === 0 && runningShellTicker) {
+    clearInterval(runningShellTicker);
+    runningShellTicker = null;
+  }
+}
+
+function bindRunningShellCard(callId, actionEl, elapsedEl, startedAt) {
+  runningShellCards.set(callId, {
+    actionEl,
+    elapsedEl,
+    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+  });
+  updateRunningShellElapsed();
+  if (!runningShellTicker) {
+    runningShellTicker = setInterval(updateRunningShellElapsed, 1000);
+  }
+}
+
+function unbindRunningShellCard(callId) {
+  const info = runningShellCards.get(callId);
+  if (!info) return;
+  runningShellCards.delete(callId);
+  if (info.actionEl && info.actionEl.isConnected) {
+    info.actionEl.style.display = 'none';
+  }
+  if (runningShellCards.size === 0 && runningShellTicker) {
+    clearInterval(runningShellTicker);
+    runningShellTicker = null;
+  }
+}
+
+function requestKillShell(callId, actionEl) {
+  if (!callId) return;
+  if (actionEl) {
+    actionEl.classList.add('pending');
+    actionEl.textContent = t('tool.killing');
+  }
+  wsSend({ type: 'shell.kill', callId });
+}
+window.requestKillShell = requestKillShell;
 
 const boot = {
   done: false,
@@ -542,6 +609,7 @@ function dispatch(msg) {
       return;
     case 'task.tool.start': return onTaskToolStart(msg);
     case 'task.tool.end': return onTaskToolEnd(msg);
+    case 'shell.kill.result': return onShellKillResult(msg);
     case 'todos.changed': {
       if (msg.topicId && msg.topicId === curTopicId()) void loadTodos();
       return;
@@ -586,15 +654,26 @@ async function onHello(msg) {
     state.approvals.clear();
     for (const ap of msg.pendingApprovals || []) state.approvals.set(ap.approvalId, ap);
 
-    // pick session: keep current if still valid, else the workspace persisted in
-    // localStorage (survives refresh), else lastActiveSessionId, else first.
+    // pick session: keep current if still valid, else server-persisted UI state,
+    // else localStorage, else lastActiveSessionId, else first.
     const ids = state.sessions.map((s) => s.id);
+    const persistedSessionId = (msg.uiState && typeof msg.uiState.currentSessionId === 'string')
+      ? msg.uiState.currentSessionId
+      : null;
     if (!ids.includes(state.currentSessionId)) {
       let saved = null;
       try { saved = localStorage.getItem('ia.session'); } catch { }
-      state.currentSessionId = (saved && ids.includes(saved)) ? saved
+      state.currentSessionId = (persistedSessionId && ids.includes(persistedSessionId)) ? persistedSessionId
+        : (saved && ids.includes(saved)) ? saved
         : ids.includes(msg.lastActiveSessionId) ? msg.lastActiveSessionId
         : ids[0] || null;
+    }
+    if (msg.uiState && msg.uiState.viewTopicBySession && typeof msg.uiState.viewTopicBySession === 'object') {
+      for (const [sid, tid] of Object.entries(msg.uiState.viewTopicBySession)) {
+        if (typeof tid === 'string' && tid && !state.viewTopic[sid]) {
+          state.viewTopic[sid] = tid;
+        }
+      }
     }
     try {
       const savedTopics = JSON.parse(localStorage.getItem('ia.viewTopic') || '{}');
@@ -688,6 +767,7 @@ function switchWorkspace(id) {
   if (id === state.currentSessionId) { closeWsPop(); return; }
   state.currentSessionId = id;
   try { localStorage.setItem('ia.session', id); } catch { }
+  queueUiStateSave();
   state.overrideTopicId = null;
   renderOverrideChip();
   closeWsPop();
@@ -705,38 +785,64 @@ function switchWorkspace(id) {
 /* workspace popover */
 function toggleWsPop(e) { if (e) e.stopPropagation(); renderWsSwitcher(); wsHideForms(); $('wsPop').classList.toggle('open'); }
 function closeWsPop() { $('wsPop').classList.remove('open'); }
+function workspaceTitleFromPath(cwd, sep = '\\') {
+  const segs = String(cwd || '').split(sep).filter(Boolean);
+  return segs.length ? segs[segs.length - 1].replace(/[\\/]+$/, '') : String(cwd || '').trim();
+}
 function wsShowForm(which) {
-  $('wsNewForm').style.display = which === 'new' ? 'flex' : 'none';
+  if (which === 'new') {
+    wsOpenNewWorkspacePicker();
+    return;
+  }
+  const wsNew = $('wsNewForm');
+  if (wsNew) wsNew.style.display = 'none';
   $('wsRenForm').style.display = which === 'rename' ? 'flex' : 'none';
   if (which === 'rename') {
     const w = state.sessions.find((s) => s.id === state.currentSessionId);
     $('wsRenName').value = w ? w.name : '';
     setTimeout(() => $('wsRenName').focus(), 30);
-  } else setTimeout(() => $('wsNewPath').focus(), 30);
+  }
 }
-function wsHideForms() { $('wsNewForm').style.display = 'none'; $('wsRenForm').style.display = 'none'; }
-async function wsCreate() {
-  const cwd = $('wsNewPath').value.trim();
-  const title = $('wsNewTitle').value.trim();
-  if (!cwd) { toast(t('toast.wsPathRequired'), 'warn'); return; }
+function wsHideForms() {
+  const wsNew = $('wsNewForm');
+  if (wsNew) wsNew.style.display = 'none';
+  $('wsRenForm').style.display = 'none';
+}
+async function wsCreateFromPath(cwd, title) {
+  const wanted = String(cwd || '').trim();
+  if (!wanted) { toast(t('toast.wsPathRequired'), 'warn'); return null; }
+  const normalize = (v) => String(v || '').replace(/[\\/]+$/, '').toLowerCase();
+  const existing = state.sessions.find((s) => normalize(s.cwd) === normalize(wanted));
+  if (existing) {
+    closeWsPop();
+    switchWorkspace(existing.id);
+    return existing;
+  }
   try {
-    const s = await api('/api/sessions', { method: 'POST', body: { cwd, ...(title ? { title } : {}) } });
+    const s = await api('/api/sessions', { method: 'POST', body: { cwd: wanted, ...(title ? { title } : {}) } });
     closeWsPop();
     await refreshSessions();
     switchWorkspace(s.id);
+    return s;
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+  return null;
+}
+function wsOpenNewWorkspacePicker() {
+  closeWsPop();
+  openDirPicker();
 }
 
-/* ---------------- directory picker (shared: New workspace → Browse…, Settings → Data directory) ---------------- */
+/* ---------------- directory picker (shared: New workspace, Settings → Data directory) ---------------- */
 const dp = { path: '', parent: null, sep: '\\', dirs: [], selIndex: -1, loading: false, onPick: null };
 
 async function openDirPicker(opts = {}) {
-  // Default mode (workspace): picking a folder fills wsNewPath and creates the
-  // workspace. With opts.onPick the picker only reports the chosen path back —
-  // no workspace, no save (used by Settings → Data directory Browse…).
+  // Default mode (workspace): picking a folder immediately creates/switches to
+  // that workspace. With opts.onPick the picker only reports the chosen path
+  // back — no workspace create (used by Settings → Data directory Browse…).
   dp.onPick = typeof opts.onPick === 'function' ? opts.onPick : null;
   $('dirOverlay').classList.add('open');
-  const start = (opts.start !== undefined ? opts.start : $('wsNewPath').value).trim();
+  const fallback = state.sessions.find((s) => s.id === state.currentSessionId)?.cwd || '';
+  const start = (opts.start !== undefined ? opts.start : fallback).trim();
   if (start) {
     const ok = await loadDir(start, { silent: true });
     if (ok) return;
@@ -825,14 +931,9 @@ function dpSelectCurrent() {
     cb(picked);
     return;
   }
-  $('wsNewPath').value = picked;
-  if (!$('wsNewTitle').value.trim()) {
-    const segs = picked.split(dp.sep).filter(Boolean);
-    $('wsNewTitle').value = segs.length ? segs[segs.length - 1].replace(/[\\/]+$/, '') : picked;
-  }
   closeDirPicker();
-  // picking a folder IS the create action — no second "Create workspace" click
-  wsCreate();
+  // picking a folder is the create action (name auto-derived from folder name)
+  wsCreateFromPath(picked, workspaceTitleFromPath(picked, dp.sep));
 }
 
 /* keyboard navigation inside the picker */
@@ -944,6 +1045,11 @@ async function selectTopic(topicId, opts = {}) {
   }
   state.viewTopic[state.currentSessionId] = topicId || null;
   try { localStorage.setItem('ia.viewTopic', JSON.stringify(state.viewTopic)); } catch { }
+  if (topicId) {
+    queueUiStateSave({ viewTopic: { sessionId: state.currentSessionId, topicId } });
+  } else {
+    queueUiStateSave();
+  }
   renderTopics();
   updateChatHead();
   if (!topicId) { renderStreamEmpty(curTopics().length ? t('empty.pickTopic') : t('sidebar.noTopics')); mountLiveTurn(); return; }
@@ -1190,6 +1296,7 @@ function onRouteDecided(msg) {
     // routed to a different topic than viewed → follow it
     if (msg.sessionId === state.currentSessionId && msg.topicId && msg.topicId !== curTopicId()) {
       state.viewTopic[state.currentSessionId] = msg.topicId;
+      queueUiStateSave({ viewTopic: { sessionId: state.currentSessionId, topicId: msg.topicId } });
       loadTopics(msg.sessionId).then(() => { renderTopics(); mountLiveTurn(); });
     }
   }
@@ -1289,22 +1396,35 @@ function onToolStart(msg) {
   grp.labelEl.textContent = t('tool.groupRunning', { n: grp.count });
   const card = document.createElement('div');
   card.className = 'tool running';
+  const shellCtl = msg.tool === 'shell'
+    ? `<span class="tool-shell-ctl" data-callid="${esc(msg.callId)}" onclick="event.stopPropagation();requestKillShell(this.dataset.callid, this)">${t('tool.kill')}</span><span class="tool-shell-elapsed mono"></span>`
+    : '';
   card.innerHTML = `<button class="tool-head" onclick="toolCardToggle(this)" title="${t('tool.toggle')}">
     <span class="chev">▶</span>
     <span class="tool-ico ${TOOL_CLASS[msg.tool] || 'read'}">${TOOL_ICON[msg.tool] || '⚙'}</span>
     <span class="tool-name">${esc(msg.tool)}</span>
     <span class="tool-arg">${esc(argsSummary(msg.tool, msg.args || {}))}</span>
+    ${shellCtl}
     <span class="tool-badge ${msg.badge === 'auto' ? 'auto' : msg.badge === 'always' ? 'always' : 'approved'}">${badgeText(msg.badge)}</span>
     <span class="tool-status" title="${t('tool.running')}"><span class="dp-spin" style="color:var(--route)">◌</span></span>
     <span class="tool-dur"></span></button>
     <div class="tool-body"><pre class="args-view">${esc(JSON.stringify(msg.args || {}, null, 2))}</pre><div class="out-slot"></div></div>`;
   grp.bodyEl.appendChild(card);
   ts.toolEls.set(msg.callId, card);
+  if (msg.tool === 'shell') {
+    bindRunningShellCard(
+      msg.callId,
+      card.querySelector('.tool-shell-ctl'),
+      card.querySelector('.tool-shell-elapsed'),
+      msg.startedAt,
+    );
+  }
   scrollStream();
 }
 function onToolEnd(msg) {
   const ts = turnOf(msg); if (!ts) return;
   const card = ts.toolEls.get(msg.callId); if (!card) return;
+  unbindRunningShellCard(msg.callId);
   card.classList.remove('running');
   if (ts.currentGroup) ts.currentGroup.endTs = Date.now();
   card.querySelector('.tool-status').innerHTML = msg.ok
@@ -1313,6 +1433,17 @@ function onToolEnd(msg) {
   const out = card.querySelector('.out-slot');
   out.innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>${msg.truncated ? `<div class="trunc">${t('tool.trunc2')}</div>` : ''}`;
   if (!msg.ok) card.querySelector('.tool-name').style.color = 'var(--red)';
+}
+function onShellKillResult(msg) {
+  if (!msg.callId) return;
+  const info = runningShellCards.get(msg.callId);
+  if (!msg.ok) {
+    if (info?.actionEl && info.actionEl.isConnected) {
+      info.actionEl.classList.remove('pending');
+      info.actionEl.textContent = t('tool.kill');
+    }
+    toast(t('tool.killFailed'), 'warn');
+  }
 }
 function onTurnEnd(msg) {
   const ts = turnOf(msg);
@@ -2057,6 +2188,9 @@ function taskLiveFor(msg) {
 }
 function onTaskToolStart(msg) {
   const tl = taskLiveFor(msg); if (!tl) return;
+  const shellCtl = msg.tool === 'shell'
+    ? `<span class="tool-shell-ctl" data-callid="${esc(msg.callId)}" onclick="event.stopPropagation();requestKillShell(this.dataset.callid, this)">${t('tool.kill')}</span><span class="tool-shell-elapsed mono"></span>`
+    : '';
   const card = document.createElement('div');
   card.className = 'tool';
   card.innerHTML = `<button class="tool-head" onclick="this.parentElement.classList.toggle('open')">
@@ -2064,15 +2198,25 @@ function onTaskToolStart(msg) {
     <span class="tool-ico ${TOOL_CLASS[msg.tool] || 'read'}">${TOOL_ICON[msg.tool] || '⚙'}</span>
     <span class="tool-name">${esc(msg.tool || '')}</span>
     <span class="tool-arg">${esc((msg.argsSummary || '').slice(0, 90))}</span>
+    ${shellCtl}
     <span class="tool-dur"></span></button>
     <div class="tool-body"><div class="out-slot"></div></div>`;
   tl.toolsEl.appendChild(card);
   tl.toolEls.set(msg.callId, card);
+  if (msg.tool === 'shell') {
+    bindRunningShellCard(
+      msg.callId,
+      card.querySelector('.tool-shell-ctl'),
+      card.querySelector('.tool-shell-elapsed'),
+      msg.startedAt,
+    );
+  }
   scrollStream();
 }
 function onTaskToolEnd(msg) {
   const tl = taskLiveFor(msg); if (!tl) return;
   const card = tl.toolEls.get(msg.callId); if (!card) return;
+  unbindRunningShellCard(msg.callId);
   card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
   card.querySelector('.out-slot').innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>`;
   if (msg.ok === false) card.querySelector('.tool-name').style.color = 'var(--red)';
@@ -2756,10 +2900,28 @@ function renderDataDirStatus() {
   const r = state.dataDir;
   const status = $('dataDirStatus');
   const pend = $('dataDirPending');
+  const err = $('dataDirError');
   if (!status) return;
-  if (!r) { status.textContent = ''; if (pend) pend.style.display = 'none'; return; }
+  if (!r) {
+    status.textContent = '';
+    if (pend) pend.style.display = 'none';
+    if (err) err.style.display = 'none';
+    return;
+  }
   status.innerHTML = esc(t('settings.dataDirCurrent', { path: r.dataDir || '—' }))
     + (r.configuredDataDir ? '' : ` ${esc(t('settings.dataDirDefault'))}`);
+  if (err) {
+    if (!r.lastError || !r.lastError.error) {
+      err.style.display = 'none';
+      err.innerHTML = '';
+    } else {
+      err.style.display = '';
+      err.innerHTML = `${t('settings.dataDirLastError', {
+        when: esc(r.lastError.failedAt || ''),
+        error: esc(r.lastError.error || ''),
+      })} <button class="mini-btn" onclick="ddAcknowledgeError()">${esc(t('settings.dataDirClearError'))}</button>`;
+    }
+  }
   if (!pend) return;
   if (!r.pending) { pend.style.display = 'none'; pend.innerHTML = ''; return; }
   const actKey = {
@@ -2840,6 +3002,13 @@ async function ddCancelPending() {
 }
 window.ddRestartNow = ddRestartNow;
 window.ddCancelPending = ddCancelPending;
+async function ddAcknowledgeError() {
+  try {
+    await api('/api/config/data-dir', { method: 'DELETE' });
+    loadDataDir();
+  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
+}
+window.ddAcknowledgeError = ddAcknowledgeError;
 
 /* config.changed broadcast */
 function onConfigChanged(keys) {
@@ -3115,7 +3284,7 @@ function bind() {
   $('rulesReload').addEventListener('click', () => { loadRules(); toast(t('toast.rulesReloaded')); });
   $('sessListBtn').addEventListener('click', () => toggleWsPop());
   $('sessNewBtn').addEventListener('click', () => { $('wsPop').classList.add('open'); wsShowForm('new'); });
-  $('wsBrowseBtn').addEventListener('click', openDirPicker);
+  $('wsBrowseBtn')?.addEventListener('click', openDirPicker);
   $('dpUp').addEventListener('click', dpUp);
   $('dpCancel').addEventListener('click', closeDirPicker);
   $('dpSelect').addEventListener('click', dpSelectCurrent);

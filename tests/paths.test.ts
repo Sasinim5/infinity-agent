@@ -31,6 +31,7 @@ describe("canonicalPathForCompare (F-09)", () => {
 
 describe("credential file hard block", () => {
   const target = join(process.env.USERPROFILE ?? "/root", ".infinity-agent", "auth.json");
+  const serverToken = join(process.cwd(), "data", "server-token");
   test("blocked for reads regardless of allowOutside", () => {
     expect(() => assertPathReadable(process.cwd(), target, false, [])).toThrow(/credential/);
     expect(() => assertPathReadable(process.cwd(), target, true, [])).toThrow(/credential/);
@@ -42,6 +43,23 @@ describe("credential file hard block", () => {
   });
   test("blocked for writes", () => {
     expect(() => assertWithinCwd(process.cwd(), target, true)).toThrow(/credential/);
+  });
+  test("blocks data-dir server-token as sensitive", () => {
+    expect(() => assertPathReadable(process.cwd(), serverToken, true, [process.cwd()])).toThrow(
+      /credential/,
+    );
+    expect(() => assertWithinCwd(process.cwd(), serverToken, true)).toThrow(/credential/);
+  });
+  test("blocks server-token through symlink alias via realpath", () => {
+    const base = mkdtempSync(join(tmpdir(), "ia-sensitive-"));
+    const realDir = join(base, "real");
+    const aliasDir = join(base, "alias");
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(realDir, "server-token"), "secret");
+    symlinkSync(realDir, aliasDir, "junction");
+    expect(() =>
+      assertPathReadable(process.cwd(), join(aliasDir, "server-token"), true, [base]),
+    ).toThrow(/credential/);
   });
   test("normal files unaffected", () => {
     expect(() => assertPathReadable(process.cwd(), join(process.cwd(), "package.json"), false, [])).not.toThrow();

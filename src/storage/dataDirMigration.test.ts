@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   applyPendingDataDirChange,
+  clearFailedDataDirChange,
+  readFailedDataDirChange,
   readPendingDataDirChange,
+  recordFailedDataDirChange,
   writePendingDataDirChange,
 } from "./dataDirMigration";
 
@@ -105,6 +108,26 @@ describe("data directory migration", () => {
       expect(await readFile(join(target, "agent.db"), "utf8")).toBe("target-changed");
       expect(JSON.parse(await readFile(configPath, "utf8")).dataDir).toBe(source);
       expect(await readPendingDataDirChange(configPath)).not.toBeNull();
+    });
+  });
+
+  test("records failed migration metadata and clears pending", async () => {
+    await withTempDir(async (root) => {
+      const source = await makeSource(root);
+      const target = join(root, "target");
+      const configPath = await writeConfig(root, source);
+      await writePendingDataDirChange(configPath, { source, target, action: "migrate" });
+
+      await recordFailedDataDirChange(configPath, "simulated failure");
+
+      const failed = await readFailedDataDirChange(configPath);
+      expect(failed?.source).toBe(resolve(source));
+      expect(failed?.target).toBe(resolve(target));
+      expect(failed?.action).toBe("migrate");
+      expect(failed?.error).toBe("simulated failure");
+      expect(await readPendingDataDirChange(configPath)).toBeNull();
+      await clearFailedDataDirChange(configPath);
+      expect(await readFailedDataDirChange(configPath)).toBeNull();
     });
   });
 });

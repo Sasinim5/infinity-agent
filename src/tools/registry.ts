@@ -24,6 +24,11 @@ import { killProcessTree } from "../util/processTree";
 import { clampShellTimeoutSec } from "./shell";
 import { WebClient } from "./web";
 import { browserEvalApprovalSummary, getDesktopBrowserTools } from "./browser";
+import {
+  agentConfigSchema,
+  type AgentConfigOps,
+  type AgentConfigAction,
+} from "./agentConfig";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -105,10 +110,12 @@ export interface ToolRegistryOptions {
     content: string | null;
   }) => Promise<void> | void;
   supportsVision?: () => boolean;
+  agentConfig?: AgentConfigOps;
 }
 
 interface ToolContext {
   cwd: string;
+  callId?: string;
   /** Turn/task abort signal — in-flight process tools (shell) listen to it so
       stop/cancel/liveness kills the process tree immediately. */
   signal?: AbortSignal;
@@ -117,10 +124,20 @@ interface ToolContext {
 interface ToolTurnContext {
   sessionId: string;
   topicId: string;
+  taskId?: number;
   userMessageId: number | null;
   sessionCwd: string;
   userMessage: string;
   userRememberIntent: boolean;
+}
+
+interface RunningShellHandle {
+  child: ReturnType<typeof spawn>;
+  startedAt: number;
+  sessionId?: string;
+  taskId?: number;
+  kill: () => void;
+  userTerminatedAt?: number;
 }
 
 interface ToolDefinition {
@@ -315,6 +332,7 @@ function matchesGlob(pathname: string, pattern: string | null): boolean {
 
 export class ToolRegistry {
   private static readonly liveShellPids = new Set<number>();
+  private static readonly liveShellCalls = new Map<string, RunningShellHandle>();
   private cwd: string;
   private readonly allowOutsideCwd: boolean;
   private readonly readOnlyPaths: string[];
@@ -361,6 +379,7 @@ export class ToolRegistry {
   private readonly onSnapshotFile?: ToolRegistryOptions["onSnapshotFile"];
   private readonly writeGate?: (absolutePath: string) => void;
   private readonly supportsVision: () => boolean;
+  private readonly agentConfig?: AgentConfigOps;
   private readonly webClient: WebClient;
   private turnContext: ToolTurnContext | null = null;
   private externalToolObserved = false;
@@ -391,6 +410,7 @@ export class ToolRegistry {
     this.onSnapshotFile = options.onSnapshotFile;
     this.writeGate = options.writeGate;
     this.supportsVision = options.supportsVision ?? (() => true);
+    this.agentConfig = options.agentConfig;
     this.webClient = new WebClient({
       config: options.search,
       maxOutputChars: options.maxOutputChars,
@@ -513,6 +533,30 @@ export class ToolRegistry {
    */
   private isApproveAll(): boolean {
     return this.approveAll || this.autoApproveAllFn?.() === true;
+  }
+
+  private async ensureMutationApproved(
+    toolName: string,
+    args: JsonRecord,
+    summary: string,
+  ): Promise<void> {
+    if (
+      this.isApproveAll() ||
+      this.autoApproved.has(toolName) ||
+      this.sessionApproved.has(approvalKey(toolName, args))
+    ) {
+      return;
+    }
+    if (this.denyPermissionPrompts) {
+      throw new Error(`tool denied in non-interactive context: ${toolName}`);
+    }
+    const decision = await this.confirm(toolName, summary, args);
+    if (decision === "no") {
+      throw new Error("user denied");
+    }
+    if (decision === "always") {
+      this.sessionApproved.add(approvalKey(toolName, args));
+    }
   }
 
   approvalBadge(toolName: string, args: JsonRecord): "auto" | "always" | "once" {
@@ -769,7 +813,11 @@ export class ToolRegistry {
     }
 
     try {
-      const rawResult = await tool.run(parsedArgs, { cwd: this.cwd, signal });
+      const rawResult = await tool.run(parsedArgs, {
+        cwd: this.cwd,
+        signal,
+        callId: request.id,
+      });
       const rawOutput = typeof rawResult === "string" ? rawResult : rawResult.text;
       const images = typeof rawResult === "string" ? undefined : rawResult.images;
       let output = truncateOutput(rawOutput, this.maxOutputChars);
@@ -1222,7 +1270,13 @@ export class ToolRegistry {
           throw new Error("command is required");
         }
         const timeoutSec = clampShellTimeoutSec(this.readInteger(args, "timeoutSec"));
-        const result = await this.runShell(command, timeoutSec, ctx.cwd, ctx.signal);
+        const result = await this.runShell(
+          command,
+          timeoutSec,
+          ctx.cwd,
+          ctx.signal,
+          ctx.callId,
+        );
         return [
           `exit_code: ${result.exitCode}`,
           "stdout:",
@@ -1232,6 +1286,74 @@ export class ToolRegistry {
         ].join("\n");
       },
     });
+    if (this.agentConfig) {
+      this.register({
+        schema: agentConfigSchema(),
+        requiresPermission: false,
+        run: async (args) => {
+          const action = this.readString(args, "action") as AgentConfigAction | undefined;
+          if (!action) {
+            throw new Error("action is required");
+          }
+          if (action === "get") {
+            const section = this.readString(args, "section");
+            if (
+              section !== "mcp" &&
+              section !== "search" &&
+              section !== "router" &&
+              section !== "keys"
+            ) {
+              throw new Error('section must be one of "mcp"|"search"|"router"|"keys"');
+            }
+            return JSON.stringify(this.agentConfig.get(section), null, 2);
+          }
+          await this.ensureMutationApproved("agent_config", args, summarizeArgs(args, "agent_config"));
+          if (action === "set_mcp_servers") {
+            const servers = Array.isArray(args.servers) ? args.servers : null;
+            if (!servers) {
+              throw new Error("servers array is required");
+            }
+            return JSON.stringify(await this.agentConfig.setMcpServers(servers), null, 2);
+          }
+          if (action === "set_search") {
+            return JSON.stringify(
+              await this.agentConfig.setSearch({
+                proxyURL:
+                  typeof args.proxyURL === "string" ? args.proxyURL : args.proxyURL === null ? null : undefined,
+                proxyAutoDetect:
+                  typeof args.proxyAutoDetect === "boolean" ? args.proxyAutoDetect : undefined,
+              }),
+              null,
+              2,
+            );
+          }
+          if (action === "set_router") {
+            const mode = this.readString(args, "mode");
+            if (mode !== "off" && mode !== "auto") {
+              throw new Error('mode must be "off" or "auto"');
+            }
+            return JSON.stringify(await this.agentConfig.setRouter(mode), null, 2);
+          }
+          if (action === "add_key") {
+            const providerId = this.readString(args, "providerId");
+            const key = this.readString(args, "key");
+            if (!providerId || !key) {
+              throw new Error("providerId and key are required");
+            }
+            return JSON.stringify(
+              await this.agentConfig.addKey({
+                providerId,
+                key,
+                label: this.readString(args, "label"),
+              }),
+              null,
+              2,
+            );
+          }
+          throw new Error(`unsupported action: ${action}`);
+        },
+      });
+    }
     if (this.onModelNoteSave) {
       this.register({
         schema: {
@@ -1937,10 +2059,21 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     const pids = [...ToolRegistry.liveShellPids];
     await Promise.all(pids.map((pid) => killProcessTree(pid)));
     ToolRegistry.liveShellPids.clear();
+    ToolRegistry.liveShellCalls.clear();
   }
 
   static liveShellCount(): number {
     return ToolRegistry.liveShellPids.size;
+  }
+
+  static killLiveShellByCallId(callId: string): boolean {
+    const handle = ToolRegistry.liveShellCalls.get(callId);
+    if (!handle) {
+      return false;
+    }
+    handle.userTerminatedAt = Date.now();
+    handle.kill();
+    return true;
   }
 
   private async runShell(
@@ -1948,12 +2081,14 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     timeoutSec: number,
     cwd: string,
     signal?: AbortSignal,
+    callId?: string,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const isWin = platform() === "win32";
     const executable = isWin ? "powershell" : "bash";
     const args = isWin
       ? ["-NoProfile", "-Command", command]
       : ["-lc", command];
+    const startedAt = Date.now();
     const child = spawn(executable, args, {
       cwd,
       env: buildShellEnv(),
@@ -1964,6 +2099,17 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     });
     if (child.pid) {
       ToolRegistry.liveShellPids.add(child.pid);
+    }
+    if (callId) {
+      ToolRegistry.liveShellCalls.set(callId, {
+        child,
+        startedAt,
+        sessionId: this.turnContext?.sessionId,
+        ...(typeof this.turnContext?.taskId === "number"
+          ? { taskId: this.turnContext.taskId }
+          : {}),
+        kill: () => this.killShellTree(child),
+      });
     }
     let stdout = "";
     let stderr = "";
@@ -1978,6 +2124,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     let timedOut = false;
     let aborted = false;
     let forcedExit = false;
+    let userTerminatedAt: number | undefined;
     let forceSettleRequestedEarly = false;
     let requestForceSettle = () => {
       forceSettleRequestedEarly = true;
@@ -2023,6 +2170,10 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         signal?.removeEventListener("abort", onAbort);
         if (child.pid) {
           ToolRegistry.liveShellPids.delete(child.pid);
+        }
+        if (callId) {
+          userTerminatedAt = ToolRegistry.liveShellCalls.get(callId)?.userTerminatedAt;
+          ToolRegistry.liveShellCalls.delete(callId);
         }
         resolveExit(code);
       };
@@ -2083,6 +2234,11 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     }
     if (forcedExit) {
       stderr += "\n[forced settle after process-tree kill]";
+    }
+    if (userTerminatedAt) {
+      const secs = Math.max(1, Math.round((userTerminatedAt - startedAt) / 1000));
+      stderr +=
+        `\n[terminated by the user after ${secs}s — decide how to proceed: e.g. run it in the background with a timeout, use a different approach, or ask the user]`;
     }
     return { exitCode, stdout, stderr };
   }

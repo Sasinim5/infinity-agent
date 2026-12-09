@@ -22,6 +22,14 @@ export interface PendingDataDirChange {
   createdAt: string;
 }
 
+export interface FailedDataDirChange {
+  source?: string;
+  target?: string;
+  action?: DataDirChangeAction;
+  error: string;
+  failedAt: string;
+}
+
 export interface DataDirState {
   exists: boolean;
   hasData: boolean;
@@ -29,6 +37,10 @@ export interface DataDirState {
 
 function pendingPath(configPath: string): string {
   return join(dirname(configPath), "data-dir-migration.json");
+}
+
+function failedPath(configPath: string): string {
+  return join(dirname(configPath), "data-dir-migration.failed.json");
 }
 
 function isEnoent(error: unknown): boolean {
@@ -120,6 +132,49 @@ export async function writePendingDataDirChange(
 
 export async function cancelPendingDataDirChange(configPath: string): Promise<void> {
   await rm(pendingPath(configPath), { force: true });
+}
+
+export async function readFailedDataDirChange(
+  configPath: string,
+): Promise<FailedDataDirChange | null> {
+  let raw: string;
+  try {
+    raw = await readFile(failedPath(configPath), "utf8");
+  } catch (error) {
+    if (isEnoent(error)) return null;
+    throw error;
+  }
+  const parsed = JSON.parse(raw) as Partial<FailedDataDirChange>;
+  if (typeof parsed.error !== "string" || typeof parsed.failedAt !== "string") {
+    return null;
+  }
+  return {
+    ...(typeof parsed.source === "string" ? { source: parsed.source } : {}),
+    ...(typeof parsed.target === "string" ? { target: parsed.target } : {}),
+    ...(parsed.action ? { action: parsed.action } : {}),
+    error: parsed.error,
+    failedAt: parsed.failedAt,
+  };
+}
+
+export async function clearFailedDataDirChange(configPath: string): Promise<void> {
+  await rm(failedPath(configPath), { force: true });
+}
+
+export async function recordFailedDataDirChange(configPath: string, error: string): Promise<void> {
+  const pending = await readPendingDataDirChange(configPath).catch(() => null);
+  if (pending) {
+    await rename(pendingPath(configPath), failedPath(configPath)).catch(() => {});
+  }
+  const failed: FailedDataDirChange = {
+    ...(pending?.source ? { source: pending.source } : {}),
+    ...(pending?.target ? { target: pending.target } : {}),
+    ...(pending?.action ? { action: pending.action } : {}),
+    error,
+    failedAt: new Date().toISOString(),
+  };
+  await writeFile(failedPath(configPath), `${JSON.stringify(failed, null, 2)}\n`, "utf8");
+  await cancelPendingDataDirChange(configPath);
 }
 
 async function updateConfiguredDataDir(configPath: string, target: string): Promise<void> {

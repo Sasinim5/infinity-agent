@@ -1,6 +1,6 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import { applyPendingDataDirChange } from "./storage/dataDirMigration";
+import { applyPendingDataDirChange, recordFailedDataDirChange } from "./storage/dataDirMigration";
 import {
   getProviderPreset,
   type ModelCapabilityConfig,
@@ -922,7 +922,13 @@ export async function loadConfig(cwd: string): Promise<LoadedConfig> {
     await mkdir(baseDir, { recursive: true });
   }
   const configPath = resolve(baseDir, "config.json");
-  await applyPendingDataDirChange(configPath);
+  try {
+    await applyPendingDataDirChange(configPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await recordFailedDataDirChange(configPath, message);
+    process.stderr.write(`[data-dir migration] failed: ${message}\n`);
+  }
   let parsed: unknown = {};
   try {
     const raw = await readFile(configPath, "utf8");

@@ -145,6 +145,18 @@ const READ_ONLY_TOOL_SET = [
   "browser_screenshot",
 ];
 
+const WRITE_TOOL_SET = [
+  ...READ_ONLY_TOOL_SET,
+  "edit_file",
+  "write_file",
+  "shell",
+  "kb_ingest",
+  "browser_open",
+  "browser_click",
+  "browser_type",
+  "browser_eval",
+];
+
 // Distilled from plan-feature-v3's Execution Boundary Contract + Executor
 // Mindset: the sub-agent implements the contract, nothing more.
 const EXECUTOR_CONTRACT = `You are a background executor, not a designer or architect.
@@ -197,6 +209,7 @@ export class TaskService {
     topicId: string;
     kind: "tool.start" | "tool.end" | "content.delta";
     callId?: string;
+    startedAt?: number;
     tool?: string;
     argsSummary?: string;
     ok?: boolean;
@@ -1034,7 +1047,7 @@ export class TaskService {
       });
       contextUserMessage = taskPrompt;
     }
-    const allowedTools = this.config.allowWrite ? undefined : READ_ONLY_TOOL_SET;
+    const allowedTools = this.config.allowWrite ? WRITE_TOOL_SET : READ_ONLY_TOOL_SET;
     const autoApprove = this.config.allowWrite
       ? [
           "read_file",
@@ -1092,6 +1105,7 @@ export class TaskService {
     tools.setTurnContext({
       sessionId: task.session_id,
       topicId: topic.id,
+      taskId: task.id,
       userMessageId,
       sessionCwd: taskCwd,
       userMessage: contextUserMessage,
@@ -1156,6 +1170,7 @@ export class TaskService {
         onToolStart: (info) => {
           this.emitLive(task, "tool.start", {
             callId: info.callId,
+            startedAt: Date.now(),
             tool: info.name,
             argsSummary: truncate(info.argumentsText.replace(/\s+/g, " ").trim(), 200),
           });

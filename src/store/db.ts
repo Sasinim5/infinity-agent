@@ -581,17 +581,19 @@ export class AgentStore {
     this.db = db;
   }
 
-  getOrCreateSession(cwd: string): SessionRow {
+  getOrCreateSession(cwd: string, options?: { touchExisting?: boolean }): SessionRow {
     const existing = this.db
       .query("SELECT * FROM sessions WHERE cwd = ?1 LIMIT 1")
       .get(cwd) as SessionRow | null;
     if (existing) {
-      this.db
-        .query("UPDATE sessions SET last_active_at = ?1 WHERE id = ?2")
-        .run(nowIso(), existing.id);
+      if (options?.touchExisting !== false) {
+        this.db
+          .query("UPDATE sessions SET last_active_at = ?1 WHERE id = ?2")
+          .run(nowIso(), existing.id);
+      }
       return {
         ...existing,
-        last_active_at: nowIso(),
+        ...(options?.touchExisting !== false ? { last_active_at: nowIso() } : {}),
       };
     }
     const id = shortId();

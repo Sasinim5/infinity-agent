@@ -1,6 +1,6 @@
 import { buildMainContext } from "../context/builder";
 import { loadRulesForSession, type LoadedRules } from "../context/rules";
-import { buildSelfConfigBlock, resolveWebPort } from "../context/selfconfig";
+import { buildSelfConfigBlock } from "../context/selfconfig";
 import type { ImageContent, Usage } from "../model/port";
 import type { ArbitrationVerdict } from "../memory/service";
 import type { SessionRow, TopicRow } from "../store/db";
@@ -328,6 +328,13 @@ export class SessionRuntime {
           return "no";
         }
         return events.confirm(tool, summary, args);
+      },
+      agentConfig: {
+        get: (section) => this.ctx.agentConfigGet(section),
+        setMcpServers: (servers) => this.ctx.agentConfigSetMcpServers(servers),
+        setSearch: (input) => this.ctx.agentConfigSetSearch(input),
+        setRouter: (mode) => this.ctx.agentConfigSetRouter(mode),
+        addKey: (input) => this.ctx.agentConfigAddKey(input),
       },
     });
   }
@@ -755,9 +762,8 @@ export class SessionRuntime {
         coreMemoryPrefix,
         rulesBlock: this.loadedRules.block,
         selfConfigBlock: buildSelfConfigBlock({
-          startupCwd: this.ctx.startupCwd,
+          configPath: this.ctx.configPath,
           dataDirAbs: this.ctx.dataDirAbs,
-          webPort: resolveWebPort(config.web.port),
         }),
         webResultsBlock: webPreRetrieve.block,
         injectedMemoryBlock: [kbInjection.block, memoryInjection.injectedBlock]

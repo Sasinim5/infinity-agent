@@ -76,15 +76,23 @@ export function canonicalPathForCompare(path: string): string {
  * moment it is read — from there it can leak through any tool. Manage keys
  * via the keys REST API instead.
  */
-const SENSITIVE_PATH_PATTERNS: RegExp[] = [/\.infinity-agent\/auth\.json$/i];
+const SENSITIVE_PATH_PATTERNS: RegExp[] = [
+  /\.infinity-agent\/auth\.json$/i,
+  /[\\/]server-token$/i,
+];
 
 function assertNotSensitive(targetAbs: string): void {
-  const normalized = resolve(targetAbs).replace(/\\/g, "/");
-  for (const pattern of SENSITIVE_PATH_PATTERNS) {
-    if (pattern.test(normalized)) {
-      throw new Error(
-        "access to credential files (auth.json) is blocked — manage API keys via the keys REST API",
-      );
+  const candidates = [
+    resolve(targetAbs).replace(/\\/g, "/"),
+    realpathWithMissingTail(resolve(targetAbs)).replace(/\\/g, "/"),
+  ];
+  for (const normalized of candidates) {
+    for (const pattern of SENSITIVE_PATH_PATTERNS) {
+      if (pattern.test(normalized)) {
+        throw new Error(
+          "access to credential files (auth.json/server-token) is blocked — manage keys via APIs",
+        );
+      }
     }
   }
 }
