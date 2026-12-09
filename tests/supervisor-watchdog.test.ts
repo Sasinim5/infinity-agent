@@ -455,6 +455,96 @@ describe("B) no false kill", () => {
     );
     expect(planned.callActions.some((x) => x.action === "terminate")).toBe(false);
   });
+
+  test("no chain + silent task model past hard max is terminated", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        chainActive: false,
+        runningCalls: [
+          {
+            id: "task:22:model:7",
+            kind: "model",
+            elapsedSeconds: 31 * 60,
+            secondsSinceOutput: 31 * 60,
+            hasOutputStream: true,
+            outputTailLines: [],
+            cpuBusy: null,
+            ownTimeoutSeconds: null,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      null,
+    );
+    expect(planned.shouldRunCheck).toBe(true);
+    expect(planned.callActions.some((x) => x.id === "task:22:model:7" && x.action === "terminate")).toBe(true);
+    expect(planned.continuationMessage).toBeNull();
+  });
+
+  test("no chain + long streaming shell call is patrolled and waits", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        chainActive: false,
+        runningCalls: [
+          {
+            id: "task:8:tool:call-build",
+            kind: "tool",
+            toolName: "shell",
+            elapsedSeconds: 20 * 60,
+            secondsSinceOutput: 3,
+            hasOutputStream: true,
+            outputTailLines: ["building..."],
+            cpuBusy: true,
+            ownTimeoutSeconds: 3600,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      {
+        observations_for_main: ["long shell running"],
+        calls: [{ id: "task:8:tool:call-build", decision: "wait", reason: "still active" }],
+        next_check_seconds: 300,
+      },
+    );
+    expect(planned.shouldRunCheck).toBe(true);
+    expect(planned.callActions.find((x) => x.id === "task:8:tool:call-build")?.action).toBe("wait");
+    expect(planned.observationsForMain.length).toBe(0);
+    expect(planned.continuationMessage).toBeNull();
+  });
+
+  test("stopped chain + hung task call terminates call only and sends no continuation", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        chainActive: true,
+        chainStoppedUntilUser: true,
+        runningCalls: [
+          {
+            id: "task:11:tool:call-hung",
+            kind: "tool",
+            toolName: "shell",
+            elapsedSeconds: 15 * 60,
+            secondsSinceOutput: 15 * 60,
+            hasOutputStream: true,
+            outputTailLines: ["stalled"],
+            cpuBusy: false,
+            ownTimeoutSeconds: 3600,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      {
+        observations_for_main: ["hung call"],
+        calls: [{ id: "task:11:tool:call-hung", decision: "terminate", reason: "no output and idle cpu" }],
+        next_check_seconds: 300,
+      },
+    );
+    expect(planned.callActions.find((x) => x.id === "task:11:tool:call-hung")?.action).toBe("terminate");
+    expect(planned.observationsForMain.length).toBe(0);
+    expect(planned.continuationMessage).toBeNull();
+  });
 });
 
 describe("C) safe failure", () => {

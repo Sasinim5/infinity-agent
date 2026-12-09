@@ -217,6 +217,18 @@ function hasAttentionSignal(snapshot: SupervisorSnapshot, config: SupervisorPlan
   return false;
 }
 
+function hasPatrolSignal(snapshot: SupervisorSnapshot, config: SupervisorPlanConfig): boolean {
+  for (const call of snapshot.runningCalls) {
+    if (call.elapsedSeconds < config.patrolStartSeconds) {
+      continue;
+    }
+    if (call.nextPatrolAt == null || snapshot.nowMs / 1000 >= call.nextPatrolAt) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function railStopsContinuation(snapshot: SupervisorSnapshot): boolean {
   return (
     snapshot.hardStopRequested ||
@@ -316,29 +328,28 @@ export function planSupervisorAction(
   supervisorResult: SupervisorHealthOutput | null,
 ): SupervisorPlanResult {
   const hardTerminationsNow = hardCeilingTerminations(snapshot, config);
+  const recentCheck =
+    snapshot.lastCheckAtMs !== null &&
+    snapshot.nowMs - snapshot.lastCheckAtMs < config.debounceSeconds * 1000;
+  const coalesced = snapshot.checkRunning || recentCheck;
+  const canObserveMain = snapshot.chainActive && !snapshot.chainStoppedUntilUser;
+  const patrolSignal = hasPatrolSignal(snapshot, config);
+  const signal = canObserveMain ? hasAttentionSignal(snapshot, config) : patrolSignal;
+  const shouldRunCheck = hardTerminationsNow.length > 0 || (signal && !coalesced);
+  const shouldCallModel = shouldRunCheck && hardTerminationsNow.length === 0;
+  const useFallback =
+    shouldRunCheck &&
+    (!supervisorResult ||
+      !Array.isArray(supervisorResult.observations_for_main) ||
+      !Array.isArray(supervisorResult.calls));
   const elapsedMinutes = (snapshot.nowMs - snapshot.chainStartedAtMs) / 60000;
-  if (!snapshot.chainActive) {
-    return {
-      shouldRunCheck: false,
-      shouldCallModel: false,
-      fallbackUsed: false,
-      coalesced: false,
-      anomaly: hardTerminationsNow.length > 0,
-      statusHint: hardTerminationsNow.length > 0 ? "attention" : "ok",
-      observationsForMain: [],
-      continuationMessage: null,
-      steerMessage: null,
-      continuationOrigin: null,
-      callActions: hardTerminationsNow,
-      rejectedTerminations: [],
-      nextCheckSeconds: null,
-      stopChain: false,
-    };
-  }
 
   const timeCapReached =
-    config.autoContinueMaxMinutes > 0 && elapsedMinutes >= config.autoContinueMaxMinutes;
+    snapshot.chainActive &&
+    config.autoContinueMaxMinutes > 0 &&
+    elapsedMinutes >= config.autoContinueMaxMinutes;
   const hardMaxReached =
+    snapshot.chainActive &&
     config.autoContinueHardMaxTurns > 0 &&
     snapshot.continuationTurns >= config.autoContinueHardMaxTurns;
   if (timeCapReached || hardMaxReached) {
@@ -346,7 +357,7 @@ export function planSupervisorAction(
       shouldRunCheck: false,
       shouldCallModel: false,
       fallbackUsed: false,
-      coalesced: false,
+      coalesced,
       anomaly: hardTerminationsNow.length > 0,
       statusHint: hardTerminationsNow.length > 0 ? "attention" : "ok",
       observationsForMain: [],
@@ -360,20 +371,7 @@ export function planSupervisorAction(
     };
   }
 
-  const signal = hasAttentionSignal(snapshot, config);
-  const recentCheck =
-    snapshot.lastCheckAtMs !== null &&
-    snapshot.nowMs - snapshot.lastCheckAtMs < config.debounceSeconds * 1000;
-  const coalesced = snapshot.checkRunning || recentCheck;
-  const shouldRunCheck = hardTerminationsNow.length > 0 || (signal && !coalesced);
-  const shouldCallModel = shouldRunCheck && hardTerminationsNow.length === 0;
-
   const fallbackObservations = composeFallbackObservations(snapshot, config);
-  const useFallback =
-    shouldRunCheck &&
-    (!supervisorResult ||
-      !Array.isArray(supervisorResult.observations_for_main) ||
-      !Array.isArray(supervisorResult.calls));
 
   const modelObservations = shouldRunCheck && !useFallback
     ? supervisorResult!.observations_for_main
@@ -396,6 +394,9 @@ export function planSupervisorAction(
     snapshot.repeatedFailureSignals.length === 0 &&
     snapshot.taskAnomalySignals.length === 0;
   if (patrolOnlySignal) {
+    observationsForMain.splice(0, observationsForMain.length);
+  }
+  if (!canObserveMain) {
     observationsForMain.splice(0, observationsForMain.length);
   }
 
@@ -452,6 +453,7 @@ export function planSupervisorAction(
         : null;
 
   const canContinue =
+    canObserveMain &&
     !snapshot.turnRunning &&
     snapshot.hasOpenNonBlockedTodos &&
     observationsForMain.length > 0 &&
@@ -460,6 +462,7 @@ export function planSupervisorAction(
     ? `[Supervisor] Observations: ${observationsForMain.join(" | ")}`
     : null;
   const steerMessage =
+    canObserveMain &&
     snapshot.turnRunning &&
     snapshot.repeatedFailureSignals.length > 0 &&
     !railStopsSteer(snapshot)
