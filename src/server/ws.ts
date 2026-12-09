@@ -866,14 +866,14 @@ async function runSupervisorHealthCheck(input: {
       typeof updated.startedAtMs === "number"
         ? Math.max(0, Math.floor((nowMs - updated.startedAtMs) / 1000))
         : updated.elapsedSeconds;
-    const secondsSinceOutput =
-      typeof updated.lastOutputAtMs === "number"
-        ? Math.max(0, Math.floor((nowMs - updated.lastOutputAtMs) / 1000))
-        : updated.secondsSinceOutput;
+    const secondsSinceOutput = typeof updated.lastOutputAtMs === "number"
+      ? Math.max(0, Math.floor((nowMs - updated.lastOutputAtMs) / 1000))
+      : updated.secondsSinceOutput ?? elapsedSeconds;
     return {
       ...updated,
       elapsedSeconds,
       secondsSinceOutput,
+      nextPatrolAt: supervisorNextCheckAt.get(key) ?? updated.nextPatrolAt ?? null,
     };
   });
   const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
@@ -963,7 +963,7 @@ async function runSupervisorHealthCheck(input: {
         `  args=${call.argsSummary ?? "(n/a)"}`,
         `  elapsedSeconds=${call.elapsedSeconds}`,
         `  ownTimeoutSeconds=${call.ownTimeoutSeconds ?? "(none)"}`,
-        `  secondsSinceOutput=${call.secondsSinceOutput ?? "(unknown)"}`,
+        `  secondsSinceOutput=${call.secondsSinceOutput ?? call.elapsedSeconds} (${call.secondsSinceOutput == null ? "no output since start" : "since last output"})`,
         `  cpu=${cpuText}`,
         `  outputTail:\n${outputTail || "(empty)"}`,
       ].join("\n");
@@ -1073,27 +1073,24 @@ async function runSupervisorHealthCheck(input: {
         .map((todo, idx) => `${idx + 1}. [${todo.status}] ${todo.content}`)
         .join(" | ")}` +
       (carry ? `\n\n${carry}` : "");
-    if (turnRunning) {
-      if (input.repeatedFailureSignals.length > 0) {
-        const runtime = ctx.runtimes.get(session.id);
-        runtime?.queueSteer(topic.id, pinnedTail, "system");
-      }
-    } else {
-      scheduleAutoContinue({
-        ctx,
-        hub,
-        approvals,
-        session,
-        topic,
-        chain,
-        open,
-        progress,
-        text: pinnedTail,
-      });
-      if (carry) {
-        pendingProgressSummaries.delete(key);
-      }
+    scheduleAutoContinue({
+      ctx,
+      hub,
+      approvals,
+      session,
+      topic,
+      chain,
+      open,
+      progress,
+      text: pinnedTail,
+    });
+    if (carry) {
+      pendingProgressSummaries.delete(key);
     }
+  }
+  if (plan.steerMessage && turnRunning) {
+    const runtime = ctx.runtimes.get(session.id);
+    runtime?.queueSteer(topic.id, plan.steerMessage, "system");
   }
 }
 
@@ -1657,7 +1654,7 @@ export function startSupervisorWatchdog(
           if (elapsedSeconds < ctx.config.watchdog.patrolStartSeconds) {
             return false;
           }
-          const nextAt = call.nextPatrolAt ?? supervisorNextCheckAt.get(key) ?? null;
+          const nextAt = supervisorNextCheckAt.get(key) ?? call.nextPatrolAt ?? null;
           return nextAt === null || Math.floor(Date.now() / 1000) >= nextAt;
         });
         if (!idleCandidate && !hasPatrolCandidate) {
