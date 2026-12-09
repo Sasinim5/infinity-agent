@@ -64,6 +64,9 @@ export interface SupervisorPlanConfig {
   autoContinueHardMaxTurns: number;
   modelHardMaxMinutes: number;
   modelSuspectSeconds: number;
+  /** Seconds without output before a tool call is suspect (evidence gate for
+      terminate). Optional for backward compatibility; falls back to 600. */
+  toolSuspectSeconds?: number;
 }
 
 export interface SupervisorPlanResult {
@@ -276,7 +279,7 @@ function validateModelCallAction(
   }
   if (call.kind === "tool") {
     const allowTerminate =
-      (effectiveSecondsSinceOutput(call) >= 600 || call.hasOutputStream === false) &&
+      (effectiveSecondsSinceOutput(call) >= (config.toolSuspectSeconds ?? 600) || call.hasOutputStream === false) &&
       call.cpuBusy !== true;
     if (!allowTerminate) {
       return {

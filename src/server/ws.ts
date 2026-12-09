@@ -1040,6 +1040,7 @@ async function runSupervisorHealthCheck(input: {
     autoContinueHardMaxTurns: ctx.config.agent.autoContinueHardMaxTurns,
     modelHardMaxMinutes: ctx.config.watchdog.modelHardMaxMinutes,
     modelSuspectSeconds: ctx.config.watchdog.modelSuspectSeconds,
+    toolSuspectSeconds: ctx.config.watchdog.toolSuspectSeconds,
   };
 
   const prePlan = planSupervisorAction(snapshot, cfg, null);
@@ -1370,7 +1371,7 @@ async function runTurn(
         callId: info.callId,
         tool: info.name,
         args: redactUnknown(args),
-        badge: runtime.toolRegistry.approvalBadge(info.name, args),
+        badge: info.badge ?? runtime.toolRegistry.approvalBadge(info.name, args),
         startedAt: Date.now(),
       });
     },

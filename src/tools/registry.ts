@@ -574,12 +574,17 @@ export class ToolRegistry {
 
   setTurnContext(context: ToolTurnContext | null): void {
     this.turnContext = context;
+    // Per-turn state must not leak across turns (REVIEW IA-R4-01): a stale
+    // snapshotPaths entry would skip the next turn's snapshot for the same
+    // file (breaking that turn's Undo), and a stale externalToolObserved
+    // would inherit into the next turn's memory_save gating. Reset at every
+    // turn boundary (start with a context, end with null).
+    this.externalToolObserved = false;
+    this.snapshotPaths = new Set<string>();
   }
 
   getTurnContext(): Readonly<ToolTurnContext> | null {
     return this.turnContext;
-    this.externalToolObserved = false;
-    this.snapshotPaths = new Set<string>();
   }
 
   setCwd(cwd: string): void {

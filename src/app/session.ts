@@ -101,6 +101,9 @@ export interface ToolCallStartInfo {
   callId: string;
   name: string;
   argumentsText: string;
+  /** Approval badge computed by the EXECUTING turn's registry (parallel turns
+      have their own registries — the session-shared one may disagree). */
+  badge?: "auto" | "always" | "once";
 }
 
 export function createKbServiceForCwd(input: {
@@ -844,7 +847,12 @@ export class SessionRuntime {
           routeEvent = { action: "switch", title: nextTopic.title, topicId: nextTopic.id };
         }
       }
-      state.pendingForcedNewTitle = null;
+      // REVIEW IA-R4-06: only a non-parallel turn may consume the session-level
+      // forced-new-topic title; a parallel topic turn must not clear state that
+      // belongs to the next normal message.
+      if (!parallel) {
+        state.pendingForcedNewTitle = null;
+      }
 
       if (!topic) {
         timingStatus = "error";
@@ -1141,7 +1149,16 @@ export class SessionRuntime {
             events.onToolTrace(text);
           },
           onToolStart: (info) => {
-            events.onToolStart?.(info);
+            // REVIEW IA-R4-07: the badge must come from the registry that is
+            // actually executing this turn (parallel turns own registries).
+            let badge: "auto" | "always" | "once" | undefined;
+            try {
+              const parsed = JSON.parse(info.argumentsText || "{}") as Record<string, unknown>;
+              badge = registry.approvalBadge(info.name, parsed);
+            } catch {
+              badge = undefined;
+            }
+            events.onToolStart?.({ ...info, badge });
           },
           onModelRequestStart: ({ step }) => {
             timingSteps = Math.max(timingSteps, step);
