@@ -73,6 +73,7 @@ export interface SupervisorPlanResult {
   coalesced: boolean;
   observationsForMain: string[];
   continuationMessage: string | null;
+  steerMessage: string | null;
   continuationOrigin: SupervisorOrigin | null;
   callActions: Array<{
     id: string;
@@ -194,6 +195,21 @@ function railStopsContinuation(snapshot: SupervisorSnapshot): boolean {
   );
 }
 
+function railStopsSteer(snapshot: SupervisorSnapshot): boolean {
+  return (
+    snapshot.hardStopRequested ||
+    snapshot.queuedCancelRequested ||
+    snapshot.userOriginMessageArrived ||
+    snapshot.chainStoppedUntilUser ||
+    snapshot.hasPendingApproval ||
+    snapshot.hasQueuedUserMessage
+  );
+}
+
+function effectiveSecondsSinceOutput(call: RunningCallSnapshot): number {
+  return call.secondsSinceOutput ?? call.elapsedSeconds;
+}
+
 function validateModelCallAction(
   call: RunningCallSnapshot,
   decision: "wait" | "terminate",
@@ -214,7 +230,7 @@ function validateModelCallAction(
   }
   if (call.kind === "tool") {
     const allowTerminate =
-      ((call.secondsSinceOutput ?? 0) >= 600 || call.hasOutputStream === false) &&
+      (effectiveSecondsSinceOutput(call) >= 600 || call.hasOutputStream === false) &&
       call.cpuBusy !== true;
     if (!allowTerminate) {
       return {
@@ -237,7 +253,7 @@ function validateModelCallAction(
       },
     };
   }
-  const allowTerminate = (call.secondsSinceOutput ?? 0) >= config.modelSuspectSeconds;
+  const allowTerminate = effectiveSecondsSinceOutput(call) >= config.modelSuspectSeconds;
   if (!allowTerminate) {
     return {
       accepted: {
@@ -265,6 +281,7 @@ export function planSupervisorAction(
   config: SupervisorPlanConfig,
   supervisorResult: SupervisorHealthOutput | null,
 ): SupervisorPlanResult {
+  const hardTerminationsNow = hardCeilingTerminations(snapshot, config);
   const elapsedMinutes = (snapshot.nowMs - snapshot.chainStartedAtMs) / 60000;
   if (!snapshot.chainActive) {
     return {
@@ -274,8 +291,9 @@ export function planSupervisorAction(
       coalesced: false,
       observationsForMain: [],
       continuationMessage: null,
+      steerMessage: null,
       continuationOrigin: null,
-      callActions: [],
+      callActions: hardTerminationsNow,
       rejectedTerminations: [],
       nextCheckSeconds: null,
       stopChain: false,
@@ -295,8 +313,9 @@ export function planSupervisorAction(
       coalesced: false,
       observationsForMain: [],
       continuationMessage: null,
+      steerMessage: null,
       continuationOrigin: null,
-      callActions: [],
+      callActions: hardTerminationsNow,
       rejectedTerminations: [],
       nextCheckSeconds: null,
       stopChain: true,
@@ -304,7 +323,6 @@ export function planSupervisorAction(
   }
 
   const signal = hasAttentionSignal(snapshot, config);
-  const hardTerminationsNow = hardCeilingTerminations(snapshot, config);
   const recentCheck =
     snapshot.lastCheckAtMs !== null &&
     snapshot.nowMs - snapshot.lastCheckAtMs < config.debounceSeconds * 1000;
@@ -382,9 +400,15 @@ export function planSupervisorAction(
     shouldRunCheck &&
     useFallback &&
     snapshot.runningCalls.some((call) => call.elapsedSeconds >= config.patrolStartSeconds);
+  const shouldScheduleModelPatrolDefault =
+    shouldRunCheck &&
+    !useFallback &&
+    snapshot.runningCalls.some((call) => call.elapsedSeconds >= config.patrolStartSeconds) &&
+    clampRecheckSeconds(supervisorResult!.next_check_seconds) === null;
   const nextCheckSeconds =
     shouldRunCheck && !useFallback
-      ? clampRecheckSeconds(supervisorResult!.next_check_seconds)
+      ? clampRecheckSeconds(supervisorResult!.next_check_seconds) ??
+        (shouldScheduleModelPatrolDefault ? config.patrolStartSeconds : null)
       : shouldScheduleFallbackPatrol
         ? config.patrolStartSeconds
         : null;
@@ -397,6 +421,12 @@ export function planSupervisorAction(
   const continuationMessage = canContinue
     ? `[Supervisor] Observations: ${observationsForMain.join(" | ")}`
     : null;
+  const steerMessage =
+    snapshot.turnRunning &&
+    snapshot.repeatedFailureSignals.length > 0 &&
+    !railStopsSteer(snapshot)
+      ? `[Supervisor] Observations: ${[...new Set(snapshot.repeatedFailureSignals)].join(" | ")}`
+      : null;
 
   return {
     shouldRunCheck,
@@ -405,6 +435,7 @@ export function planSupervisorAction(
     coalesced,
     observationsForMain,
     continuationMessage,
+    steerMessage,
     continuationOrigin: continuationMessage ? "system" : null,
     callActions,
     rejectedTerminations,

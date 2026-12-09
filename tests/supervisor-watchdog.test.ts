@@ -53,6 +53,23 @@ function baseSnapshot(overrides: Partial<SupervisorSnapshot> = {}): SupervisorSn
 }
 
 describe("A) no miss", () => {
+  test("mid-turn repeated failures emit steerMessage (not continuation)", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        turnRunning: true,
+        repeatedFailureSignals: ["tool shell repeated failure on same arguments (3x)"],
+      }),
+      cfg,
+      {
+        observations_for_main: [],
+        calls: [],
+        next_check_seconds: null,
+      },
+    );
+    expect(planned.steerMessage).toContain("repeated failure");
+    expect(planned.continuationMessage).toBeNull();
+  });
+
   test("turn-ended open todos always produce deterministic observation and continuation", () => {
     const planned = planSupervisorAction(baseSnapshot({ turnJustEnded: true }), cfg, {
       observations_for_main: [],
@@ -86,6 +103,53 @@ describe("A) no miss", () => {
         },
       ],
     });
+
+    test("model path defaults next patrol when next_check_seconds is null", () => {
+      const snapshot = baseSnapshot({
+        runningCalls: [
+          {
+            id: "tool:4",
+            kind: "tool",
+            elapsedSeconds: 700,
+            secondsSinceOutput: 20,
+            hasOutputStream: true,
+            outputTailLines: ["compiling"],
+            cpuBusy: true,
+            ownTimeoutSeconds: 1800,
+            nextPatrolAt: null,
+          },
+        ],
+      });
+      const planned = planSupervisorAction(snapshot, cfg, {
+        observations_for_main: [],
+        calls: [{ id: "tool:4", decision: "wait", reason: "still active" }],
+        next_check_seconds: null,
+      });
+      expect(planned.nextCheckSeconds).toBe(cfg.patrolStartSeconds);
+    });
+
+    test("patrol check is deferred until nextPatrolAt", () => {
+      const planned = planSupervisorAction(
+        baseSnapshot({
+          runningCalls: [
+            {
+              id: "tool:future",
+              kind: "tool",
+              elapsedSeconds: 700,
+              secondsSinceOutput: 10,
+              hasOutputStream: true,
+              outputTailLines: ["busy"],
+              cpuBusy: true,
+              ownTimeoutSeconds: 1800,
+              nextPatrolAt: Math.floor(1_000_000 / 1000) + 600,
+            },
+          ],
+        }),
+        cfg,
+        null,
+      );
+      expect(planned.shouldRunCheck).toBe(false);
+    });
     const model: SupervisorHealthOutput = {
       observations_for_main: [],
       calls: [{ id: "tool:1", decision: "wait", reason: "still busy" }],
@@ -105,6 +169,30 @@ describe("A) no miss", () => {
 });
 
 describe("B) no false kill", () => {
+  test("null secondsSinceOutput is treated as elapsedSeconds in evidence gate", () => {
+    const snapshot = baseSnapshot({
+      runningCalls: [
+        {
+          id: "tool:elapsed",
+          kind: "tool",
+          elapsedSeconds: 601,
+          secondsSinceOutput: null,
+          hasOutputStream: true,
+          outputTailLines: [],
+          cpuBusy: false,
+          ownTimeoutSeconds: 1800,
+          nextPatrolAt: null,
+        },
+      ],
+    });
+    const planned = planSupervisorAction(snapshot, cfg, {
+      observations_for_main: [],
+      calls: [{ id: "tool:elapsed", decision: "terminate", reason: "no output" }],
+      next_check_seconds: 300,
+    });
+    expect(planned.callActions.find((x) => x.id === "tool:elapsed")?.action).toBe("terminate");
+  });
+
   test("model terminate on tool is rejected without evidence", () => {
     const snapshot = baseSnapshot({
       runningCalls: [
@@ -255,7 +343,39 @@ describe("C) safe failure", () => {
       null,
     );
     expect(cappedByTime.stopChain).toBe(true);
+    expect(cappedByTime.callActions.filter((x) => x.action === "terminate").length).toBe(0);
     const cappedByTurns = planSupervisorAction(baseSnapshot({ continuationTurns: 100 }), cfg, null);
     expect(cappedByTurns.stopChain).toBe(true);
+  });
+
+  test("hard ceilings still apply when chain is inactive or stopped", () => {
+    const runningCall = {
+      id: "model:hard",
+      kind: "model" as const,
+      elapsedSeconds: 31 * 60,
+      secondsSinceOutput: 50,
+      hasOutputStream: true,
+      outputTailLines: [],
+      cpuBusy: null,
+      ownTimeoutSeconds: null,
+      nextPatrolAt: null,
+    };
+    const inactive = planSupervisorAction(
+      baseSnapshot({ chainActive: false, runningCalls: [runningCall] }),
+      cfg,
+      null,
+    );
+    expect(inactive.callActions.some((x) => x.id === "model:hard" && x.action === "terminate")).toBe(true);
+
+    const capped = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [runningCall],
+        chainStartedAtMs: 1_000_000 - 361 * 60_000,
+      }),
+      cfg,
+      null,
+    );
+    expect(capped.stopChain).toBe(true);
+    expect(capped.callActions.some((x) => x.id === "model:hard" && x.action === "terminate")).toBe(true);
   });
 });
