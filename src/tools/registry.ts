@@ -1344,7 +1344,8 @@ export class ToolRegistry {
         ].join("\n");
       },
     });
-    if (this.agentConfig) {
+    const agentConfig = this.agentConfig;
+    if (agentConfig) {
       this.register({
         schema: agentConfigSchema(),
         requiresPermission: false,
@@ -1363,7 +1364,7 @@ export class ToolRegistry {
             ) {
               throw new Error('section must be one of "mcp"|"search"|"router"|"keys"');
             }
-            return JSON.stringify(this.agentConfig.get(section), null, 2);
+            return JSON.stringify(agentConfig.get(section), null, 2);
           }
           const approvalArgs = sanitizeAgentConfigApprovalArgs(args);
           await this.ensureMutationApproved(
@@ -1377,11 +1378,11 @@ export class ToolRegistry {
             if (!servers) {
               throw new Error("servers array is required");
             }
-            return JSON.stringify(await this.agentConfig.setMcpServers(servers), null, 2);
+            return JSON.stringify(await agentConfig.setMcpServers(servers), null, 2);
           }
           if (action === "set_search") {
             return JSON.stringify(
-              await this.agentConfig.setSearch({
+              await agentConfig.setSearch({
                 proxyURL:
                   typeof args.proxyURL === "string" ? args.proxyURL : args.proxyURL === null ? null : undefined,
                 proxyAutoDetect:
@@ -1396,7 +1397,7 @@ export class ToolRegistry {
             if (mode !== "off" && mode !== "auto") {
               throw new Error('mode must be "off" or "auto"');
             }
-            return JSON.stringify(await this.agentConfig.setRouter(mode), null, 2);
+            return JSON.stringify(await agentConfig.setRouter(mode), null, 2);
           }
           if (action === "add_key") {
             const providerId = this.readString(args, "providerId");
@@ -1405,7 +1406,7 @@ export class ToolRegistry {
               throw new Error("providerId and key are required");
             }
             return JSON.stringify(
-              await this.agentConfig.addKey({
+              await agentConfig.addKey({
                 providerId,
                 key,
                 label: this.readString(args, "label"),
@@ -1798,6 +1799,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
             last_active_at: "",
             status: "active",
             working_state: null,
+            history_window_start_message_id: null,
           },
           userMessage: query,
           limit,

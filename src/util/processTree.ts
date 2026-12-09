@@ -88,7 +88,7 @@ function collectWindowsKillRoots(
     while (!seen.has(cursor)) {
       seen.add(cursor);
       const parent = parentOf.get(cursor);
-      if (!Number.isInteger(parent) || parent === 0) {
+      if (typeof parent !== "number" || !Number.isInteger(parent) || parent === 0) {
         break;
       }
       if (parent === pid) {

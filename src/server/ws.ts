@@ -479,6 +479,80 @@ function summarizeArgsForDisplay(argumentsText: string, maxLen = 220): string {
   return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
 }
 
+function todoStatusFingerprint(
+  todos: Array<{ content: string; status: string; blocker?: string }>,
+): string {
+  return todos
+    .map((todo) =>
+      `${todo.content}\u0001${todo.status}\u0001${typeof todo.blocker === "string" ? todo.blocker : ""}`,
+    )
+    .join("\u0002");
+}
+
+function extractWrittenPathsFromToolArgs(toolName: string, argumentsText: string): string[] {
+  const tool = toolName.toLowerCase();
+  const writeLike = new Set(["write", "patch", "edit", "mv", "cp", "mkdir", "todo_write", "file_write"]);
+  if (!writeLike.has(tool)) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(argumentsText) as Record<string, unknown>;
+    const out: string[] = [];
+    const visit = (value: unknown, keyHint?: string) => {
+      if (typeof value === "string") {
+        const key = (keyHint ?? "").toLowerCase();
+        if (key.includes("path") || key.includes("file") || key === "target" || key === "dest") {
+          out.push(value);
+        }
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          visit(item, keyHint);
+        }
+        return;
+      }
+      if (value && typeof value === "object") {
+        for (const [k, child] of Object.entries(value as Record<string, unknown>)) {
+          visit(child, k);
+        }
+      }
+    };
+    visit(parsed);
+    return [...new Set(out)].slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+function summarizeTurnProgress(
+  ctx: AppContext,
+  topicId: string,
+  userMessageId: number | null,
+): string | null {
+  if (typeof userMessageId !== "number") {
+    return null;
+  }
+  const events = ctx.store.getToolEventsForTurn(topicId, userMessageId);
+  if (events.length === 0) {
+    return null;
+  }
+  const lines: string[] = [];
+  const written = new Set<string>();
+  for (const event of events.slice(0, 20)) {
+    const args = summarizeArgsForDisplay(event.arguments, 120);
+    lines.push(
+      `${event.tool_name}(${args}) => ${event.is_error ? "fail" : "ok"}`,
+    );
+    for (const path of extractWrittenPathsFromToolArgs(event.tool_name, event.arguments)) {
+      written.add(path);
+    }
+  }
+  const files = [...written].slice(0, 12);
+  const filePart = files.length > 0 ? ` Files touched: ${files.join(", ")}.` : "";
+  return `Tool progress: ${lines.join(" | ")}.${filePart}`;
+}
+
 function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | null {
   let parsed: unknown = null;
   try {
@@ -487,79 +561,6 @@ function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | nul
     return null;
   }
 
-  function extractWrittenPathsFromToolArgs(toolName: string, argumentsText: string): string[] {
-    const tool = toolName.toLowerCase();
-    const writeLike = new Set(["write", "patch", "edit", "mv", "cp", "mkdir", "todo_write", "file_write"]);
-    if (!writeLike.has(tool)) {
-      return [];
-    }
-    try {
-      const parsed = JSON.parse(argumentsText) as Record<string, unknown>;
-      const out: string[] = [];
-      const visit = (value: unknown, keyHint?: string) => {
-        if (typeof value === "string") {
-          const key = (keyHint ?? "").toLowerCase();
-          if (key.includes("path") || key.includes("file") || key === "target" || key === "dest") {
-            out.push(value);
-          }
-          return;
-        }
-        if (Array.isArray(value)) {
-          for (const item of value) {
-            visit(item, keyHint);
-          }
-          return;
-        }
-        if (value && typeof value === "object") {
-          for (const [k, child] of Object.entries(value as Record<string, unknown>)) {
-            visit(child, k);
-          }
-        }
-      };
-      visit(parsed);
-      return [...new Set(out)].slice(0, 10);
-    } catch {
-      return [];
-    }
-  }
-
-  function summarizeTurnProgress(
-    ctx: AppContext,
-    topicId: string,
-    userMessageId: number | null,
-  ): string | null {
-    if (typeof userMessageId !== "number") {
-      return null;
-    }
-
-    function todoStatusFingerprint(
-      todos: Array<{ content: string; status: string; blocker?: string }>,
-    ): string {
-      return todos
-        .map((todo) =>
-          `${todo.content}\u0001${todo.status}\u0001${typeof todo.blocker === "string" ? todo.blocker : ""}`,
-        )
-        .join("\u0002");
-    }
-    const events = ctx.store.getToolEventsForTurn(topicId, userMessageId);
-    if (events.length === 0) {
-      return null;
-    }
-    const lines: string[] = [];
-    const written = new Set<string>();
-    for (const event of events.slice(0, 20)) {
-      const args = summarizeArgsForDisplay(event.arguments, 120);
-      lines.push(
-        `${event.tool_name}(${args}) => ${event.is_error ? "fail" : "ok"}`,
-      );
-      for (const path of extractWrittenPathsFromToolArgs(event.tool_name, event.arguments)) {
-        written.add(path);
-      }
-    }
-    const files = [...written].slice(0, 12);
-    const filePart = files.length > 0 ? ` Files touched: ${files.join(", ")}.` : "";
-    return `Tool progress: ${lines.join(" | ")}.${filePart}`;
-  }
   if (!parsed || typeof parsed !== "object") {
     return null;
   }

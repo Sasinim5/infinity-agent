@@ -104,53 +104,6 @@ describe("A) no miss", () => {
         },
       ],
     });
-
-    test("model path defaults next patrol when next_check_seconds is null", () => {
-      const snapshot = baseSnapshot({
-        runningCalls: [
-          {
-            id: "tool:4",
-            kind: "tool",
-            elapsedSeconds: 700,
-            secondsSinceOutput: 20,
-            hasOutputStream: true,
-            outputTailLines: ["compiling"],
-            cpuBusy: true,
-            ownTimeoutSeconds: 1800,
-            nextPatrolAt: null,
-          },
-        ],
-      });
-      const planned = planSupervisorAction(snapshot, cfg, {
-        observations_for_main: [],
-        calls: [{ id: "tool:4", decision: "wait", reason: "still active" }],
-        next_check_seconds: null,
-      });
-      expect(planned.nextCheckSeconds).toBe(cfg.patrolStartSeconds);
-    });
-
-    test("patrol check is deferred until nextPatrolAt", () => {
-      const planned = planSupervisorAction(
-        baseSnapshot({
-          runningCalls: [
-            {
-              id: "tool:future",
-              kind: "tool",
-              elapsedSeconds: 700,
-              secondsSinceOutput: 10,
-              hasOutputStream: true,
-              outputTailLines: ["busy"],
-              cpuBusy: true,
-              ownTimeoutSeconds: 1800,
-              nextPatrolAt: Math.floor(1_000_000 / 1000) + 600,
-            },
-          ],
-        }),
-        cfg,
-        null,
-      );
-      expect(planned.shouldRunCheck).toBe(false);
-    });
     const model: SupervisorHealthOutput = {
       observations_for_main: [],
       calls: [{ id: "tool:1", decision: "wait", reason: "still busy" }],
@@ -160,6 +113,53 @@ describe("A) no miss", () => {
     expect(planned.shouldRunCheck).toBe(true);
     expect(planned.nextCheckSeconds).toBe(420);
     expect(planned.callActions.find((x) => x.id === "tool:1")?.action).toBe("wait");
+  });
+
+  test("model path defaults next patrol when next_check_seconds is null", () => {
+    const snapshot = baseSnapshot({
+      runningCalls: [
+        {
+          id: "tool:4",
+          kind: "tool",
+          elapsedSeconds: 700,
+          secondsSinceOutput: 20,
+          hasOutputStream: true,
+          outputTailLines: ["compiling"],
+          cpuBusy: true,
+          ownTimeoutSeconds: 1800,
+          nextPatrolAt: null,
+        },
+      ],
+    });
+    const planned = planSupervisorAction(snapshot, cfg, {
+      observations_for_main: [],
+      calls: [{ id: "tool:4", decision: "wait", reason: "still active" }],
+      next_check_seconds: null,
+    });
+    expect(planned.nextCheckSeconds).toBe(cfg.patrolStartSeconds);
+  });
+
+  test("patrol check is deferred until nextPatrolAt", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [
+          {
+            id: "tool:future",
+            kind: "tool",
+            elapsedSeconds: 700,
+            secondsSinceOutput: 10,
+            hasOutputStream: true,
+            outputTailLines: ["busy"],
+            cpuBusy: true,
+            ownTimeoutSeconds: 1800,
+            nextPatrolAt: Math.floor(1_000_000 / 1000) + 600,
+          },
+        ],
+      }),
+      cfg,
+      null,
+    );
+    expect(planned.shouldRunCheck).toBe(false);
   });
 
   test("supervisor parse failure falls back and still continues", () => {

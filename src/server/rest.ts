@@ -370,7 +370,7 @@ export async function handleRest(
               latestObservation: latestSupervisorOneLine(ctx, topic.id),
             };
           })
-          .filter((item): item is { topicId: string; topicTitle: string; status: ChainUiStatus; latestObservation: string | null } => !!item);
+          .filter((item): item is NonNullable<typeof item> => item !== null);
         const rank = (v: ChainUiStatus): number =>
           v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
         const mostSevere = topics.reduce<ChainUiStatus>(
