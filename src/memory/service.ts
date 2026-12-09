@@ -353,15 +353,15 @@ export class MemoryService {
     } else {
       this.failureOpenByToolTarget.delete(toolTarget);
     }
+  }
 
-    private purgeFailureIdFromToolTargets(factId: number): void {
-      for (const [key, list] of this.failureOpenByToolTarget.entries()) {
-        const next = list.filter((id) => id !== factId);
-        if (next.length > 0) {
-          this.failureOpenByToolTarget.set(key, next);
-        } else {
-          this.failureOpenByToolTarget.delete(key);
-        }
+  private purgeFailureIdFromToolTargets(factId: number): void {
+    for (const [key, list] of this.failureOpenByToolTarget.entries()) {
+      const next = list.filter((id) => id !== factId);
+      if (next.length > 0) {
+        this.failureOpenByToolTarget.set(key, next);
+      } else {
+        this.failureOpenByToolTarget.delete(key);
       }
     }
   }
@@ -953,6 +953,7 @@ export class MemoryService {
          WHERE topic_id = ?1
            AND status = 'proposed'
            AND valid_to IS NULL
+           AND COALESCE(evidence, '') NOT LIKE 'failure-observation:%'
            AND created_at >= ?2
          ORDER BY id ASC`,
       )
