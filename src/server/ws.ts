@@ -12,6 +12,7 @@ import {
   type TodoProgressSnapshot,
 } from "./autoContinue";
 import {
+  collectUnsteeredFailureSignals,
   planSupervisorAction,
   type RunningCallSnapshot,
   type SupervisorHealthOutput,
@@ -268,6 +269,7 @@ const supervisorLongCalls = new Map<string, Map<string, RunningCallSnapshot>>();
 const chainLastActivityAt = new Map<string, number>();
 const supervisorCpuSamples = new Map<string, { sampledAtMs: number; totalCpuMs: number }>();
 const pendingProgressSummaries = new Map<string, string>();
+const steeredFailureSignalsByTurn = new Map<string, Set<string>>();
 
 function chainKey(sessionId: string, topicId: string): string {
   return `${sessionId}:${topicId}`;
@@ -1089,8 +1091,22 @@ async function runSupervisorHealthCheck(input: {
     }
   }
   if (plan.steerMessage && turnRunning) {
+    const activeTurn = activeTurns.get(lockKey(session.id, topic.id));
     const runtime = ctx.runtimes.get(session.id);
-    runtime?.queueSteer(topic.id, plan.steerMessage, "system");
+    if (activeTurn && runtime) {
+      const freshSignals = collectUnsteeredFailureSignals(
+        activeTurn.turnId,
+        input.repeatedFailureSignals,
+        steeredFailureSignalsByTurn,
+      );
+      if (freshSignals.length > 0) {
+        runtime.queueSteer(
+          topic.id,
+          `[Supervisor] Observations: ${freshSignals.join(" | ")}`,
+          "system",
+        );
+      }
+    }
   }
 }
 
@@ -1395,6 +1411,7 @@ async function runTurn(
     for (const [key, turn] of activeTurns) {
       if (turn.turnId === turnId) {
         activeTurns.delete(key);
+        steeredFailureSignalsByTurn.delete(turnId);
         break;
       }
     }

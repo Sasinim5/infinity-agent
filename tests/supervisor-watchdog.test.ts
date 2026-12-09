@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  collectUnsteeredFailureSignals,
   planSupervisorAction,
   type SupervisorHealthOutput,
   type SupervisorPlanConfig,
@@ -293,6 +294,40 @@ describe("B) no false kill", () => {
 });
 
 describe("C) safe failure", () => {
+  test("steer dedupe is per turn and resets on new turn", () => {
+    const steered = new Map<string, Set<string>>();
+    const first = collectUnsteeredFailureSignals(
+      "turn-1",
+      ["tool shell repeated failure on same arguments (3x)"],
+      steered,
+    );
+    expect(first).toEqual(["tool shell repeated failure on same arguments (3x)"]);
+
+    const second = collectUnsteeredFailureSignals(
+      "turn-1",
+      ["tool shell repeated failure on same arguments (3x)"],
+      steered,
+    );
+    expect(second).toEqual([]);
+
+    const third = collectUnsteeredFailureSignals(
+      "turn-1",
+      [
+        "tool shell repeated failure on same arguments (3x)",
+        "tool grep repeated failure on same arguments (3x)",
+      ],
+      steered,
+    );
+    expect(third).toEqual(["tool grep repeated failure on same arguments (3x)"]);
+
+    const nextTurn = collectUnsteeredFailureSignals(
+      "turn-2",
+      ["tool shell repeated failure on same arguments (3x)"],
+      steered,
+    );
+    expect(nextTurn).toEqual(["tool shell repeated failure on same arguments (3x)"]);
+  });
+
   test("rails block continuation", () => {
     const variants: Array<Partial<SupervisorSnapshot>> = [
       { hardStopRequested: true },
