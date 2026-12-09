@@ -48,6 +48,29 @@ export interface AgentRuntimeConfig {
   /** Per-tool consecutive-failure streak breaker (per turn): warn at N, block at M. */
   streakWarn: number;
   streakBlock: number;
+  /** Program-side continuation after turns that end before all todos close. */
+  autoContinue: boolean;
+  /** Per-chain runtime cap in minutes. */
+  autoContinueMaxMinutes: number;
+  /** Runaway hard ceiling for continuation turns in one chain. */
+  autoContinueHardMaxTurns: number;
+}
+
+export interface WatchdogConfig {
+  /** Patrol starts once a model request/tool call has run this long. */
+  patrolStartSeconds: number;
+  /** Model request suspicion threshold. */
+  modelSuspectSeconds: number;
+  /** Tool call suspicion threshold. */
+  toolSuspectSeconds: number;
+  /** Hard max minutes for a single model request. */
+  modelHardMaxMinutes: number;
+  /** Chain idle threshold for lost-trigger recovery. */
+  chainIdleSeconds: number;
+  /** Approval reminder threshold in minutes. */
+  approvalReminderMinutes: number;
+  /** Task liveness multiplier over task timeout. */
+  taskLivenessMultiplier: number;
 }
 
 export interface MemoryCompactionConfig {
@@ -204,11 +227,14 @@ export interface AgentConfig {
     main: ModelSelectionConfig;
     /** When absent, aux follows the main model (createModel falls back). */
     aux?: ModelSelectionConfig;
+    /** Optional supervisor model for auto-continue judgment. */
+    supervisor?: ModelSelectionConfig;
   };
   embedding: EmbeddingConfig;
   router: RouterConfig;
   context: ContextConfig;
   agent: AgentRuntimeConfig;
+  watchdog: WatchdogConfig;
   memory: MemoryConfig;
   kb: KbConfig;
   tasks: TasksConfig;
@@ -242,6 +268,7 @@ const defaults: AgentConfig = {
       provider: "kimi-code-cn",
       model: "kimi-for-coding",
     },
+    supervisor: undefined,
   },
   embedding: {
     backend: "lexical",
@@ -265,6 +292,18 @@ const defaults: AgentConfig = {
     maxSteps: 25,
     streakWarn: 3,
     streakBlock: 5,
+    autoContinue: true,
+    autoContinueMaxMinutes: 360,
+    autoContinueHardMaxTurns: 100,
+  },
+  watchdog: {
+    patrolStartSeconds: 300,
+    modelSuspectSeconds: 180,
+    toolSuspectSeconds: 300,
+    modelHardMaxMinutes: 30,
+    chainIdleSeconds: 120,
+    approvalReminderMinutes: 10,
+    taskLivenessMultiplier: 2,
   },
   memory: {
     injectTokenBudget: 4000,
@@ -508,8 +547,11 @@ function mergeConfig(partial: unknown): AgentConfig {
   const auxSelection = modelsInput.aux
     ? normalizeModelSelection(modelsInput.aux, mainSelection)
     : undefined;
+  const supervisorSelection = modelsInput.supervisor
+    ? normalizeModelSelection(modelsInput.supervisor, mainSelection)
+    : undefined;
 
-  for (const selection of [mainSelection, auxSelection].filter((s): s is ModelSelectionConfig => !!s)) {
+  for (const selection of [mainSelection, auxSelection, supervisorSelection].filter((s): s is ModelSelectionConfig => !!s)) {
     const provider = resolveProviderConfig(selection.provider, providerMap);
     if (!provider) {
       selection.provider = defaults.models.main.provider;
@@ -537,12 +579,14 @@ function mergeConfig(partial: unknown): AgentConfig {
   const languageInput = isObject(partial.language) ? partial.language : {};
   const catalogInput = isObject(partial.catalog) ? partial.catalog : {};
   const mcpInput = isObject(partial.mcp) ? partial.mcp : {};
+  const watchdogInput = isObject(partial.watchdog) ? partial.watchdog : {};
 
   const config: AgentConfig = {
     providers: providerMap,
     models: {
       main: mainSelection,
       aux: auxSelection,
+      supervisor: supervisorSelection,
     },
     embedding: {
       backend:
@@ -615,6 +659,57 @@ function mergeConfig(partial: unknown): AgentConfig {
         agentInput.streakBlock > Math.max(2, typeof agentInput.streakWarn === "number" ? agentInput.streakWarn : defaults.agent.streakWarn)
           ? Math.floor(agentInput.streakBlock)
           : defaults.agent.streakBlock,
+      autoContinue:
+        typeof agentInput.autoContinue === "boolean"
+          ? agentInput.autoContinue
+          : defaults.agent.autoContinue,
+      autoContinueMaxMinutes:
+        typeof agentInput.autoContinueMaxMinutes === "number" &&
+        agentInput.autoContinueMaxMinutes >= 0
+          ? Math.floor(agentInput.autoContinueMaxMinutes)
+          : defaults.agent.autoContinueMaxMinutes,
+      autoContinueHardMaxTurns:
+        typeof agentInput.autoContinueHardMaxTurns === "number" &&
+        agentInput.autoContinueHardMaxTurns > 0
+          ? Math.floor(agentInput.autoContinueHardMaxTurns)
+          : defaults.agent.autoContinueHardMaxTurns,
+    },
+    watchdog: {
+      patrolStartSeconds:
+        typeof watchdogInput.patrolStartSeconds === "number" &&
+        watchdogInput.patrolStartSeconds > 0
+          ? Math.floor(watchdogInput.patrolStartSeconds)
+          : defaults.watchdog.patrolStartSeconds,
+      modelSuspectSeconds:
+        typeof watchdogInput.modelSuspectSeconds === "number" &&
+        watchdogInput.modelSuspectSeconds > 0
+          ? Math.floor(watchdogInput.modelSuspectSeconds)
+          : defaults.watchdog.modelSuspectSeconds,
+      toolSuspectSeconds:
+        typeof watchdogInput.toolSuspectSeconds === "number" &&
+        watchdogInput.toolSuspectSeconds > 0
+          ? Math.floor(watchdogInput.toolSuspectSeconds)
+          : defaults.watchdog.toolSuspectSeconds,
+      modelHardMaxMinutes:
+        typeof watchdogInput.modelHardMaxMinutes === "number" &&
+        watchdogInput.modelHardMaxMinutes > 0
+          ? Math.floor(watchdogInput.modelHardMaxMinutes)
+          : defaults.watchdog.modelHardMaxMinutes,
+      chainIdleSeconds:
+        typeof watchdogInput.chainIdleSeconds === "number" &&
+        watchdogInput.chainIdleSeconds > 0
+          ? Math.floor(watchdogInput.chainIdleSeconds)
+          : defaults.watchdog.chainIdleSeconds,
+      approvalReminderMinutes:
+        typeof watchdogInput.approvalReminderMinutes === "number" &&
+        watchdogInput.approvalReminderMinutes > 0
+          ? Math.floor(watchdogInput.approvalReminderMinutes)
+          : defaults.watchdog.approvalReminderMinutes,
+      taskLivenessMultiplier:
+        typeof watchdogInput.taskLivenessMultiplier === "number" &&
+        watchdogInput.taskLivenessMultiplier > 0
+          ? Math.floor(watchdogInput.taskLivenessMultiplier)
+          : defaults.watchdog.taskLivenessMultiplier,
     },
     memory: {
       injectTokenBudget:

@@ -44,6 +44,7 @@ export interface AgentLoopOptions {
   onToolTrace: (text: string) => void;
   onToolStart?: (input: { callId: string; name: string; argumentsText: string }) => void;
   onModelRequestStart?: (input: { step: number }) => void;
+  onModelRequestControl?: (input: { step: number; abort: () => void }) => void;
   onModelFirstDelta?: (input: {
     step: number;
     kind: "content" | "reasoning" | "tool_call";
@@ -127,11 +128,21 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     let firstContentOrToolAt: number | undefined;
     const requestStartedAt = performance.now();
     options.onModelRequestStart?.({ step });
+    const requestAbort = new AbortController();
+    const forwardAbort = () => requestAbort.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        requestAbort.abort();
+      } else {
+        options.signal.addEventListener("abort", forwardAbort, { once: true });
+      }
+    }
+    options.onModelRequestControl?.({ step, abort: () => requestAbort.abort() });
 
     let assistantProviderData: { anthropic_content?: Array<Record<string, unknown>> } | undefined;
     try {
       for await (const event of options.model.chat(messages, {
-        signal: options.signal,
+        signal: requestAbort.signal,
         tools: toolSchemas,
       })) {
         if (event.type === "content") {
@@ -180,6 +191,9 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         }
       }
     } finally {
+      if (options.signal) {
+        options.signal.removeEventListener("abort", forwardAbort);
+      }
       const requestEndedAt = performance.now();
       const timeToFirstTokenMs =
         firstDeltaAt !== undefined ? firstDeltaAt - requestStartedAt : undefined;

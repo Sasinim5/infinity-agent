@@ -8,7 +8,7 @@ import { ToolRegistry } from "../tools";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
 import { handleRest } from "./rest";
-import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot, tryAutoTaskVerifyTurn } from "./ws";
+import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot, tryAutoTaskVerifyTurn, startSupervisorWatchdog } from "./ws";
 
 /**
  * Local-server auth (Jupyter-style): a random token gates the WS upgrade and
@@ -146,6 +146,7 @@ async function main(): Promise<void> {
   const hub = new Hub();
   const approvals = new ApprovalRegistry(hub);
   bindApprovals(approvals);
+  startSupervisorWatchdog(ctx, hub, approvals);
   ctx.emitConfigChanged = (keys) => {
     hub.broadcast({ type: "config.changed", keys });
   };
@@ -226,10 +227,18 @@ async function main(): Promise<void> {
     if (event.kind === "tool.start") {
       hub.broadcast({ type: "task.tool.start", ...base, callId: event.callId, tool: event.tool, argsSummary: event.argsSummary });
     } else if (event.kind === "tool.end") {
-      hub.broadcast({ type: "task.tool.end", ...base, callId: event.callId, ok: event.ok, outputPreview: event.outputPreview, durationMs: event.durationMs });
+      hub.broadcast({ type: "task.tool.end", ...base, callId: event.callId, tool: event.tool, ok: event.ok, outputPreview: event.outputPreview, durationMs: event.durationMs });
     } else {
       hub.broadcast({ type: "task.stream.delta", ...base, text: event.text });
     }
+  };
+  ctx.taskService.onUserPendingChanged = (event) => {
+    hub.broadcast({
+      type: "pending.changed",
+      sessionId: event.sessionId,
+      topicId: event.topicId,
+      openCount: event.openCount,
+    });
   };
 
   // Diagnostic: broadcasting turn/approval events into the void usually means

@@ -290,6 +290,7 @@ export interface AppContext {
   readonly mainSelection: ModelSelection;
   readonly auxModel: MainModel;
   readonly auxModelName: string;
+  getSupervisorModel(): { model: MainModel; name: string };
   readonly similarity: SimilarityBackend;
   readonly vectorStore: ReturnType<typeof createVectorStore>;
   readonly memoryService: MemoryService;
@@ -859,6 +860,16 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     mainSelection,
     auxModel,
     auxModelName: `${auxModelInfo.providerName}/${auxModelInfo.modelId}`,
+    getSupervisorModel: () => {
+      if (config.models.supervisor) {
+        const info = createModel("aux", config, { ...config.models.supervisor }, modelRuntime);
+        return { model: info.model, name: `${info.providerName}/${info.modelId}` };
+      }
+      if (config.models.aux) {
+        return { model: auxModel, name: ctx.auxModelName };
+      }
+      return { model, name: ctx.currentMainModel };
+    },
     similarity,
     vectorStore,
     memoryService,

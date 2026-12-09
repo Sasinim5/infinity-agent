@@ -6,6 +6,18 @@ import type { ImageContent } from "../model/port";
 import type { TurnTimingSummary } from "../util/turnTiming";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { ToolRegistry } from "../tools";
+import { parseTopicTodos } from "../topics/topics";
+import {
+  buildTodoProgressSnapshot,
+  type TodoProgressSnapshot,
+} from "./autoContinue";
+import {
+  planSupervisorAction,
+  type RunningCallSnapshot,
+  type SupervisorHealthOutput,
+  type SupervisorPlanConfig,
+  type SupervisorSnapshot,
+} from "./supervisorPlan";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
 import { sessionSummaries, parseMessageMeta } from "./rest";
@@ -44,6 +56,9 @@ interface ActiveTurn {
   sessionId: string;
   topicId: string | null;
   origin: "user" | "system";
+  autoContinue?: {
+    before: TodoProgressSnapshot;
+  };
 }
 
 /**
@@ -144,6 +159,9 @@ export async function handleWsMessage(
     case "message.abort":
       handleMessageAbort(ctx, hub, ws, msg);
       return;
+    case "autocontinue.cancel":
+      handleAutoContinueCancel(ctx, hub, ws, msg);
+      return;
     case "approval.resolve":
       handleApprovalResolve(hub, approvals, ws, msg);
       return;
@@ -227,8 +245,106 @@ const pendingSends = new Map<
   Array<{ text: string; topicId: string | null; images?: ImageContent[]; origin: "user" | "system" }>
 >();
 
+interface AutoContinueChainState {
+  startedAt: number;
+  continuationTurns: number;
+  stoppedUntilUser: boolean;
+}
+
+interface AutoContinueCountdown {
+  timer: ReturnType<typeof setTimeout>;
+  sessionId: string;
+  topicId: string;
+  done: number;
+  total: number;
+}
+
+const autoContinueChains = new Map<string, AutoContinueChainState>();
+const autoContinueCountdowns = new Map<string, AutoContinueCountdown>();
+const supervisorChecksRunning = new Set<string>();
+const supervisorLastCheckAt = new Map<string, number>();
+const supervisorNextCheckAt = new Map<string, number>();
+const supervisorLongCalls = new Map<string, Map<string, RunningCallSnapshot>>();
+
+function chainKey(sessionId: string, topicId: string): string {
+  return `${sessionId}:${topicId}`;
+}
+
+function getOrCreateChain(sessionId: string, topicId: string): AutoContinueChainState {
+  const key = chainKey(sessionId, topicId);
+  const existing = autoContinueChains.get(key);
+  if (existing) {
+    return existing;
+  }
+  const created: AutoContinueChainState = {
+    startedAt: Date.now(),
+    continuationTurns: 0,
+    stoppedUntilUser: false,
+  };
+  autoContinueChains.set(key, created);
+  return created;
+}
+
+function resetChainOnUserMessage(sessionId: string, topicId: string): void {
+  autoContinueChains.set(chainKey(sessionId, topicId), {
+    startedAt: Date.now(),
+    continuationTurns: 0,
+    stoppedUntilUser: false,
+  });
+}
+
+function stopChainUntilNextUser(sessionId: string, topicId: string): void {
+  const state = getOrCreateChain(sessionId, topicId);
+  state.stoppedUntilUser = true;
+}
+
+function cancelCountdown(sessionId: string, topicId: string): void {
+  const key = chainKey(sessionId, topicId);
+  const item = autoContinueCountdowns.get(key);
+  if (!item) {
+    return;
+  }
+  clearTimeout(item.timer);
+  autoContinueCountdowns.delete(key);
+}
+
+function cancelCountdownsForSession(sessionId: string): void {
+  for (const [key, item] of autoContinueCountdowns) {
+    if (item.sessionId === sessionId) {
+      clearTimeout(item.timer);
+      autoContinueCountdowns.delete(key);
+    }
+  }
+}
+
+function hasQueuedUserSend(sessionId: string): boolean {
+  const queue = pendingSends.get(sessionId) ?? [];
+  return queue.some((item) => item.origin === "user");
+}
+
+function hasQueuedOrRunningTaskForTopic(ctx: AppContext, sessionId: string, topicId: string): boolean {
+  const row = ctx.store.db
+    .query(
+      "SELECT COUNT(*) as n FROM tasks WHERE session_id = ?1 AND parent_topic_id = ?2 AND status IN ('queued','running')",
+    )
+    .get(sessionId, topicId) as { n: number | null };
+  return (row.n ?? 0) > 0;
+}
+
+function hasPendingApprovalForSession(approvals: ApprovalRegistry, sessionId: string): boolean {
+  return approvals.list().some((item) => item.sessionId === sessionId);
+}
+
 function broadcastQueueState(hub: Hub, sessionId: string): void {
   hub.broadcast({ type: "turn.queue", sessionId, count: pendingSends.get(sessionId)?.length ?? 0 });
+}
+
+function openTodos(topic: TopicRow): Array<{ content: string; status: string }> {
+  return parseTopicTodos(topic).filter((todo) => todo.status === "pending" || todo.status === "in_progress");
+}
+
+function autoContinueStopNotice(hub: Hub, textZh: string, textEn: string): void {
+  hub.broadcast({ type: "toast", level: "warn", text: `${textZh} / ${textEn}` });
 }
 
 /** Acquire the turn lock and run one turn. Assumes no active lock. */
@@ -241,6 +357,7 @@ async function startTurn(
   topicIdRaw: string | null,
   images?: ImageContent[],
   origin: "user" | "system" = "user",
+  autoContinueMeta?: { before: TodoProgressSnapshot },
 ): Promise<boolean> {
   let forceTopic: TopicRow | null = null;
   if (topicIdRaw) {
@@ -252,7 +369,13 @@ async function startTurn(
   const sessionId = session.id;
   const key = lockKey(sessionId, forceTopic?.id ?? null);
   const turnId = `t_${++turnCounter}`;
-  activeTurns.set(key, { turnId, sessionId, topicId: forceTopic?.id ?? null, origin });
+  activeTurns.set(key, {
+    turnId,
+    sessionId,
+    topicId: forceTopic?.id ?? null,
+    origin,
+    ...(autoContinueMeta ? { autoContinue: autoContinueMeta } : {}),
+  });
   let runtime: SessionRuntime;
   try {
     runtime = await ctx.getOrCreateRuntime(session);
@@ -273,6 +396,167 @@ async function startTurn(
   });
   void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic, images, origin);
   return true;
+}
+
+function shouldAutoContinueNow(input: {
+  ctx: AppContext;
+  approvals: ApprovalRegistry;
+  sessionId: string;
+  topic: TopicRow;
+  chain: AutoContinueChainState;
+}): { ok: true; open: Array<{ content: string; status: string }>; progress: TodoProgressSnapshot } | { ok: false; reason: string } {
+  const { ctx, approvals, sessionId, topic, chain } = input;
+  if (!ctx.config.agent.autoContinue) {
+    return { ok: false, reason: "disabled" };
+  }
+  if (chain.stoppedUntilUser) {
+    return { ok: false, reason: "stopped_until_user" };
+  }
+  const open = openTodos(topic);
+  const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
+  if (open.length === 0) {
+    return { ok: false, reason: "no_open_todos" };
+  }
+  if (hasPendingApprovalForSession(approvals, sessionId)) {
+    return { ok: false, reason: "pending_approval" };
+  }
+  if (hasQueuedUserSend(sessionId)) {
+    return { ok: false, reason: "queued_user_input" };
+  }
+  if (hasQueuedOrRunningTaskForTopic(ctx, sessionId, topic.id)) {
+    return { ok: false, reason: "task_inflight" };
+  }
+  const maxStalled = Math.max(1, ctx.config.agent.autoContinueHardMaxTurns);
+  const maxMinutes = ctx.config.agent.autoContinueMaxMinutes;
+  const elapsedMinutes = (Date.now() - chain.startedAt) / 60000;
+  if (chain.continuationTurns >= maxStalled) {
+    return { ok: false, reason: "budget_stalled" };
+  }
+  if (maxMinutes > 0 && elapsedMinutes >= maxMinutes) {
+    return { ok: false, reason: "budget_minutes" };
+  }
+  if (!canStartTurn(sessionId, topic.id)) {
+    return { ok: false, reason: "turn_busy" };
+  }
+  return { ok: true, open, progress };
+}
+
+function buildAutoContinuePrompt(progress: TodoProgressSnapshot, open: Array<{ content: string; status: string }>): string {
+  const short = open.slice(0, 6).map((todo, idx) => `${idx + 1}. [${todo.status}] ${todo.content}`).join(" | ");
+  return `[System] Auto-continue (${progress.completed}/${progress.total} done): the goal is not finished — ${open.length} todo items are still open: ${short}. Continue working autonomously. Record non-blocking questions or assumptions with log_for_user instead of stopping. If an item is genuinely blocked (missing credentials, broken environment, an irreversible/high-cost action that needs approval), mark it blocked with a reason via todo_write. When every item is done or blocked, give the final report including the open log_for_user items.`;
+}
+
+function scheduleAutoContinue(input: {
+  ctx: AppContext;
+  hub: Hub;
+  approvals: ApprovalRegistry;
+  session: SessionRow;
+  topic: TopicRow;
+  chain: AutoContinueChainState;
+  open: Array<{ content: string; status: string }>;
+  progress: TodoProgressSnapshot;
+  text?: string;
+}): void {
+  const { ctx, hub, approvals, session, topic, chain, open, progress } = input;
+  cancelCountdown(session.id, topic.id);
+  hub.broadcast({
+    type: "autocontinue.pending",
+    sessionId: session.id,
+    topicId: topic.id,
+    done: progress.completed,
+    total: progress.total,
+    delayMs: 2000,
+  });
+  const timer = setTimeout(async () => {
+    autoContinueCountdowns.delete(chainKey(session.id, topic.id));
+    const refreshedTopic = ctx.store.getTopic(topic.id);
+    if (!refreshedTopic) {
+      return;
+    }
+    const check = shouldAutoContinueNow({
+      ctx,
+      approvals,
+      sessionId: session.id,
+      topic: refreshedTopic,
+      chain,
+    });
+    if (!check.ok) {
+      return;
+    }
+    const text = input.text ?? buildAutoContinuePrompt(check.progress, check.open);
+    const started = await startTurn(
+      ctx,
+      hub,
+      approvals,
+      session,
+      text,
+      refreshedTopic.id,
+      undefined,
+      "system",
+      { before: check.progress },
+    );
+    if (started) {
+      chain.continuationTurns += 1;
+      void ctx.logger.log("auto_continue", {
+        session_id: session.id,
+        topic_id: refreshedTopic.id,
+        action: "started",
+        done: check.progress.completed,
+        total: check.progress.total,
+      });
+    }
+
+    function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | null {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return null;
+      }
+      if (!parsed || typeof parsed !== "object") {
+        return null;
+      }
+      const record = parsed as Record<string, unknown>;
+      if (!Array.isArray(record.observations_for_main) || !Array.isArray(record.calls)) {
+        return null;
+      }
+      const calls = (record.calls as unknown[])
+        .filter((entry): entry is { id: string; decision: "wait" | "terminate"; reason: string } =>
+          typeof entry === "object" &&
+          entry !== null &&
+          typeof (entry as { id?: unknown }).id === "string" &&
+          ((entry as { decision?: unknown }).decision === "wait" || (entry as { decision?: unknown }).decision === "terminate") &&
+          typeof (entry as { reason?: unknown }).reason === "string",
+        )
+        .map((entry) => ({
+          id: entry.id,
+          decision: entry.decision,
+          reason: entry.reason.trim() || "supervisor decision",
+        }));
+      return {
+        observations_for_main: (record.observations_for_main as unknown[])
+          .filter((v): v is string => typeof v === "string")
+          .map((v) => v.trim())
+          .filter((v) => v.length > 0),
+        calls,
+        next_check_seconds:
+          typeof record.next_check_seconds === "number" && Number.isFinite(record.next_check_seconds)
+            ? record.next_check_seconds
+            : null,
+      };
+    }
+
+    function currentOpenTodos(topic: TopicRow): Array<{ content: string; status: string }> {
+      return openTodos(topic);
+    }
+  }, 2000);
+  autoContinueCountdowns.set(chainKey(session.id, topic.id), {
+    timer,
+    sessionId: session.id,
+    topicId: topic.id,
+    done: progress.completed,
+    total: progress.total,
+  });
 }
 
 async function handleMessageSend(
@@ -297,6 +581,8 @@ async function handleMessageSend(
     return;
   }
   const sendTopicId = typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null;
+  // User input always wins: cancel any pending auto-continue countdowns in this session.
+  cancelCountdownsForSession(sessionId);
   // Steer: inject into the running turn on this topic at its next step
   // boundary (opencode-style mid-turn input). Falls through to the normal
   // start/queue flow when no turn is active on that exact topic.
@@ -339,6 +625,203 @@ async function handleMessageSend(
   }
 }
 
+async function runSupervisorHealthCheck(input: {
+  ctx: AppContext;
+  hub: Hub;
+  approvals: ApprovalRegistry;
+  session: SessionRow;
+  topic: TopicRow;
+  runtime?: SessionRuntime | null;
+  chain: AutoContinueChainState;
+  trigger: "turn_end" | "watchdog_idle" | "patrol";
+  turnJustEnded: boolean;
+  repeatedFailureSignals: string[];
+  taskAnomalySignals: string[];
+}): Promise<void> {
+  const { ctx, hub, approvals, session, topic, chain, trigger } = input;
+  const key = chainKey(session.id, topic.id);
+  const nowMs = Date.now();
+  const runningCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])].map((call) => {
+    const elapsedSeconds =
+      typeof call.startedAtMs === "number"
+        ? Math.max(0, Math.floor((nowMs - call.startedAtMs) / 1000))
+        : call.elapsedSeconds;
+    const secondsSinceOutput =
+      typeof call.lastOutputAtMs === "number"
+        ? Math.max(0, Math.floor((nowMs - call.lastOutputAtMs) / 1000))
+        : call.secondsSinceOutput;
+    return {
+      ...call,
+      elapsedSeconds,
+      secondsSinceOutput,
+    };
+  });
+  const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
+  const snapshot: SupervisorSnapshot = {
+    sessionId: session.id,
+    topicId: topic.id,
+    nowMs,
+    chainActive: true,
+    chainStartedAtMs: chain.startedAt,
+    continuationTurns: chain.continuationTurns,
+    openTodoCount: currentOpenTodos(topic).length,
+    doneTodoCount: progress.completed,
+    totalTodoCount: progress.total,
+    hasOpenNonBlockedTodos: currentOpenTodos(topic).length > 0,
+    turnJustEnded: input.turnJustEnded,
+    lastCheckAtMs: supervisorLastCheckAt.get(key) ?? null,
+    checkRunning: supervisorChecksRunning.has(key),
+    hasPendingApproval: hasPendingApprovalForSession(approvals, session.id),
+    hasQueuedUserMessage: hasQueuedUserSend(session.id),
+    hasRunningOrQueuedTask: hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id),
+    chainStoppedUntilUser: chain.stoppedUntilUser,
+    hardStopRequested: false,
+    queuedCancelRequested: false,
+    userOriginMessageArrived: false,
+    chainIdleSeconds: Math.floor((nowMs - Math.max(chain.startedAt, supervisorLastCheckAt.get(key) ?? chain.startedAt)) / 1000),
+    repeatedFailureSignals: input.repeatedFailureSignals,
+    taskAnomalySignals: input.taskAnomalySignals,
+    runningCalls,
+  };
+  const cfg: SupervisorPlanConfig = {
+    debounceSeconds: 30,
+    patrolStartSeconds: ctx.config.watchdog.patrolStartSeconds,
+    chainIdleSeconds: ctx.config.watchdog.chainIdleSeconds,
+    autoContinueMaxMinutes: ctx.config.agent.autoContinueMaxMinutes,
+    autoContinueHardMaxTurns: ctx.config.agent.autoContinueHardMaxTurns,
+    modelHardMaxMinutes: ctx.config.watchdog.modelHardMaxMinutes,
+  };
+
+  const prePlan = planSupervisorAction(snapshot, cfg, null);
+  if (!prePlan.shouldRunCheck) {
+    return;
+  }
+  supervisorChecksRunning.add(key);
+  supervisorLastCheckAt.set(key, nowMs);
+  let modelResult: SupervisorHealthOutput | null = null;
+  let fallback = false;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let modelInfo: { model: ReturnType<AppContext["getModel"]>; name: string };
+  try {
+    modelInfo = ctx.getSupervisorModel();
+  } catch (error) {
+    fallback = true;
+    await ctx.logger.log("supervisor_error", {
+      session_id: session.id,
+      topic_id: topic.id,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    modelInfo = { model: ctx.getModel(), name: ctx.currentMainModel };
+  }
+  const open = currentOpenTodos(topic);
+  const callsSummary = runningCalls
+    .map((call) => `${call.id}:${call.kind}:elapsed=${call.elapsedSeconds}s:cpu=${call.cpuBusy === null ? "unknown" : call.cpuBusy ? "busy" : "idle"}`)
+    .join("\n");
+  const prompt = [
+    "You are a health supervisor. Output JSON only:",
+    '{"observations_for_main":["..."],"calls":[{"id":"...","decision":"wait|terminate","reason":"..."}],"next_check_seconds":null|N}',
+    "Focus only on health signals and stuck risk. Do not review quality/design.",
+    `Trigger=${trigger}`,
+    `OpenTodos=${open.length}`,
+    `Goal=${ctx.store.getSupervisorChain(topic.id)?.goal_text ?? ""}`,
+    `RunningCalls:\n${callsSummary || "(none)"}`,
+    `TaskSignals:\n${input.taskAnomalySignals.join("\n") || "(none)"}`,
+    `FailureSignals:\n${input.repeatedFailureSignals.join("\n") || "(none)"}`,
+  ].join("\n\n");
+  try {
+    if (!fallback) {
+      const result = await modelInfo.model.complete([{ role: "user", content: prompt }], {
+        maxTokens: 400,
+      });
+      inputTokens = result.usage?.inputTokens ?? null;
+      outputTokens = result.usage?.outputTokens ?? null;
+      modelResult = parseSupervisorHealthOutput(result.text);
+      if (!modelResult) {
+        fallback = true;
+      }
+    }
+  } catch (error) {
+    fallback = true;
+    await ctx.logger.log("supervisor_error", {
+      session_id: session.id,
+      topic_id: topic.id,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    supervisorChecksRunning.delete(key);
+  }
+  const plan = planSupervisorAction(snapshot, cfg, fallback ? null : modelResult);
+  const chainRow = ctx.store.getSupervisorChain(topic.id);
+  if (chainRow) {
+    ctx.store.patchSupervisorChain(topic.id, {
+      supervisorState: fallback ? "error" : plan.observationsForMain.length > 0 ? "attention" : "ok",
+      supervisorError: fallback ? "fallback in use" : null,
+    });
+  }
+  ctx.store.addSupervisorDecision({
+    sessionId: session.id,
+    topicId: topic.id,
+    chainId: chainRow?.chain_id ?? `c_${topic.id}`,
+    mode: trigger === "turn_end" ? "between_turns" : "fallback",
+    status: plan.observationsForMain.length > 0 ? "attention" : "normal",
+    observations: plan.observationsForMain,
+    signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
+    model: modelInfo.name,
+    latencyMs: null,
+    inputTokens,
+    outputTokens,
+  });
+  hub.broadcast({ type: "supervisor.changed", sessionId: session.id, topicId: topic.id });
+
+  for (const action of plan.callActions) {
+    if (action.action !== "terminate") {
+      continue;
+    }
+    if (action.id.startsWith("tool:")) {
+      ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
+      hub.broadcast({
+        type: "toast",
+        level: "warn",
+        text: `[监工] 已终止 ${action.id}: ${action.reason}`,
+      });
+    } else if (action.id.startsWith("model:")) {
+      const runtime = ctx.runtimes.get(session.id);
+      runtime?.abortModelRequest(topic.id);
+      hub.broadcast({
+        type: "toast",
+        level: "warn",
+        text: `[监工] 已终止 ${action.id}: ${action.reason}`,
+      });
+    }
+  }
+  if (plan.nextCheckSeconds) {
+    supervisorNextCheckAt.set(key, Math.floor(Date.now() / 1000) + plan.nextCheckSeconds);
+  } else {
+    supervisorNextCheckAt.delete(key);
+  }
+  if (plan.continuationMessage) {
+    if (canStartTurn(session.id, topic.id)) {
+      const ok = await startTurn(
+        ctx,
+        hub,
+        approvals,
+        session,
+        `${plan.continuationMessage}\n\nPinned goal: ${chainRow?.goal_text ?? "(none)"}\nOpen todos: ${open.map((todo, idx) => `${idx + 1}. [${todo.status}] ${todo.content}`).join(" | ")}`,
+        topic.id,
+        undefined,
+        "system",
+      );
+      if (ok) {
+        chain.continuationTurns += 1;
+      }
+    } else {
+      const runtime = ctx.runtimes.get(session.id);
+      runtime?.queueSteer(topic.id, plan.continuationMessage, "system");
+    }
+  }
+}
+
 async function runTurn(
   ctx: AppContext,
   hub: Hub,
@@ -351,12 +834,17 @@ async function runTurn(
   origin: "user" | "system" = "user",
 ): Promise<void> {
   const sessionId = runtime.session.id;
+  const active = [...activeTurns.values()].find((turn) => turn.turnId === turnId);
+  const autoContinueMeta = active?.autoContinue ?? null;
   let errorText: string | null = null;
   let statusLine = "";
   let memoryItemCount = 0;
   let conflictCheckCount = 0;
   let turnTiming: TurnTimingSummary | null = null;
+  let successfulToolCalls = 0;
   const startedToolCalls: Array<{ callId: string; name: string }> = [];
+  const failureCounter = new Map<string, number>();
+  const repeatedFailureSignals: string[] = [];
 
   const events: TurnEvents = {
     onContent: (chunk) => {
@@ -379,6 +867,34 @@ async function runTurn(
         args = { _raw: info.argumentsText };
       }
       startedToolCalls.push({ callId: info.callId, name: info.name });
+      const currentTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      if (currentTopicId) {
+        const key = chainKey(sessionId, currentTopicId);
+        const calls = supervisorLongCalls.get(key) ?? new Map<string, RunningCallSnapshot>();
+        let ownTimeoutSeconds: number | null = null;
+        if (info.name === "shell") {
+          try {
+            const parsed = JSON.parse(info.argumentsText || "{}") as { timeoutSec?: number };
+            if (typeof parsed.timeoutSec === "number" && Number.isFinite(parsed.timeoutSec)) {
+              ownTimeoutSeconds = Math.max(1, Math.floor(parsed.timeoutSec));
+            }
+          } catch {
+            ownTimeoutSeconds = null;
+          }
+        }
+        calls.set(`tool:${info.callId}`, {
+          id: `tool:${info.callId}`,
+          kind: "tool",
+          elapsedSeconds: 0,
+          startedAtMs: Date.now(),
+          secondsSinceOutput: 0,
+          lastOutputAtMs: Date.now(),
+          cpuBusy: null,
+          ownTimeoutSeconds,
+          nextPatrolAt: supervisorNextCheckAt.get(key) ?? null,
+        });
+        supervisorLongCalls.set(key, calls);
+      }
       hub.broadcast({
         type: "tool.start",
         sessionId,
@@ -391,15 +907,34 @@ async function runTurn(
       });
     },
     onToolEvent: (event) => {
+      if (!event.isError) {
+        successfulToolCalls += 1;
+      }
       const idx = startedToolCalls.findIndex((call) => call.name === event.name);
       const callId =
         idx >= 0 ? startedToolCalls.splice(idx, 1)[0].callId : `step_${event.step}`;
+      const failKey = `${event.name}::${event.argumentsText.slice(0, 400)}`;
+      if (event.isError) {
+        const next = (failureCounter.get(failKey) ?? 0) + 1;
+        failureCounter.set(failKey, next);
+        if (next >= 3) {
+          repeatedFailureSignals.push(`tool ${event.name} repeated failure on same arguments (${next}x)`);
+        }
+      } else {
+        failureCounter.delete(failKey);
+      }
+      const currentTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      if (currentTopicId) {
+        const calls = supervisorLongCalls.get(chainKey(sessionId, currentTopicId));
+        calls?.delete(`tool:${callId}`);
+      }
       const preview = redactSecrets(event.result.slice(0, 2000));
       hub.broadcast({
         type: "tool.end",
         sessionId,
         turnId,
         callId,
+        tool: event.name,
         ok: !event.isError,
         outputPreview: preview,
         truncated: event.result.length > 2000,
@@ -439,6 +974,9 @@ async function runTurn(
     onTodosChanged: (topicId) => {
       hub.broadcast({ type: "todos.changed", sessionId, topicId });
     },
+    onPendingItemsChanged: (topicId, openCount) => {
+      hub.broadcast({ type: "pending.changed", sessionId, topicId, openCount });
+    },
     onStatus: (line) => {
       statusLine = line;
     },
@@ -448,13 +986,57 @@ async function runTurn(
       const topicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
       const queue = pendingSends.get(sessionId) ?? [];
       for (const leftover of texts) {
-        queue.push({ text: leftover, topicId, origin: "user" });
+        queue.push({ text: leftover.text, topicId, origin: leftover.origin });
       }
       pendingSends.set(sessionId, queue);
       broadcastQueueState(hub, sessionId);
     },
     onTiming: (timing) => {
       turnTiming = timing;
+    },
+    onModelRequestStart: ({ step }) => {
+      const currentTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      if (!currentTopicId) {
+        return;
+      }
+      const key = chainKey(sessionId, currentTopicId);
+      const calls = supervisorLongCalls.get(key) ?? new Map<string, RunningCallSnapshot>();
+      const id = `model:${turnId}:${step}`;
+      calls.set(id, {
+        id,
+        kind: "model",
+        elapsedSeconds: 0,
+        startedAtMs: Date.now(),
+        secondsSinceOutput: 0,
+        lastOutputAtMs: Date.now(),
+        cpuBusy: null,
+        ownTimeoutSeconds: null,
+        nextPatrolAt: supervisorNextCheckAt.get(key) ?? null,
+      });
+      supervisorLongCalls.set(key, calls);
+    },
+    onModelFirstDelta: ({ step }) => {
+      const currentTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      if (!currentTopicId) {
+        return;
+      }
+      const key = chainKey(sessionId, currentTopicId);
+      const calls = supervisorLongCalls.get(key);
+      const id = `model:${turnId}:${step}`;
+      const current = calls?.get(id);
+      if (current) {
+        current.secondsSinceOutput = 0;
+        current.lastOutputAtMs = Date.now();
+        calls?.set(id, current);
+      }
+    },
+    onModelRequestEnd: ({ step }) => {
+      const currentTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      if (!currentTopicId) {
+        return;
+      }
+      const calls = supervisorLongCalls.get(chainKey(sessionId, currentTopicId));
+      calls?.delete(`model:${turnId}:${step}`);
     },
     onNotice: (notice) => {
       const trimmed = notice.trim();
@@ -468,6 +1050,24 @@ async function runTurn(
       hub.broadcast({ type: "toast", level: "info", text: redactSecrets(trimmed) });
     },
     confirm: (tool, summary, args) => {
+      const currentTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+      if (currentTopicId) {
+        const key = chainKey(sessionId, currentTopicId);
+        const calls = supervisorLongCalls.get(key) ?? new Map<string, RunningCallSnapshot>();
+        const id = `approval:${turnId}:${tool}`;
+        calls.set(id, {
+          id,
+          kind: "tool",
+          elapsedSeconds: 0,
+          startedAtMs: Date.now(),
+          secondsSinceOutput: 0,
+          lastOutputAtMs: Date.now(),
+          cpuBusy: null,
+          ownTimeoutSeconds: null,
+          nextPatrolAt: null,
+        });
+        supervisorLongCalls.set(key, calls);
+      }
       return approvals.request({
         sessionId,
         turnId,
@@ -548,6 +1148,68 @@ async function runTurn(
   // the memory/KB panels live instead of waiting for the user to click them.
   hub.broadcast({ type: "memory.changed", sessionId });
   hub.broadcast({ type: "kb.changed", sessionId });
+
+  const topic = forceTopic ?? runtime.state.currentTopic;
+  if (!topic) {
+    return;
+  }
+  if (origin === "user") {
+    resetChainOnUserMessage(sessionId, topic.id);
+    ctx.store.upsertSupervisorChain({
+      topicId: topic.id,
+      sessionId,
+      chainId: `c_${topic.id}_${Date.now()}`,
+      goalText: text,
+      amendments: [],
+      startedAt: new Date().toISOString(),
+      stoppedUntilUser: false,
+      continuationTurns: 0,
+      supervisorState: "ok",
+      supervisorError: null,
+    });
+  }
+
+  const chain = getOrCreateChain(sessionId, topic.id);
+  const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
+  if (!ctx.config.agent.autoContinue) {
+    return;
+  }
+  if (progress.total === 0) {
+    return;
+  }
+  const elapsedMinutes = (Date.now() - chain.startedAt) / 60000;
+  if (
+    (ctx.config.agent.autoContinueMaxMinutes > 0 && elapsedMinutes >= ctx.config.agent.autoContinueMaxMinutes) ||
+    chain.continuationTurns >= ctx.config.agent.autoContinueHardMaxTurns
+  ) {
+    chain.stoppedUntilUser = true;
+    autoContinueStopNotice(hub, "自动续跑已停止：达到安全上限", "Auto-continue stopped: safety limit reached");
+    return;
+  }
+  if (errorText) {
+    return;
+  }
+  const taskSignals: string[] = [];
+  const taskRows = ctx.taskService.listTasks(sessionId).filter((task) => task.parent_topic_id === topic.id);
+  for (const task of taskRows) {
+    if (task.status === "failed" || task.status === "interrupted" || task.status === "cancelled") {
+      taskSignals.push(`task #${task.id} is ${task.status} and needs handling`);
+    } else if (task.status === "pending_review") {
+      taskSignals.push(`task #${task.id} is pending_review and awaits verification`);
+    }
+  }
+  await runSupervisorHealthCheck({
+    ctx,
+    hub,
+    approvals,
+    session: runtime.session,
+    topic,
+    chain,
+    trigger: "turn_end",
+    turnJustEnded: origin === "user" || origin === "system",
+    repeatedFailureSignals,
+    taskAnomalySignals: taskSignals,
+  });
 }
 
 function handleMessageAbort(
@@ -574,6 +1236,12 @@ function handleMessageAbort(
   }
   const runtime = ctx.runtimes.get(sessionId);
   runtime?.abortActiveTurn(lock.topicId ?? undefined);
+  if (lock.topicId) {
+    stopChainUntilNextUser(sessionId, lock.topicId);
+    cancelCountdown(sessionId, lock.topicId);
+    ctx.store.patchSupervisorChain(lock.topicId, { stoppedUntilUser: true });
+    hub.broadcast({ type: "supervisor.changed", sessionId, topicId: lock.topicId });
+  }
   // Pending approvals of the aborted turn resolve "no" (PROTOCOL §3).
   // Approvals are keyed per turn; the registry resolves via the run's finally,
   // but abort should release them immediately:
@@ -581,10 +1249,103 @@ function handleMessageAbort(
   approvalsRef?.resolveAllForTurn(sessionId, turnId);
 }
 
+function handleAutoContinueCancel(
+  ctx: AppContext,
+  hub: Hub,
+  ws: Socket,
+  msg: WsMessage,
+): void {
+  const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+  const topicId = typeof msg.topicId === "string" ? msg.topicId : "";
+  if (!sessionId || !topicId) {
+    hub.send(ws, errorEnvelope("sessionId and topicId are required", "autocontinue.cancel"));
+    return;
+  }
+  const topic = ctx.store.getTopic(topicId);
+  if (!topic || topic.session_id !== sessionId) {
+    hub.send(ws, errorEnvelope("unknown topic", "autocontinue.cancel"));
+    return;
+  }
+  stopChainUntilNextUser(sessionId, topicId);
+  cancelCountdown(sessionId, topicId);
+  ctx.store.patchSupervisorChain(topicId, { stoppedUntilUser: true });
+  void ctx.logger.log("auto_continue", {
+    session_id: sessionId,
+    topic_id: topicId,
+    action: "stopped",
+    reason: "user_cancel",
+  });
+  hub.broadcast({ type: "autocontinue.cancelled", sessionId, topicId });
+  hub.broadcast({ type: "supervisor.changed", sessionId, topicId });
+}
+
 // handleMessageAbort needs the registry; wired once at server startup.
 let approvalsHolder: ApprovalRegistry | null = null;
 export function bindApprovals(approvals: ApprovalRegistry): void {
   approvalsHolder = approvals;
+}
+
+let supervisorWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+export function startSupervisorWatchdog(
+  ctx: AppContext,
+  hub: Hub,
+  approvals: ApprovalRegistry,
+): void {
+  if (supervisorWatchdogTimer) {
+    return;
+  }
+  supervisorWatchdogTimer = setInterval(() => {
+    void (async () => {
+      for (const [key, chain] of autoContinueChains.entries()) {
+        const [sessionId, topicId] = key.split(":");
+        if (!sessionId || !topicId || chain.stoppedUntilUser) {
+          continue;
+        }
+        const session = ctx.store.getSession(sessionId);
+        const topic = ctx.store.getTopic(topicId);
+        if (!session || !topic) {
+          continue;
+        }
+        const hasActiveTurn = activeTurnSnapshot().some(
+          (turn) => turn.sessionId === sessionId && turn.topicId === topicId,
+        );
+        const idleCandidate =
+          !hasActiveTurn &&
+          !hasQueuedUserSend(sessionId) &&
+          !hasPendingApprovalForSession(approvals, sessionId) &&
+          !hasQueuedOrRunningTaskForTopic(ctx, sessionId, topicId) &&
+          currentOpenTodos(topic).length > 0 &&
+          (Date.now() - chain.startedAt) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
+        const calls = supervisorLongCalls.get(key);
+        const hasPatrolCandidate = [...(calls?.values() ?? [])].some((call) => {
+          const elapsedSeconds =
+            typeof call.startedAtMs === "number"
+              ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
+              : call.elapsedSeconds;
+          if (elapsedSeconds < ctx.config.watchdog.patrolStartSeconds) {
+            return false;
+          }
+          const nextAt = call.nextPatrolAt ?? supervisorNextCheckAt.get(key) ?? null;
+          return nextAt === null || Math.floor(Date.now() / 1000) >= nextAt;
+        });
+        if (!idleCandidate && !hasPatrolCandidate) {
+          continue;
+        }
+        await runSupervisorHealthCheck({
+          ctx,
+          hub,
+          approvals,
+          session,
+          topic,
+          chain,
+          trigger: idleCandidate ? "watchdog_idle" : "patrol",
+          turnJustEnded: false,
+          repeatedFailureSignals: [],
+          taskAnomalySignals: [],
+        });
+      }
+    })();
+  }, 60_000);
 }
 
 function handleApprovalResolve(

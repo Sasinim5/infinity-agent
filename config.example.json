@@ -26,6 +26,10 @@
     "aux": {
       "provider": "kimi-code-cn",
       "model": "kimi-for-coding-highspeed"
+    },
+    "supervisor": {
+      "provider": "kimi-code-cn",
+      "model": "kimi-for-coding"
     }
   },
   "embedding": {
@@ -47,7 +51,19 @@
     "globalTailExchanges": 2
   },
   "agent": {
-    "maxSteps": 25
+    "maxSteps": 25,
+    "autoContinue": true,
+    "autoContinueMaxMinutes": 360,
+    "autoContinueHardMaxTurns": 100
+  },
+  "watchdog": {
+    "patrolStartSeconds": 300,
+    "modelSuspectSeconds": 180,
+    "toolSuspectSeconds": 300,
+    "modelHardMaxMinutes": 30,
+    "chainIdleSeconds": 120,
+    "approvalReminderMinutes": 10,
+    "taskLivenessMultiplier": 2
   },
   "memory": {
     "injectTokenBudget": 4000,
