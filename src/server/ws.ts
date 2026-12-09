@@ -3,6 +3,7 @@ import type { AppContext } from "../app/context";
 import type { SessionRuntime, TurnEvents } from "../app/session";
 import type { TopicRow, SessionRow } from "../store/db";
 import type { ImageContent } from "../model/port";
+import type { TurnTimingSummary } from "../util/turnTiming";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { ToolRegistry } from "../tools";
 import type { Hub, WsData } from "./hub";
@@ -347,6 +348,7 @@ async function runTurn(
   let statusLine = "";
   let memoryItemCount = 0;
   let conflictCheckCount = 0;
+  let turnTiming: TurnTimingSummary | null = null;
   const startedToolCalls: Array<{ callId: string; name: string }> = [];
 
   const events: TurnEvents = {
@@ -444,6 +446,9 @@ async function runTurn(
       pendingSends.set(sessionId, queue);
       broadcastQueueState(hub, sessionId);
     },
+    onTiming: (timing) => {
+      turnTiming = timing;
+    },
     onNotice: (notice) => {
       const trimmed = notice.trim();
       if (!trimmed) {
@@ -518,6 +523,7 @@ async function runTurn(
       /* persisted per-turn meta: the live view re-renders its final state from
          this (same source as history) so live and refreshed views never diverge */
       meta: parseMessageMeta(lastAssistant?.meta_json ?? null),
+      timing: turnTiming,
       tokenEstimate: lastAssistant?.token_estimate ?? null,
       createdAt: lastAssistant?.created_at ?? null,
       status: {

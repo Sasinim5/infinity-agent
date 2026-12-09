@@ -231,6 +231,10 @@ function normalizeVectorUsage(raw: unknown): Usage | undefined {
   const usage = raw as Record<string, unknown>;
   const inputTokens =
     typeof usage.input_tokens === "number" ? usage.input_tokens : undefined;
+  const cachedInputTokens =
+    typeof usage.cache_read_input_tokens === "number"
+      ? usage.cache_read_input_tokens
+      : undefined;
   const outputTokens =
     typeof usage.output_tokens === "number" ? usage.output_tokens : undefined;
   const totalTokens =
@@ -246,6 +250,7 @@ function normalizeVectorUsage(raw: unknown): Usage | undefined {
   }
   return {
     inputTokens,
+    cachedInputTokens,
     outputTokens,
     totalTokens,
   };

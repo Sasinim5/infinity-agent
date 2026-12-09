@@ -47,6 +47,9 @@ interface ResponsesStreamEvent {
     error?: { code?: string; message?: string } | null;
     usage?: {
       input_tokens?: number;
+      input_tokens_details?: {
+        cached_tokens?: number;
+      };
       output_tokens?: number;
       total_tokens?: number;
     };
@@ -167,6 +170,9 @@ function mapUsage(
   raw:
     | {
         input_tokens?: number;
+        input_tokens_details?: {
+          cached_tokens?: number;
+        };
         output_tokens?: number;
         total_tokens?: number;
       }
@@ -177,6 +183,7 @@ function mapUsage(
   }
   return {
     inputTokens: raw.input_tokens,
+    cachedInputTokens: raw.input_tokens_details?.cached_tokens,
     outputTokens: raw.output_tokens,
     totalTokens: raw.total_tokens,
   };

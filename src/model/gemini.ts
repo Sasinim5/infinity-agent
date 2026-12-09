@@ -152,6 +152,7 @@ function buildRequest(
 
 interface GeminiUsageMetadata {
   promptTokenCount?: number;
+  cachedContentTokenCount?: number;
   candidatesTokenCount?: number;
   totalTokenCount?: number;
 }
@@ -376,6 +377,7 @@ export class GeminiModel implements ModelPort {
       if (payload.usageMetadata) {
         const usage: Usage = {
           inputTokens: payload.usageMetadata.promptTokenCount,
+          cachedInputTokens: payload.usageMetadata.cachedContentTokenCount,
           outputTokens: payload.usageMetadata.candidatesTokenCount,
           totalTokens: payload.usageMetadata.totalTokenCount,
         };
