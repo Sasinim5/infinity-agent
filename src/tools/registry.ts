@@ -21,6 +21,7 @@ import type { TopicTodoItem } from "../topics/topics";
 import { redactSecrets } from "../util/redact";
 import { assertPathReadable, assertWithinCwd } from "../util/paths";
 import { killProcessTree } from "../util/processTree";
+import { clampShellTimeoutSec } from "./shell";
 import { WebClient } from "./web";
 import { browserEvalApprovalSummary, getDesktopBrowserTools } from "./browser";
 
@@ -1202,8 +1203,8 @@ export class ToolRegistry {
           name: "shell",
           description:
             process.platform === "win32"
-              ? "Run a shell command in the session cwd. Shell: Windows PowerShell (use PowerShell syntax)."
-              : "Run a shell command in the session cwd. Shell: bash (use POSIX shell syntax).",
+              ? "Run a shell command in the session cwd. Shell: Windows PowerShell (use PowerShell syntax). timeoutSec range: 1-600 (default 120)."
+              : "Run a shell command in the session cwd. Shell: bash (use POSIX shell syntax). timeoutSec range: 1-600 (default 120).",
           parameters: {
             type: "object",
             properties: {
@@ -1220,7 +1221,7 @@ export class ToolRegistry {
         if (!command) {
           throw new Error("command is required");
         }
-        const timeoutSec = this.readInteger(args, "timeoutSec") ?? 120;
+        const timeoutSec = clampShellTimeoutSec(this.readInteger(args, "timeoutSec"));
         const result = await this.runShell(command, timeoutSec, ctx.cwd, ctx.signal);
         return [
           `exit_code: ${result.exitCode}`,
@@ -1973,12 +1974,18 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       stderr += chunk.toString();
     });
 
-    const timeoutMs = Math.max(1, timeoutSec) * 1000;
+    const timeoutMs = timeoutSec * 1000;
     let timedOut = false;
     let aborted = false;
+    let forcedExit = false;
+    let forceSettleRequestedEarly = false;
+    let requestForceSettle = () => {
+      forceSettleRequestedEarly = true;
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       this.killShellTree(child);
+      requestForceSettle();
     }, timeoutMs);
     // Abort propagation: stop/cancel (turn abort, task cancel, liveness
     // dead-detection) kills the in-flight process tree immediately instead of
@@ -1986,6 +1993,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     const onAbort = () => {
       aborted = true;
       this.killShellTree(child);
+      requestForceSettle();
     };
     if (signal?.aborted) {
       onAbort();
@@ -1993,15 +2001,78 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       signal?.addEventListener("abort", onAbort, { once: true });
     }
 
-    const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
-      child.on("error", rejectExit);
-      child.on("close", (code) => resolveExit(code ?? -1));
-    }).finally(() => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      if (child.pid) {
-        ToolRegistry.liveShellPids.delete(child.pid);
+    const exitCode = await new Promise<number>((resolveExit) => {
+      let settled = false;
+      let closeObserved = false;
+      let exitCodeFromExit: number | null = null;
+      let exitWaitTimer: ReturnType<typeof setTimeout> | null = null;
+      let forceSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (code: number) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (exitWaitTimer) {
+          clearTimeout(exitWaitTimer);
+        }
+        if (forceSettleTimer) {
+          clearTimeout(forceSettleTimer);
+        }
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (child.pid) {
+          ToolRegistry.liveShellPids.delete(child.pid);
+        }
+        resolveExit(code);
+      };
+
+      const forceResolve = () => {
+        if (settled) {
+          return;
+        }
+        forcedExit = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(exitCodeFromExit ?? -1);
+      };
+
+      const beginForcedSettle = () => {
+        if (forceSettleTimer || settled) {
+          return;
+        }
+        forceSettleTimer = setTimeout(forceResolve, 2000);
+      };
+      requestForceSettle = beginForcedSettle;
+      if (forceSettleRequestedEarly) {
+        beginForcedSettle();
       }
+
+      child.on("error", (error) => {
+        stderr += `\n[process error: ${error.message}]`;
+        beginForcedSettle();
+      });
+      child.on("exit", (code) => {
+        exitCodeFromExit = code ?? -1;
+        if (closeObserved) {
+          finish(exitCodeFromExit);
+          return;
+        }
+        if (exitWaitTimer) {
+          clearTimeout(exitWaitTimer);
+        }
+        exitWaitTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          stderr +=
+            "\n[process exited but its output pipe is still held — a background child process may still be running]";
+          finish(exitCodeFromExit ?? -1);
+        }, 1500);
+      });
+      child.on("close", (code) => {
+        closeObserved = true;
+        finish(code ?? exitCodeFromExit ?? -1);
+      });
     });
 
     if (timedOut) {
@@ -2009,6 +2080,9 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     }
     if (aborted) {
       stderr += `\n[aborted — process tree killed]`;
+    }
+    if (forcedExit) {
+      stderr += "\n[forced settle after process-tree kill]";
     }
     return { exitCode, stdout, stderr };
   }
