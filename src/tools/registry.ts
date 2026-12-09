@@ -142,6 +142,11 @@ interface ToolTurnContext {
 interface RunningShellHandle {
   child: ReturnType<typeof spawn>;
   startedAt: number;
+  command: string;
+  timeoutSec: number;
+  outputTailLines: string[];
+  outputTailCarry: string;
+  lastOutputAt: number | null;
   sessionId?: string;
   taskId?: number;
   kill: () => void;
@@ -2190,6 +2195,39 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     return true;
   }
 
+  static getLiveShellSnapshot(callId: string): {
+    pid: number | null;
+    startedAt: number;
+    command: string;
+    timeoutSec: number;
+    outputTailLines: string[];
+    lastOutputAt: number | null;
+  } | null {
+    const handle = ToolRegistry.liveShellCalls.get(callId);
+    if (!handle) {
+      return null;
+    }
+    const tail = [...handle.outputTailLines];
+    if (handle.outputTailCarry.trim()) {
+      tail.push(
+        handle.outputTailCarry.length > 200
+          ? `${handle.outputTailCarry.slice(0, 200)}…`
+          : handle.outputTailCarry,
+      );
+    }
+    if (tail.length > 20) {
+      tail.splice(0, tail.length - 20);
+    }
+    return {
+      pid: handle.child.pid ?? null,
+      startedAt: handle.startedAt,
+      command: handle.command,
+      timeoutSec: handle.timeoutSec,
+      outputTailLines: tail,
+      lastOutputAt: handle.lastOutputAt,
+    };
+  }
+
   private async runShell(
     command: string,
     timeoutSec: number,
@@ -2226,6 +2264,11 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       ToolRegistry.liveShellCalls.set(callId, {
         child,
         startedAt,
+        command,
+        timeoutSec,
+        outputTailLines: [],
+        outputTailCarry: "",
+        lastOutputAt: null,
         sessionId: this.turnContext?.sessionId,
         ...(typeof this.turnContext?.taskId === "number"
           ? { taskId: this.turnContext.taskId }
@@ -2238,11 +2281,37 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     }
     let stdout = "";
     let stderr = "";
+    const pushOutputTail = (text: string) => {
+      if (!callId || !text) {
+        return;
+      }
+      const handle = ToolRegistry.liveShellCalls.get(callId);
+      if (!handle) {
+        return;
+      }
+      handle.lastOutputAt = Date.now();
+      const joined = `${handle.outputTailCarry}${text}`;
+      const normalized = joined.replace(/\r\n/g, "\n");
+      const lines = normalized.split("\n");
+      handle.outputTailCarry = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.length > 200 ? `${line.slice(0, 200)}…` : line;
+        handle.outputTailLines.push(trimmed);
+      }
+      if (handle.outputTailLines.length > 20) {
+        handle.outputTailLines.splice(0, handle.outputTailLines.length - 20);
+      }
+      ToolRegistry.liveShellCalls.set(callId, handle);
+    };
     child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdout += chunk.toString();
+      const text = chunk.toString();
+      stdout += text;
+      pushOutputTail(text);
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderr += chunk.toString();
+      const text = chunk.toString();
+      stderr += text;
+      pushOutputTail(text);
     });
 
     const timeoutMs = timeoutSec * 1000;

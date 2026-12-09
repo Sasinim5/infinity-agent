@@ -265,9 +265,16 @@ const supervisorChecksRunning = new Set<string>();
 const supervisorLastCheckAt = new Map<string, number>();
 const supervisorNextCheckAt = new Map<string, number>();
 const supervisorLongCalls = new Map<string, Map<string, RunningCallSnapshot>>();
+const chainLastActivityAt = new Map<string, number>();
+const supervisorCpuSamples = new Map<string, { sampledAtMs: number; totalCpuMs: number }>();
+const pendingProgressSummaries = new Map<string, string>();
 
 function chainKey(sessionId: string, topicId: string): string {
   return `${sessionId}:${topicId}`;
+}
+
+function markChainActivity(sessionId: string, topicId: string, atMs = Date.now()): void {
+  chainLastActivityAt.set(chainKey(sessionId, topicId), atMs);
 }
 
 function getOrCreateChain(sessionId: string, topicId: string): AutoContinueChainState {
@@ -286,11 +293,14 @@ function getOrCreateChain(sessionId: string, topicId: string): AutoContinueChain
 }
 
 function resetChainOnUserMessage(sessionId: string, topicId: string): void {
-  autoContinueChains.set(chainKey(sessionId, topicId), {
+  const key = chainKey(sessionId, topicId);
+  autoContinueChains.set(key, {
     startedAt: Date.now(),
     continuationTurns: 0,
     stoppedUntilUser: false,
   });
+  pendingProgressSummaries.delete(key);
+  markChainActivity(sessionId, topicId);
 }
 
 function stopChainUntilNextUser(sessionId: string, topicId: string): void {
@@ -341,6 +351,205 @@ function broadcastQueueState(hub: Hub, sessionId: string): void {
 
 function openTodos(topic: TopicRow): Array<{ content: string; status: string }> {
   return parseTopicTodos(topic).filter((todo) => todo.status === "pending" || todo.status === "in_progress");
+}
+
+function currentOpenTodos(topic: TopicRow): Array<{ content: string; status: string }> {
+  return openTodos(topic);
+}
+
+function estimateTokenCount(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function appendSupervisorNotice(
+  ctx: AppContext,
+  hub: Hub,
+  topic: TopicRow,
+  text: string,
+  extraMeta?: Record<string, unknown>,
+): void {
+  const clean = text.trim();
+  if (!clean) {
+    return;
+  }
+  ctx.store.addMessage({
+    sessionId: topic.session_id,
+    topicId: topic.id,
+    role: "assistant",
+    origin: "system",
+    content: clean,
+    reasoning: null,
+    tokenEstimate: estimateTokenCount(clean),
+    meta: {
+      supervisorNotice: true,
+      memorySafe: true,
+      ...extraMeta,
+    },
+  });
+  hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+}
+
+function summarizeArgsForDisplay(argumentsText: string, maxLen = 220): string {
+  const trimmed = argumentsText.trim();
+  if (!trimmed) {
+    return "{}";
+  }
+  const compact = trimmed.replace(/\s+/g, " ");
+  return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
+}
+
+function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | null {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+
+  function extractWrittenPathsFromToolArgs(toolName: string, argumentsText: string): string[] {
+    const tool = toolName.toLowerCase();
+    const writeLike = new Set(["write", "patch", "edit", "mv", "cp", "mkdir", "todo_write", "file_write"]);
+    if (!writeLike.has(tool)) {
+      return [];
+    }
+    try {
+      const parsed = JSON.parse(argumentsText) as Record<string, unknown>;
+      const out: string[] = [];
+      const visit = (value: unknown, keyHint?: string) => {
+        if (typeof value === "string") {
+          const key = (keyHint ?? "").toLowerCase();
+          if (key.includes("path") || key.includes("file") || key === "target" || key === "dest") {
+            out.push(value);
+          }
+          return;
+        }
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            visit(item, keyHint);
+          }
+          return;
+        }
+        if (value && typeof value === "object") {
+          for (const [k, child] of Object.entries(value as Record<string, unknown>)) {
+            visit(child, k);
+          }
+        }
+      };
+      visit(parsed);
+      return [...new Set(out)].slice(0, 10);
+    } catch {
+      return [];
+    }
+  }
+
+  function summarizeTurnProgress(
+    ctx: AppContext,
+    topicId: string,
+    userMessageId: number | null,
+  ): string | null {
+    if (typeof userMessageId !== "number") {
+      return null;
+    }
+    const events = ctx.store.getToolEventsForTurn(topicId, userMessageId);
+    if (events.length === 0) {
+      return null;
+    }
+    const lines: string[] = [];
+    const written = new Set<string>();
+    for (const event of events.slice(0, 20)) {
+      const args = summarizeArgsForDisplay(event.arguments, 120);
+      lines.push(
+        `${event.tool_name}(${args}) => ${event.is_error ? "fail" : "ok"}`,
+      );
+      for (const path of extractWrittenPathsFromToolArgs(event.tool_name, event.arguments)) {
+        written.add(path);
+      }
+    }
+    const files = [...written].slice(0, 12);
+    const filePart = files.length > 0 ? ` Files touched: ${files.join(", ")}.` : "";
+    return `Tool progress: ${lines.join(" | ")}.${filePart}`;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.observations_for_main) || !Array.isArray(record.calls)) {
+    return null;
+  }
+  const calls = (record.calls as unknown[])
+    .filter((entry): entry is { id: string; decision: "wait" | "terminate"; reason: string } =>
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof (entry as { id?: unknown }).id === "string" &&
+      ((entry as { decision?: unknown }).decision === "wait" ||
+        (entry as { decision?: unknown }).decision === "terminate") &&
+      typeof (entry as { reason?: unknown }).reason === "string")
+    .map((entry) => ({
+      id: entry.id,
+      decision: entry.decision,
+      reason: entry.reason.trim() || "supervisor decision",
+    }));
+  return {
+    observations_for_main: (record.observations_for_main as unknown[])
+      .filter((v): v is string => typeof v === "string")
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0),
+    calls,
+    next_check_seconds:
+      typeof record.next_check_seconds === "number" && Number.isFinite(record.next_check_seconds)
+        ? record.next_check_seconds
+        : null,
+  };
+}
+
+function getTaskLastActivityMs(ctx: AppContext, sessionId: string, topicId: string): number | null {
+  const row = ctx.store.db
+    .query(
+      "SELECT MAX(updated_at) as ts FROM tasks WHERE session_id = ?1 AND parent_topic_id = ?2",
+    )
+    .get(sessionId, topicId) as { ts: string | null };
+  if (!row?.ts) {
+    return null;
+  }
+  const ms = Date.parse(row.ts);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isTopicTurnRunning(sessionId: string, topicId: string): boolean {
+  return activeTurns.has(lockKey(sessionId, topicId));
+}
+
+function sampleProcessTreeCpuMs(pid: number): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    const script = `$root=${pid};` +
+      `$procs=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,KernelModeTime,UserModeTime;` +
+      `$ids=New-Object 'System.Collections.Generic.HashSet[int]';` +
+      `$null=$ids.Add([int]$root);` +
+      `$changed=$true;` +
+      `while($changed){$changed=$false;foreach($p in $procs){if($ids.Contains([int]$p.ParentProcessId) -and -not $ids.Contains([int]$p.ProcessId)){$null=$ids.Add([int]$p.ProcessId);$changed=$true;}}}` +
+      `$sum=0;foreach($p in $procs){if($ids.Contains([int]$p.ProcessId)){$sum += [int64]$p.KernelModeTime + [int64]$p.UserModeTime}};` +
+      `Write-Output $sum`;
+    const proc = Bun.spawnSync({
+      cmd: ["powershell", "-NoProfile", "-Command", script],
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 5000,
+    });
+    if (proc.exitCode !== 0) {
+      return null;
+    }
+    const text = proc.stdout.toString().trim();
+    const ticks = Number(text);
+    if (!Number.isFinite(ticks)) {
+      return null;
+    }
+    return Math.max(0, ticks / 10_000);
+  } catch {
+    return null;
+  }
 }
 
 function autoContinueStopNotice(hub: Hub, textZh: string, textEn: string): void {
@@ -497,6 +706,7 @@ function scheduleAutoContinue(input: {
     );
     if (started) {
       chain.continuationTurns += 1;
+      markChainActivity(session.id, refreshedTopic.id);
       void ctx.logger.log("auto_continue", {
         session_id: session.id,
         topic_id: refreshedTopic.id,
@@ -504,50 +714,6 @@ function scheduleAutoContinue(input: {
         done: check.progress.completed,
         total: check.progress.total,
       });
-    }
-
-    function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | null {
-      let parsed: unknown = null;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        return null;
-      }
-      if (!parsed || typeof parsed !== "object") {
-        return null;
-      }
-      const record = parsed as Record<string, unknown>;
-      if (!Array.isArray(record.observations_for_main) || !Array.isArray(record.calls)) {
-        return null;
-      }
-      const calls = (record.calls as unknown[])
-        .filter((entry): entry is { id: string; decision: "wait" | "terminate"; reason: string } =>
-          typeof entry === "object" &&
-          entry !== null &&
-          typeof (entry as { id?: unknown }).id === "string" &&
-          ((entry as { decision?: unknown }).decision === "wait" || (entry as { decision?: unknown }).decision === "terminate") &&
-          typeof (entry as { reason?: unknown }).reason === "string",
-        )
-        .map((entry) => ({
-          id: entry.id,
-          decision: entry.decision,
-          reason: entry.reason.trim() || "supervisor decision",
-        }));
-      return {
-        observations_for_main: (record.observations_for_main as unknown[])
-          .filter((v): v is string => typeof v === "string")
-          .map((v) => v.trim())
-          .filter((v) => v.length > 0),
-        calls,
-        next_check_seconds:
-          typeof record.next_check_seconds === "number" && Number.isFinite(record.next_check_seconds)
-            ? record.next_check_seconds
-            : null,
-      };
-    }
-
-    function currentOpenTodos(topic: TopicRow): Array<{ content: string; status: string }> {
-      return openTodos(topic);
     }
   }, 2000);
   autoContinueCountdowns.set(chainKey(session.id, topic.id), {
@@ -641,22 +807,82 @@ async function runSupervisorHealthCheck(input: {
   const { ctx, hub, approvals, session, topic, chain, trigger } = input;
   const key = chainKey(session.id, topic.id);
   const nowMs = Date.now();
+  const turnRunning = isTopicTurnRunning(session.id, topic.id);
   const runningCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])].map((call) => {
+    let updated: RunningCallSnapshot = { ...call };
+    if (call.kind === "tool" && call.id.startsWith("tool:")) {
+      const shellCallId = call.id.slice("tool:".length);
+      const shell = ToolRegistry.getLiveShellSnapshot(shellCallId);
+      if (shell) {
+        const totalCpuMs = shell.pid ? sampleProcessTreeCpuMs(shell.pid) : null;
+        const previous = supervisorCpuSamples.get(call.id);
+        let cpuBusy: boolean | null = null;
+        let cpuDeltaMs: number | null = null;
+        if (totalCpuMs !== null) {
+          if (previous) {
+            cpuDeltaMs = Math.max(0, totalCpuMs - previous.totalCpuMs);
+            cpuBusy = cpuDeltaMs > 50;
+          } else {
+            cpuBusy = null;
+          }
+          supervisorCpuSamples.set(call.id, { sampledAtMs: nowMs, totalCpuMs });
+        } else {
+          cpuBusy = null;
+          cpuDeltaMs = null;
+        }
+        updated = {
+          ...updated,
+          toolName: "shell",
+          argsSummary: shell.command,
+          ownTimeoutSeconds:
+            typeof updated.ownTimeoutSeconds === "number" && updated.ownTimeoutSeconds > 0
+              ? updated.ownTimeoutSeconds
+              : shell.timeoutSec,
+          hasOutputStream: true,
+          outputTailLines: shell.outputTailLines,
+          lastOutputAtMs: shell.lastOutputAt ?? updated.lastOutputAtMs ?? null,
+          cpuBusy,
+          cpuDeltaMs,
+        };
+      } else {
+        updated = {
+          ...updated,
+          hasOutputStream: false,
+          outputTailLines: ["(no output stream)"],
+          cpuBusy: null,
+          cpuDeltaMs: null,
+        };
+      }
+    } else if (call.kind === "tool") {
+      updated = {
+        ...updated,
+        hasOutputStream: false,
+        outputTailLines: ["(no output stream)"],
+        cpuBusy: null,
+        cpuDeltaMs: null,
+      };
+    }
     const elapsedSeconds =
-      typeof call.startedAtMs === "number"
-        ? Math.max(0, Math.floor((nowMs - call.startedAtMs) / 1000))
-        : call.elapsedSeconds;
+      typeof updated.startedAtMs === "number"
+        ? Math.max(0, Math.floor((nowMs - updated.startedAtMs) / 1000))
+        : updated.elapsedSeconds;
     const secondsSinceOutput =
-      typeof call.lastOutputAtMs === "number"
-        ? Math.max(0, Math.floor((nowMs - call.lastOutputAtMs) / 1000))
-        : call.secondsSinceOutput;
+      typeof updated.lastOutputAtMs === "number"
+        ? Math.max(0, Math.floor((nowMs - updated.lastOutputAtMs) / 1000))
+        : updated.secondsSinceOutput;
     return {
-      ...call,
+      ...updated,
       elapsedSeconds,
       secondsSinceOutput,
     };
   });
   const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
+  const openTodosNow = currentOpenTodos(topic);
+  const lastTaskActivityMs = getTaskLastActivityMs(ctx, session.id, topic.id);
+  const lastActivityMs = Math.max(
+    chainLastActivityAt.get(key) ?? chain.startedAt,
+    lastTaskActivityMs ?? 0,
+  );
   const snapshot: SupervisorSnapshot = {
     sessionId: session.id,
     topicId: topic.id,
@@ -664,11 +890,13 @@ async function runSupervisorHealthCheck(input: {
     chainActive: true,
     chainStartedAtMs: chain.startedAt,
     continuationTurns: chain.continuationTurns,
-    openTodoCount: currentOpenTodos(topic).length,
+    openTodoCount: openTodosNow.length,
     doneTodoCount: progress.completed,
     totalTodoCount: progress.total,
-    hasOpenNonBlockedTodos: currentOpenTodos(topic).length > 0,
+    hasOpenNonBlockedTodos: openTodosNow.length > 0,
+    openTodoItems: openTodosNow,
     turnJustEnded: input.turnJustEnded,
+    turnRunning,
     lastCheckAtMs: supervisorLastCheckAt.get(key) ?? null,
     checkRunning: supervisorChecksRunning.has(key),
     hasPendingApproval: hasPendingApprovalForSession(approvals, session.id),
@@ -678,7 +906,7 @@ async function runSupervisorHealthCheck(input: {
     hardStopRequested: false,
     queuedCancelRequested: false,
     userOriginMessageArrived: false,
-    chainIdleSeconds: Math.floor((nowMs - Math.max(chain.startedAt, supervisorLastCheckAt.get(key) ?? chain.startedAt)) / 1000),
+    chainIdleSeconds: Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000)),
     repeatedFailureSignals: input.repeatedFailureSignals,
     taskAnomalySignals: input.taskAnomalySignals,
     runningCalls,
@@ -690,6 +918,7 @@ async function runSupervisorHealthCheck(input: {
     autoContinueMaxMinutes: ctx.config.agent.autoContinueMaxMinutes,
     autoContinueHardMaxTurns: ctx.config.agent.autoContinueHardMaxTurns,
     modelHardMaxMinutes: ctx.config.watchdog.modelHardMaxMinutes,
+    modelSuspectSeconds: ctx.config.watchdog.modelSuspectSeconds,
   };
 
   const prePlan = planSupervisorAction(snapshot, cfg, null);
@@ -698,8 +927,10 @@ async function runSupervisorHealthCheck(input: {
   }
   supervisorChecksRunning.add(key);
   supervisorLastCheckAt.set(key, nowMs);
+  const checkStartedAt = Date.now();
   let modelResult: SupervisorHealthOutput | null = null;
-  let fallback = false;
+  let fallback = !prePlan.shouldCallModel;
+  let supervisorFailed = false;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
   let modelInfo: { model: ReturnType<AppContext["getModel"]>; name: string };
@@ -707,6 +938,7 @@ async function runSupervisorHealthCheck(input: {
     modelInfo = ctx.getSupervisorModel();
   } catch (error) {
     fallback = true;
+    supervisorFailed = true;
     await ctx.logger.log("supervisor_error", {
       session_id: session.id,
       topic_id: topic.id,
@@ -714,15 +946,36 @@ async function runSupervisorHealthCheck(input: {
     });
     modelInfo = { model: ctx.getModel(), name: ctx.currentMainModel };
   }
-  const open = currentOpenTodos(topic);
+  const open = openTodosNow;
   const callsSummary = runningCalls
-    .map((call) => `${call.id}:${call.kind}:elapsed=${call.elapsedSeconds}s:cpu=${call.cpuBusy === null ? "unknown" : call.cpuBusy ? "busy" : "idle"}`)
+    .map((call) => {
+      const outputTail = (call.outputTailLines ?? []).slice(-20).join("\n");
+      const cpuText =
+        call.cpuBusy === null
+          ? "unknown"
+          : call.cpuBusy
+            ? `busy (deltaMs=${Math.round(call.cpuDeltaMs ?? 0)})`
+            : `idle (deltaMs=${Math.round(call.cpuDeltaMs ?? 0)})`;
+      return [
+        `- id=${call.id}`,
+        `  kind=${call.kind}`,
+        `  tool=${call.toolName ?? "(n/a)"}`,
+        `  args=${call.argsSummary ?? "(n/a)"}`,
+        `  elapsedSeconds=${call.elapsedSeconds}`,
+        `  ownTimeoutSeconds=${call.ownTimeoutSeconds ?? "(none)"}`,
+        `  secondsSinceOutput=${call.secondsSinceOutput ?? "(unknown)"}`,
+        `  cpu=${cpuText}`,
+        `  outputTail:\n${outputTail || "(empty)"}`,
+      ].join("\n");
+    })
     .join("\n");
   const prompt = [
     "You are a health supervisor. Output JSON only:",
     '{"observations_for_main":["..."],"calls":[{"id":"...","decision":"wait|terminate","reason":"..."}],"next_check_seconds":null|N}',
     "Focus only on health signals and stuck risk. Do not review quality/design.",
+    "Facts only. No advice. No quality critique. Keep observations concise.",
     `Trigger=${trigger}`,
+    `TurnRunning=${turnRunning}`,
     `OpenTodos=${open.length}`,
     `Goal=${ctx.store.getSupervisorChain(topic.id)?.goal_text ?? ""}`,
     `RunningCalls:\n${callsSummary || "(none)"}`,
@@ -739,10 +992,17 @@ async function runSupervisorHealthCheck(input: {
       modelResult = parseSupervisorHealthOutput(result.text);
       if (!modelResult) {
         fallback = true;
+        supervisorFailed = true;
+        await ctx.logger.log("supervisor_error", {
+          session_id: session.id,
+          topic_id: topic.id,
+          message: "invalid supervisor JSON",
+        });
       }
     }
   } catch (error) {
     fallback = true;
+    supervisorFailed = true;
     await ctx.logger.log("supervisor_error", {
       session_id: session.id,
       topic_id: topic.id,
@@ -752,11 +1012,19 @@ async function runSupervisorHealthCheck(input: {
     supervisorChecksRunning.delete(key);
   }
   const plan = planSupervisorAction(snapshot, cfg, fallback ? null : modelResult);
+  for (const rejected of plan.rejectedTerminations) {
+    await ctx.logger.log("supervisor_terminate_rejected", {
+      session_id: session.id,
+      topic_id: topic.id,
+      call_id: rejected.id,
+      reason: rejected.reason,
+    });
+  }
   const chainRow = ctx.store.getSupervisorChain(topic.id);
   if (chainRow) {
     ctx.store.patchSupervisorChain(topic.id, {
-      supervisorState: fallback ? "error" : plan.observationsForMain.length > 0 ? "attention" : "ok",
-      supervisorError: fallback ? "fallback in use" : null,
+      supervisorState: supervisorFailed ? "error" : plan.observationsForMain.length > 0 ? "attention" : "ok",
+      supervisorError: supervisorFailed ? "fallback in use" : null,
     });
   }
   ctx.store.addSupervisorDecision({
@@ -768,7 +1036,7 @@ async function runSupervisorHealthCheck(input: {
     observations: plan.observationsForMain,
     signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
     model: modelInfo.name,
-    latencyMs: null,
+    latencyMs: Math.max(0, Date.now() - checkStartedAt),
     inputTokens,
     outputTokens,
   });
@@ -780,18 +1048,16 @@ async function runSupervisorHealthCheck(input: {
     }
     if (action.id.startsWith("tool:")) {
       ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
-      hub.broadcast({
-        type: "toast",
-        level: "warn",
-        text: `[监工] 已终止 ${action.id}: ${action.reason}`,
+      appendSupervisorNotice(ctx, hub, topic, `[监工] 已终止 ${action.id}: ${action.reason}`, {
+        supervisorTermination: true,
+        terminatedCallId: action.id,
       });
     } else if (action.id.startsWith("model:")) {
       const runtime = ctx.runtimes.get(session.id);
       runtime?.abortModelRequest(topic.id);
-      hub.broadcast({
-        type: "toast",
-        level: "warn",
-        text: `[监工] 已终止 ${action.id}: ${action.reason}`,
+      appendSupervisorNotice(ctx, hub, topic, `[监工] 已终止 ${action.id}: ${action.reason}`, {
+        supervisorTermination: true,
+        terminatedCallId: action.id,
       });
     }
   }
@@ -801,23 +1067,32 @@ async function runSupervisorHealthCheck(input: {
     supervisorNextCheckAt.delete(key);
   }
   if (plan.continuationMessage) {
-    if (canStartTurn(session.id, topic.id)) {
-      const ok = await startTurn(
+    const carry = pendingProgressSummaries.get(key);
+    const pinnedTail =
+      `${plan.continuationMessage}\n\nPinned goal: ${chainRow?.goal_text ?? "(none)"}\nOpen todos: ${open
+        .map((todo, idx) => `${idx + 1}. [${todo.status}] ${todo.content}`)
+        .join(" | ")}` +
+      (carry ? `\n\n${carry}` : "");
+    if (turnRunning) {
+      if (input.repeatedFailureSignals.length > 0) {
+        const runtime = ctx.runtimes.get(session.id);
+        runtime?.queueSteer(topic.id, pinnedTail, "system");
+      }
+    } else {
+      scheduleAutoContinue({
         ctx,
         hub,
         approvals,
         session,
-        `${plan.continuationMessage}\n\nPinned goal: ${chainRow?.goal_text ?? "(none)"}\nOpen todos: ${open.map((todo, idx) => `${idx + 1}. [${todo.status}] ${todo.content}`).join(" | ")}`,
-        topic.id,
-        undefined,
-        "system",
-      );
-      if (ok) {
-        chain.continuationTurns += 1;
+        topic,
+        chain,
+        open,
+        progress,
+        text: pinnedTail,
+      });
+      if (carry) {
+        pendingProgressSummaries.delete(key);
       }
-    } else {
-      const runtime = ctx.runtimes.get(session.id);
-      runtime?.queueSteer(topic.id, plan.continuationMessage, "system");
     }
   }
 }
@@ -842,6 +1117,8 @@ async function runTurn(
   let conflictCheckCount = 0;
   let turnTiming: TurnTimingSummary | null = null;
   let successfulToolCalls = 0;
+  let endedByWatchdog = false;
+  let endedByUserStop = false;
   const startedToolCalls: Array<{ callId: string; name: string }> = [];
   const failureCounter = new Map<string, number>();
   const repeatedFailureSignals: string[] = [];
@@ -872,6 +1149,19 @@ async function runTurn(
         const key = chainKey(sessionId, currentTopicId);
         const calls = supervisorLongCalls.get(key) ?? new Map<string, RunningCallSnapshot>();
         let ownTimeoutSeconds: number | null = null;
+        const argsSummary = summarizeArgsForDisplay(info.argumentsText);
+        const isShell = info.name === "shell";
+        const shellCommand = (() => {
+          if (!isShell) {
+            return undefined;
+          }
+          try {
+            const parsed = JSON.parse(info.argumentsText || "{}") as { command?: unknown };
+            return typeof parsed.command === "string" ? parsed.command : undefined;
+          } catch {
+            return undefined;
+          }
+        })();
         if (info.name === "shell") {
           try {
             const parsed = JSON.parse(info.argumentsText || "{}") as { timeoutSec?: number };
@@ -885,11 +1175,16 @@ async function runTurn(
         calls.set(`tool:${info.callId}`, {
           id: `tool:${info.callId}`,
           kind: "tool",
+          toolName: info.name,
+          argsSummary: shellCommand ? summarizeArgsForDisplay(shellCommand, 400) : argsSummary,
           elapsedSeconds: 0,
           startedAtMs: Date.now(),
-          secondsSinceOutput: 0,
-          lastOutputAtMs: Date.now(),
+          secondsSinceOutput: isShell ? 0 : null,
+          lastOutputAtMs: isShell ? Date.now() : null,
+          hasOutputStream: isShell,
+          outputTailLines: isShell ? [] : ["(no output stream)"],
           cpuBusy: null,
+          cpuDeltaMs: null,
           ownTimeoutSeconds,
           nextPatrolAt: supervisorNextCheckAt.get(key) ?? null,
         });
@@ -927,6 +1222,7 @@ async function runTurn(
       if (currentTopicId) {
         const calls = supervisorLongCalls.get(chainKey(sessionId, currentTopicId));
         calls?.delete(`tool:${callId}`);
+        supervisorCpuSamples.delete(`tool:${callId}`);
       }
       const preview = redactSecrets(event.result.slice(0, 2000));
       hub.broadcast({
@@ -1005,11 +1301,16 @@ async function runTurn(
       calls.set(id, {
         id,
         kind: "model",
+        toolName: "model",
+        argsSummary: `turn=${turnId},step=${step}`,
         elapsedSeconds: 0,
         startedAtMs: Date.now(),
         secondsSinceOutput: 0,
         lastOutputAtMs: Date.now(),
+        hasOutputStream: true,
+        outputTailLines: [],
         cpuBusy: null,
+        cpuDeltaMs: null,
         ownTimeoutSeconds: null,
         nextPatrolAt: supervisorNextCheckAt.get(key) ?? null,
       });
@@ -1037,6 +1338,7 @@ async function runTurn(
       }
       const calls = supervisorLongCalls.get(chainKey(sessionId, currentTopicId));
       calls?.delete(`model:${turnId}:${step}`);
+      supervisorCpuSamples.delete(`model:${turnId}:${step}`);
     },
     onNotice: (notice) => {
       const trimmed = notice.trim();
@@ -1058,11 +1360,16 @@ async function runTurn(
         calls.set(id, {
           id,
           kind: "tool",
+          toolName: tool,
+          argsSummary: summarizeArgsForDisplay(JSON.stringify(args)),
           elapsedSeconds: 0,
           startedAtMs: Date.now(),
-          secondsSinceOutput: 0,
-          lastOutputAtMs: Date.now(),
+          secondsSinceOutput: null,
+          lastOutputAtMs: null,
+          hasOutputStream: false,
+          outputTailLines: ["(no output stream)"],
           cpuBusy: null,
+          cpuDeltaMs: null,
           ownTimeoutSeconds: null,
           nextPatrolAt: null,
         });
@@ -1118,10 +1425,13 @@ async function runTurn(
   }
 
   if (errorText) {
+    endedByUserStop = /aborted/i.test(errorText);
     hub.broadcast({ type: "turn.error", sessionId, turnId, error: redactSecrets(errorText) });
   } else {
     const topic = forceTopic ?? runtime.state.currentTopic;
     const lastAssistant = topic ? ctx.store.getLastAssistantMessage(topic.id) : null;
+    const parsedMeta = parseMessageMeta(lastAssistant?.meta_json ?? null) as Record<string, unknown> | null;
+    endedByWatchdog = parsedMeta?.watchdogEnded === true;
     hub.broadcast({
       type: "turn.end",
       sessionId,
@@ -1130,7 +1440,7 @@ async function runTurn(
       messageId: lastAssistant?.id ?? null,
       /* persisted per-turn meta: the live view re-renders its final state from
          this (same source as history) so live and refreshed views never diverge */
-      meta: parseMessageMeta(lastAssistant?.meta_json ?? null),
+      meta: parsedMeta,
       timing: turnTiming,
       tokenEstimate: lastAssistant?.token_estimate ?? null,
       createdAt: lastAssistant?.created_at ?? null,
@@ -1152,6 +1462,23 @@ async function runTurn(
   const topic = forceTopic ?? runtime.state.currentTopic;
   if (!topic) {
     return;
+  }
+  markChainActivity(sessionId, topic.id);
+  const chainK = chainKey(sessionId, topic.id);
+  const turnUserMessageId = ctx.store.getLastUserMessageId(topic.id);
+  const progressSummary = summarizeTurnProgress(ctx, topic.id, turnUserMessageId);
+  const abnormalTurn = endedByWatchdog || endedByUserStop;
+  if (abnormalTurn && progressSummary) {
+    const header = endedByWatchdog
+      ? "[Watchdog] The previous turn was ended after a stalled model request."
+      : "[System] The previous turn was stopped.";
+    const noticeText = `${header} Work already done in that turn: ${progressSummary}`;
+    appendSupervisorNotice(ctx, hub, topic, noticeText, {
+      watchdogEnded: endedByWatchdog,
+      userStopped: endedByUserStop,
+      turnId,
+    });
+    pendingProgressSummaries.set(chainK, noticeText);
   }
   if (origin === "user") {
     resetChainOnUserMessage(sessionId, topic.id);
@@ -1309,13 +1636,18 @@ export function startSupervisorWatchdog(
         const hasActiveTurn = activeTurnSnapshot().some(
           (turn) => turn.sessionId === sessionId && turn.topicId === topicId,
         );
+        const lastTaskActivityMs = getTaskLastActivityMs(ctx, sessionId, topicId);
+        const lastActivityMs = Math.max(
+          chainLastActivityAt.get(key) ?? chain.startedAt,
+          lastTaskActivityMs ?? 0,
+        );
         const idleCandidate =
           !hasActiveTurn &&
           !hasQueuedUserSend(sessionId) &&
           !hasPendingApprovalForSession(approvals, sessionId) &&
           !hasQueuedOrRunningTaskForTopic(ctx, sessionId, topicId) &&
           currentOpenTodos(topic).length > 0 &&
-          (Date.now() - chain.startedAt) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
+          (Date.now() - lastActivityMs) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
         const calls = supervisorLongCalls.get(key);
         const hasPatrolCandidate = [...(calls?.values() ?? [])].some((call) => {
           const elapsedSeconds =
