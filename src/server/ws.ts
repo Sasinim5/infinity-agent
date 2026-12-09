@@ -456,7 +456,7 @@ function appendSupervisorNotice(
   ctx.store.addMessage({
     sessionId: topic.session_id,
     topicId: topic.id,
-    role: "assistant",
+    role: "user",
     origin: "system",
     content: clean,
     reasoning: null,
