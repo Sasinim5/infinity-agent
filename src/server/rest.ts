@@ -592,20 +592,135 @@ export async function handleRest(
       if (!todos) {
         return jsonError("todos must be an array", 400);
       }
+      let blockedMissingReason = false;
       const cleaned = todos
         .filter(
-          (item): item is { content: string; status: "pending" | "in_progress" | "done" } =>
+          (item): item is { content: string; status: "pending" | "in_progress" | "done" | "blocked"; blocker?: string } =>
             typeof item === "object" &&
             item !== null &&
             typeof (item as Record<string, unknown>).content === "string" &&
-            ["pending", "in_progress", "done"].includes(
+            ["pending", "in_progress", "done", "blocked"].includes(
               String((item as Record<string, unknown>).status),
             ),
         )
-        .map((item) => ({ content: item.content, status: item.status }));
+        .map((item) => {
+          const blocker = typeof item.blocker === "string" ? item.blocker.trim() : "";
+          if (item.status === "blocked" && (!item.blocker || !item.blocker.trim())) {
+            blockedMissingReason = true;
+          }
+          return {
+            content: item.content,
+            status: item.status,
+            ...(item.status === "blocked" ? { blocker } : {}),
+          };
+        });
+      if (blockedMissingReason) {
+        return jsonError("blocked todo items require blocker", 400);
+      }
       ctx.topicService.setTopicTodos(topicId, cleaned);
       hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
       return json({ todos: ctx.topicService.getTopicTodos(topicId) });
+    }
+    const topicPendingItems = path.match(/^\/api\/topics\/([^/]+)\/pending-items$/);
+    if (topicPendingItems && method === "GET") {
+      const topicId = topicPendingItems[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      const items = ctx.store.listOpenUserPendingItems(topicId, 100);
+      return json({ items, openCount: items.length });
+    }
+    const resolvePendingItem = path.match(/^\/api\/pending-items\/(\d+)\/resolve$/);
+    if (resolvePendingItem && method === "POST") {
+      const id = Number(resolvePendingItem[1]);
+      if (!Number.isInteger(id) || id <= 0) {
+        return jsonError("invalid id", 400);
+      }
+      const resolved = ctx.store.resolveUserPendingItem(id);
+      if (!resolved.ok || !resolved.topicId || !resolved.sessionId) {
+        return jsonError("pending item not found", 404);
+      }
+      const openCount = ctx.store.countOpenUserPendingItems(resolved.topicId);
+      hub.broadcast({
+        type: "pending.changed",
+        sessionId: resolved.sessionId,
+        topicId: resolved.topicId,
+        openCount,
+      });
+      return json({ ok: true, sessionId: resolved.sessionId, topicId: resolved.topicId, openCount });
+    }
+    const topicSupervisor = path.match(/^\/api\/topics\/([^/]+)\/supervisor$/);
+    if (topicSupervisor && method === "GET") {
+      const topicId = topicSupervisor[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      const chain = ctx.store.getSupervisorChain(topicId);
+      const todos = ctx.topicService.getTopicTodos(topicId);
+      const done = todos.filter((t) => t.status === "done" || t.status === "blocked").length;
+      const decisions = ctx.store.listSupervisorDecisions(topicId, 50).map((row) => ({
+        id: row.id,
+        mode: row.mode,
+        status: row.status,
+        observations: (() => {
+          try {
+            return JSON.parse(row.observations_json) as string[];
+          } catch {
+            return [];
+          }
+        })(),
+        signals: (() => {
+          try {
+            return JSON.parse(row.signals_json) as string[];
+          } catch {
+            return [];
+          }
+        })(),
+        model: row.model,
+        latencyMs: row.latency_ms,
+        inputTokens: row.input_tokens,
+        outputTokens: row.output_tokens,
+        createdAt: row.created_at,
+      }));
+      const tasks = ctx.taskService
+        .listTasks(topic.session_id)
+        .filter((task) => task.parent_topic_id === topicId)
+        .map((task) => ({
+          id: task.id,
+          status: task.status,
+          revisionCount: task.revision_count,
+          updatedAt: task.updated_at,
+        }));
+      return json({
+        chain: chain
+          ? {
+              chainId: chain.chain_id,
+              goal: chain.goal_text,
+              amendments: (() => {
+                try {
+                  return JSON.parse(chain.amendments_json) as string[];
+                } catch {
+                  return [];
+                }
+              })(),
+              startedAt: chain.started_at,
+              updatedAt: chain.updated_at,
+              stoppedUntilUser: chain.stopped_until_user === 1,
+              continuationTurns: chain.continuation_turns,
+              supervisorState: chain.supervisor_state,
+              supervisorError: chain.supervisor_error,
+            }
+          : null,
+        progress: {
+          total: todos.length,
+          done,
+          open: todos.filter((t) => t.status === "pending" || t.status === "in_progress").length,
+        },
+        tasks,
+        decisions,
+      });
     }
 
     // ---- Provider quotas ----

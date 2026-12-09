@@ -1,6 +1,6 @@
 import type { ContextConfig, LanguageConfig, PersonaConfig } from "../config";
 import type { ChatMessage, ChatToolDefinition, ImageContent } from "../model/port";
-import type { AgentStore, TopicRow } from "../store/db";
+import type { AgentStore, TopicRow, UserPendingItemRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { parseTopicCard, type TopicTodoItem } from "../topics/topics";
 
@@ -61,7 +61,7 @@ function makeSystemPrompt(input: {
   ].join(" ");
   const norms = [
     "Only use information from this topic's conversation unless the user explicitly asks to reference other topics.",
-    "If uncertainty exists, ask for clarification instead of importing assumptions from other topics.",
+    "Do not import assumptions or information from other topics unless the user asks; within this topic, resolve uncertainty per the autonomy rule below.",
     "Tool usage guidance: read before edit; prefer edit_file for small precise changes; verify files after changes.",
     "Stay focused on the task — never FIX unrelated problems without asking — but if you notice related problems along the way (bugs, inconsistencies, risks in files you touch), briefly report them at the end of your answer under a short 'Noticed along the way' note so the user can decide.",
     "If a clearly better implementation choice is low-risk and reversible (e.g. an idiomatic pattern like an autoload singleton), just take it — no need to ask first; in your final answer explain what you chose, why, and how the mechanism works, and save the convention as a proposed memory fact (the user's approval will confirm it). For irreversible, destructive, or high-cost choices, still propose first and wait.",
@@ -69,7 +69,7 @@ function makeSystemPrompt(input: {
     "Anything created as scaffolding — test/verification artifacts, temporary or intermediate/transitional files (temp scripts, probes, scratch JSON, intermediate data, throwaway configs or topics) — must be fully cleaned up when testing or the task finishes, as applicable, pass or fail; prefer the OS temp directory over the workspace, never leave residue in the user's project, and never delete deliverables or files the user asked for.",
     "Route stable project-level conventions (iron rules, architecture constraints, build commands) to the workspace rules file (AGENTS.md) rather than only to memory: the rules file is always in context, memory is retrieval-gated. If the workspace has no AGENTS.md, create it yourself with the rule — no need to ask first; for edits to an existing rules file, propose the change and let the user approve it. Either way, still save a memory fact pointing to it.",
     "For multi-step tasks, maintain a todo list with todo_write and update statuses as you go. When the work ends (done, blocked, or interrupted), close the loop in the same turn: every item becomes done, or stays open with its blocker written into the item — never leave a finished turn with silent in_progress items.",
-    "When the user authorizes a large goal (e.g. 'complete the MVP'), the mandate is to FINISH it completely, not to deliver a self-chosen first batch: state the plan up front, then keep advancing autonomously through batches — when a batch's verification turn ends and the goal is still unfinished, dispatch the NEXT batch right there instead of ending with a status report. Even when details are ambiguous or would normally need confirmation, make the best-judgment assumption, record it explicitly, and KEEP GOING; only a hard blocker (missing credentials, broken environment, an action that is irreversible/destructive/high-cost — the separate propose-first rule still applies to those specific actions) may pause the work. Never pause just to report intermediate progress or to ask about non-blocking details.",
+    "When the user authorizes a large goal (e.g. 'complete the MVP'), the mandate is to FINISH it completely, not to deliver a self-chosen first batch: state the plan up front, then keep advancing autonomously through batches — when a batch's verification turn ends and the goal is still unfinished, dispatch the NEXT batch right there instead of ending with a status report. Even when details are ambiguous or would normally need confirmation, make the best-judgment assumption, record it with log_for_user, and KEEP GOING; only a hard blocker (missing credentials, broken environment, an action that is irreversible/destructive/high-cost — the separate propose-first rule still applies to those specific actions) may pause the work, and blocked todo items must be marked blocked with a blocker reason via todo_write. Provide brief progress narration only alongside the next tool call (not as a standalone report), and pair each non-blocking assumption with a log_for_user call. A reply without tool calls ends the turn — while todos remain open, never send a text-only progress/narration reply.",
     "Reply in the language of the user's latest message.",
     "Your training data may be outdated; for versions, APIs, prices and recent events, prefer provided web results or use web_search; cite URLs.",
   ];
@@ -106,9 +106,30 @@ function buildTodoBlock(todos: TopicTodoItem[]): string {
     return "";
   }
   const lines = todos.map((todo, index) => {
+    if (todo.status === "blocked" && todo.blocker) {
+      return `${index + 1}. [blocked] ${todo.content} (blocker: ${todo.blocker})`;
+    }
     return `${index + 1}. [${todo.status}] ${todo.content}`;
   });
   return ["Current todo list", ...lines].join("\n");
+}
+
+function buildPendingItemsBlock(rows: UserPendingItemRow[]): string {
+  if (rows.length === 0) {
+    return "";
+  }
+  const lines = rows.map((row, index) => {
+    const tail: string[] = [];
+    if (row.chosen_default) {
+      tail.push(`default: ${row.chosen_default}`);
+    }
+    if (row.impact) {
+      tail.push(`impact: ${row.impact}`);
+    }
+    const extras = tail.length > 0 ? ` (${tail.join("; ")})` : "";
+    return `${index + 1}. [${row.kind}] ${row.summary}${extras}`;
+  });
+  return ["[Items logged for the user (open)]", ...lines].join("\n");
 }
 
 function buildGlobalTailBlock(lines: string[]): string {
@@ -146,6 +167,8 @@ export function buildMainContext(input: {
   pendingVerificationsBlock?: string;
   topicTodos?: TopicTodoItem[];
   todoTokenBudget?: number;
+  pendingItems?: UserPendingItemRow[];
+  pendingItemsTokenBudget?: number;
 }): BuiltContext {
   const { store, sessionId, topic, userMessage, config } = input;
   const messages: ChatMessage[] = [];
@@ -316,6 +339,19 @@ export function buildMainContext(input: {
         source: "topic-todos",
         tokens: todoTokens,
       });
+    }
+    const pendingItemsBlock = buildPendingItemsBlock(input.pendingItems ?? []);
+    if (pendingItemsBlock) {
+      const pendingTokens = estimateTokens(pendingItemsBlock);
+      if (pendingTokens <= (input.pendingItemsTokenBudget ?? 400)) {
+        contextBlocks.push(pendingItemsBlock);
+        tokenEstimate += pendingTokens;
+        composition.push({
+          block: "pending-items",
+          source: "user-pending-items",
+          tokens: pendingTokens,
+        });
+      }
     }
   }
 

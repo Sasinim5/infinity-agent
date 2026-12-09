@@ -59,11 +59,12 @@ export function parseTopicCard(topic: TopicRow): TopicCard {
   }
 }
 
-export type TopicTodoStatus = "pending" | "in_progress" | "done";
+export type TopicTodoStatus = "pending" | "in_progress" | "done" | "blocked";
 
 export interface TopicTodoItem {
   content: string;
   status: TopicTodoStatus;
+  blocker?: string;
 }
 
 export function parseTopicTodos(topic: TopicRow): TopicTodoItem[] {
@@ -74,17 +75,21 @@ export function parseTopicTodos(topic: TopicRow): TopicTodoItem[] {
     }
     const items = parsed
       .filter(
-        (item): item is { content: string; status: TopicTodoStatus } =>
+        (item): item is { content: string; status: TopicTodoStatus; blocker?: string } =>
           typeof item === "object" &&
           item !== null &&
           typeof (item as Record<string, unknown>).content === "string" &&
           ((item as Record<string, unknown>).status === "pending" ||
             (item as Record<string, unknown>).status === "in_progress" ||
-            (item as Record<string, unknown>).status === "done"),
+            (item as Record<string, unknown>).status === "done" ||
+            (item as Record<string, unknown>).status === "blocked"),
       )
       .map((item) => ({
         content: item.content.trim(),
         status: item.status,
+        ...(typeof item.blocker === "string" && item.blocker.trim()
+          ? { blocker: item.blocker.trim() }
+          : {}),
       }))
       .filter((item) => item.content.length > 0);
     // A fully-completed list is a finished round: treat it as empty for all
@@ -323,6 +328,9 @@ ${result.slice(0, 800)}`;
       .map((item) => ({
         content: item.content.trim(),
         status: item.status,
+        ...(typeof item.blocker === "string" && item.blocker.trim()
+          ? { blocker: item.blocker.trim() }
+          : {}),
       }))
       .filter((item) => item.content.length > 0);
     // A fully-completed list means the round is over — clear it instead of

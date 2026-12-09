@@ -91,6 +91,13 @@ export interface ToolRegistryOptions {
   }) => Promise<string>;
   onTodoRead?: () => TopicTodoItem[];
   onTodoWrite?: (todos: TopicTodoItem[]) => void;
+  onLogForUser?: (input: {
+    kind: "assumption" | "decision_needed" | "user_action";
+    summary: string;
+    chosenDefault?: string;
+    impact?: string;
+    originMessageId?: number | null;
+  }) => string | Promise<string>;
   allowedTools?: string[];
   denyPermissionPrompts?: boolean;
   /** MCP servers: their tools are registered as mcp__<server>__<tool>. */
@@ -383,6 +390,13 @@ export class ToolRegistry {
   }) => Promise<string>;
   private readonly onTodoRead?: () => TopicTodoItem[];
   private readonly onTodoWrite?: (todos: TopicTodoItem[]) => void;
+  private readonly onLogForUser?: (input: {
+    kind: "assumption" | "decision_needed" | "user_action";
+    summary: string;
+    chosenDefault?: string;
+    impact?: string;
+    originMessageId?: number | null;
+  }) => string | Promise<string>;
   private readonly allowedTools: Set<string> | null;
   private readonly denyPermissionPrompts: boolean;
   private readonly mcpManager?: McpManager;
@@ -421,6 +435,7 @@ export class ToolRegistry {
     this.onSendTo = options.onSendTo;
     this.onTodoRead = options.onTodoRead;
     this.onTodoWrite = options.onTodoWrite;
+    this.onLogForUser = options.onLogForUser;
     this.allowedTools = Array.isArray(options.allowedTools)
       ? new Set(options.allowedTools)
       : null;
@@ -458,6 +473,7 @@ export class ToolRegistry {
     this.autoApproved.add("memory_forget");
     this.autoApproved.add("todo_read");
     this.autoApproved.add("todo_write");
+    this.autoApproved.add("log_for_user");
     this.autoApproved.add("task_verify");
     this.autoApproved.add("send_to");
     this.autoApproved.add("model_note_save");
@@ -539,6 +555,10 @@ export class ToolRegistry {
 
   setTurnContext(context: ToolTurnContext | null): void {
     this.turnContext = context;
+  }
+
+  getTurnContext(): Readonly<ToolTurnContext> | null {
+    return this.turnContext;
     this.externalToolObserved = false;
     this.snapshotPaths = new Set<string>();
   }
@@ -1275,8 +1295,8 @@ export class ToolRegistry {
           name: "shell",
           description:
             process.platform === "win32"
-              ? "Run a shell command in the session cwd. Shell: Windows PowerShell (use PowerShell syntax). timeoutSec range: 1-600 (default 120)."
-              : "Run a shell command in the session cwd. Shell: bash (use POSIX shell syntax). timeoutSec range: 1-600 (default 120).",
+              ? "Run a shell command in the session cwd. Shell: Windows PowerShell (use PowerShell syntax). timeoutSec range: 1-7200 (default 120). For long builds/installs/test suites set timeoutSec generously."
+              : "Run a shell command in the session cwd. Shell: bash (use POSIX shell syntax). timeoutSec range: 1-7200 (default 120). For long builds/installs/test suites set timeoutSec generously.",
           parameters: {
             type: "object",
             properties: {
@@ -1604,7 +1624,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         type: "function",
         function: {
           name: "todo_write",
-          description: "Replace the current topic todo list",
+          description:
+            "Replace the current topic todo list. Use status 'blocked' only for genuine blockers and include blocker reason.",
           parameters: {
             type: "object",
             properties: {
@@ -1614,7 +1635,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                   type: "object",
                   properties: {
                     content: { type: "string" },
-                    status: { type: "string", enum: ["pending", "in_progress", "done"] },
+                    status: { type: "string", enum: ["pending", "in_progress", "done", "blocked"] },
+                    blocker: { type: "string" },
                   },
                   required: ["content", "status"],
                 },
@@ -1635,20 +1657,71 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         }
         const todos: TopicTodoItem[] = rawTodos
           .filter(
-            (item): item is { content: string; status: "pending" | "in_progress" | "done" } =>
+            (item): item is { content: string; status: "pending" | "in_progress" | "done" | "blocked"; blocker?: string } =>
               typeof item === "object" &&
               item !== null &&
               typeof (item as Record<string, unknown>).content === "string" &&
               ((item as Record<string, unknown>).status === "pending" ||
                 (item as Record<string, unknown>).status === "in_progress" ||
-                (item as Record<string, unknown>).status === "done"),
+                (item as Record<string, unknown>).status === "done" ||
+                (item as Record<string, unknown>).status === "blocked"),
           )
-          .map((item) => ({
-            content: item.content,
-            status: item.status,
-          }));
+          .map((item) => {
+            if (item.status === "blocked" && (!item.blocker || !item.blocker.trim())) {
+              throw new Error("blocked todo items require a non-empty blocker reason");
+            }
+            return {
+              content: item.content,
+              status: item.status,
+              ...(item.status === "blocked" ? { blocker: item.blocker!.trim() } : {}),
+            };
+          });
         this.onTodoWrite(todos);
         return `saved ${todos.length} todos`;
+      },
+    });
+
+    this.register({
+      schema: {
+        type: "function",
+        function: {
+          name: "log_for_user",
+          description:
+            "Record assumptions/decisions/user actions for later review without stopping work. Never stop this turn just for non-blocking questions.",
+          parameters: {
+            type: "object",
+            properties: {
+              kind: { type: "string", enum: ["assumption", "decision_needed", "user_action"] },
+              summary: { type: "string" },
+              chosen_default: { type: "string" },
+              impact: { type: "string" },
+            },
+            required: ["kind", "summary"],
+          },
+        },
+      },
+      requiresPermission: false,
+      run: async (args) => {
+        if (!this.onLogForUser) {
+          return "(user-pending ledger unavailable)";
+        }
+        const kind = this.readString(args, "kind");
+        const summary = this.readString(args, "summary");
+        if (!kind || !summary) {
+          throw new Error("kind and summary are required");
+        }
+        if (kind !== "assumption" && kind !== "decision_needed" && kind !== "user_action") {
+          throw new Error("kind must be assumption|decision_needed|user_action");
+        }
+        const chosenDefault = this.readString(args, "chosen_default");
+        const impact = this.readString(args, "impact");
+        return this.onLogForUser({
+          kind,
+          summary,
+          ...(chosenDefault ? { chosenDefault } : {}),
+          ...(impact ? { impact } : {}),
+          originMessageId: this.turnContext?.userMessageId ?? null,
+        });
       },
     });
     for (const browserTool of getDesktopBrowserTools({

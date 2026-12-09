@@ -206,6 +206,12 @@ export class TaskService {
     durationMs?: number;
     text?: string;
   }) => void;
+  /** Optional host hook: pending user ledger changed for a topic. */
+  onUserPendingChanged?: (event: {
+    sessionId: string;
+    topicId: string;
+    openCount: number;
+  }) => void;
   private readonly running = new Map<number, AbortController>();
   /** Liveness heartbeat: epoch ms of the last output/tool activity per running
       task. Silence past livenessTimeoutSeconds = dead (wedged connection or
@@ -1092,6 +1098,31 @@ export class TaskService {
       },
       supportsVision: () => taskModel.model.supportsVision === true,
       onWebPageFetched: (url, text) => taskKbService.onWebPageFetched(url, text),
+      onLogForUser: ({ kind, summary, chosenDefault, impact, originMessageId }) => {
+        const pendingId = this.store.addUserPendingItem({
+          sessionId: task.session_id,
+          topicId: task.parent_topic_id,
+          kind,
+          summary,
+          chosenDefault,
+          impact,
+          originMessageId: originMessageId ?? null,
+        });
+        this.onUserPendingChanged?.({
+          sessionId: task.session_id,
+          topicId: task.parent_topic_id,
+          openCount: this.store.countOpenUserPendingItems(task.parent_topic_id),
+        });
+        return JSON.stringify({
+          ok: true,
+          pending_id: pendingId,
+          kind,
+          summary,
+          chosen_default: chosenDefault ?? null,
+          impact: impact ?? null,
+          target_topic_id: task.parent_topic_id,
+        });
+      },
       confirm: async () => "no",
     });
     tools.setTurnContext({
@@ -1189,6 +1220,7 @@ export class TaskService {
           });
           this.emitLive(task, "tool.end", {
             callId: event.callId,
+            tool: event.name,
             ok: !event.isError,
             outputPreview: truncate(event.result, 500),
             durationMs: event.durationMs,

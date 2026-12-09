@@ -114,6 +114,56 @@ export interface InboxRow {
   consumed_at: string | null;
 }
 
+export type UserPendingItemKind = "assumption" | "decision_needed" | "user_action";
+export type UserPendingItemStatus = "open" | "resolved";
+
+export interface UserPendingItemRow {
+  id: number;
+  session_id: string;
+  topic_id: string;
+  kind: UserPendingItemKind;
+  summary: string;
+  chosen_default: string | null;
+  impact: string | null;
+  status: UserPendingItemStatus;
+  created_at: string;
+  resolved_at: string | null;
+  origin_message_id: number | null;
+}
+
+export interface SupervisorChainRow {
+  topic_id: string;
+  session_id: string;
+  chain_id: string;
+  goal_text: string;
+  amendments_json: string;
+  started_at: string;
+  updated_at: string;
+  stopped_until_user: number;
+  continuation_turns: number;
+  supervisor_state: string;
+  supervisor_error: string | null;
+}
+
+export type SupervisorDecisionMode = "between_turns" | "mid_turn" | "fallback";
+export type SupervisorObservationStatus = "normal" | "attention";
+
+export interface SupervisorDecisionRow {
+  id: number;
+  session_id: string;
+  topic_id: string;
+  chain_id: string;
+  mode: SupervisorDecisionMode;
+  status: SupervisorObservationStatus;
+  observations_json: string;
+  signals_json: string;
+  model: string;
+  latency_ms: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  created_at: string;
+}
+
 export interface FileSnapshotRow {
   id: number;
   session_id: string;
@@ -379,6 +429,57 @@ CREATE TABLE IF NOT EXISTS inbox (
   FOREIGN KEY(target_topic_id) REFERENCES topics(id)
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_target_consumed ON inbox(target_topic_id, consumed_at, id);
+CREATE TABLE IF NOT EXISTS user_pending_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  topic_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  chosen_default TEXT NULL,
+  impact TEXT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  resolved_at TEXT NULL,
+  origin_message_id INTEGER NULL,
+  FOREIGN KEY(session_id) REFERENCES sessions(id),
+  FOREIGN KEY(topic_id) REFERENCES topics(id),
+  FOREIGN KEY(origin_message_id) REFERENCES messages(id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_pending_items_topic_status ON user_pending_items(topic_id, status, id DESC);
+CREATE TABLE IF NOT EXISTS supervisor_chains (
+  topic_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  chain_id TEXT NOT NULL,
+  goal_text TEXT NOT NULL,
+  amendments_json TEXT NOT NULL DEFAULT '[]',
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  stopped_until_user INTEGER NOT NULL DEFAULT 0,
+  continuation_turns INTEGER NOT NULL DEFAULT 0,
+  supervisor_state TEXT NOT NULL DEFAULT 'ok',
+  supervisor_error TEXT NULL,
+  FOREIGN KEY(session_id) REFERENCES sessions(id),
+  FOREIGN KEY(topic_id) REFERENCES topics(id)
+);
+CREATE INDEX IF NOT EXISTS idx_supervisor_chains_session_updated ON supervisor_chains(session_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS supervisor_decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  topic_id TEXT NOT NULL,
+  chain_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  observations_json TEXT NOT NULL,
+  signals_json TEXT NOT NULL,
+  model TEXT NOT NULL,
+  latency_ms INTEGER NULL,
+  input_tokens INTEGER NULL,
+  output_tokens INTEGER NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(session_id) REFERENCES sessions(id),
+  FOREIGN KEY(topic_id) REFERENCES topics(id)
+);
+CREATE INDEX IF NOT EXISTS idx_supervisor_decisions_topic_created ON supervisor_decisions(topic_id, id DESC);
 CREATE TABLE IF NOT EXISTS file_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
@@ -508,6 +609,13 @@ function hasColumn(db: Database, table: string, column: string): boolean {
     .query(`PRAGMA table_info(${table})`)
     .all() as Array<{ name: string }>;
   return rows.some((row) => row.name === column);
+}
+
+function hasTable(db: Database, table: string): boolean {
+  const row = db
+    .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")
+    .get(table) as { name?: string } | null;
+  return Boolean(row?.name);
 }
 
 function getTableSql(db: Database, table: string): string {
@@ -697,6 +805,123 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "kb_domains", "build_task_id")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_task_id INTEGER NULL");
   }
+  if (!hasTable(db, "user_pending_items")) {
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS user_pending_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        topic_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        chosen_default TEXT NULL,
+        impact TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT NULL,
+        origin_message_id INTEGER NULL,
+        FOREIGN KEY(session_id) REFERENCES sessions(id),
+        FOREIGN KEY(topic_id) REFERENCES topics(id),
+        FOREIGN KEY(origin_message_id) REFERENCES messages(id)
+      )`,
+    );
+  } else {
+    if (!hasColumn(db, "user_pending_items", "chosen_default")) {
+      db.exec("ALTER TABLE user_pending_items ADD COLUMN chosen_default TEXT NULL");
+    }
+    if (!hasColumn(db, "user_pending_items", "impact")) {
+      db.exec("ALTER TABLE user_pending_items ADD COLUMN impact TEXT NULL");
+    }
+    if (!hasColumn(db, "user_pending_items", "status")) {
+      db.exec("ALTER TABLE user_pending_items ADD COLUMN status TEXT NOT NULL DEFAULT 'open'");
+    }
+    if (!hasColumn(db, "user_pending_items", "resolved_at")) {
+      db.exec("ALTER TABLE user_pending_items ADD COLUMN resolved_at TEXT NULL");
+    }
+    if (!hasColumn(db, "user_pending_items", "origin_message_id")) {
+      db.exec("ALTER TABLE user_pending_items ADD COLUMN origin_message_id INTEGER NULL");
+    }
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_user_pending_items_topic_status ON user_pending_items(topic_id, status, id DESC)",
+  );
+  if (!hasTable(db, "supervisor_chains")) {
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS supervisor_chains (
+        topic_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        chain_id TEXT NOT NULL,
+        goal_text TEXT NOT NULL,
+        amendments_json TEXT NOT NULL DEFAULT '[]',
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        stopped_until_user INTEGER NOT NULL DEFAULT 0,
+        continuation_turns INTEGER NOT NULL DEFAULT 0,
+        supervisor_state TEXT NOT NULL DEFAULT 'ok',
+        supervisor_error TEXT NULL,
+        FOREIGN KEY(session_id) REFERENCES sessions(id),
+        FOREIGN KEY(topic_id) REFERENCES topics(id)
+      )`,
+    );
+  } else {
+    if (!hasColumn(db, "supervisor_chains", "amendments_json")) {
+      db.exec("ALTER TABLE supervisor_chains ADD COLUMN amendments_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!hasColumn(db, "supervisor_chains", "stopped_until_user")) {
+      db.exec("ALTER TABLE supervisor_chains ADD COLUMN stopped_until_user INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!hasColumn(db, "supervisor_chains", "continuation_turns")) {
+      db.exec("ALTER TABLE supervisor_chains ADD COLUMN continuation_turns INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!hasColumn(db, "supervisor_chains", "supervisor_state")) {
+      db.exec("ALTER TABLE supervisor_chains ADD COLUMN supervisor_state TEXT NOT NULL DEFAULT 'ok'");
+    }
+    if (!hasColumn(db, "supervisor_chains", "supervisor_error")) {
+      db.exec("ALTER TABLE supervisor_chains ADD COLUMN supervisor_error TEXT NULL");
+    }
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_supervisor_chains_session_updated ON supervisor_chains(session_id, updated_at DESC)",
+  );
+  if (!hasTable(db, "supervisor_decisions")) {
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS supervisor_decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        topic_id TEXT NOT NULL,
+        chain_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        observations_json TEXT NOT NULL,
+        signals_json TEXT NOT NULL,
+        model TEXT NOT NULL,
+        latency_ms INTEGER NULL,
+        input_tokens INTEGER NULL,
+        output_tokens INTEGER NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY(session_id) REFERENCES sessions(id),
+        FOREIGN KEY(topic_id) REFERENCES topics(id)
+      )`,
+    );
+  } else {
+    if (!hasColumn(db, "supervisor_decisions", "signals_json")) {
+      db.exec("ALTER TABLE supervisor_decisions ADD COLUMN signals_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!hasColumn(db, "supervisor_decisions", "model")) {
+      db.exec("ALTER TABLE supervisor_decisions ADD COLUMN model TEXT NOT NULL DEFAULT ''");
+    }
+    if (!hasColumn(db, "supervisor_decisions", "latency_ms")) {
+      db.exec("ALTER TABLE supervisor_decisions ADD COLUMN latency_ms INTEGER NULL");
+    }
+    if (!hasColumn(db, "supervisor_decisions", "input_tokens")) {
+      db.exec("ALTER TABLE supervisor_decisions ADD COLUMN input_tokens INTEGER NULL");
+    }
+    if (!hasColumn(db, "supervisor_decisions", "output_tokens")) {
+      db.exec("ALTER TABLE supervisor_decisions ADD COLUMN output_tokens INTEGER NULL");
+    }
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_supervisor_decisions_topic_created ON supervisor_decisions(topic_id, id DESC)",
+  );
   const chunksFtsSql = getTableSql(db, "chunks_fts");
   if (chunksFtsSql && needsFtsRebuild(chunksFtsSql)) {
     db.exec("DROP TABLE chunks_fts");
@@ -1320,6 +1545,224 @@ LIMIT ?3
       .query("UPDATE inbox SET consumed_at = ?1 WHERE target_topic_id = ?2 AND consumed_at IS NULL")
       .run(ts, topicId);
     return rows;
+  }
+
+  addUserPendingItem(input: {
+    sessionId: string;
+    topicId: string;
+    kind: UserPendingItemKind;
+    summary: string;
+    chosenDefault?: string | null;
+    impact?: string | null;
+    originMessageId?: number | null;
+  }): number {
+    const ts = nowIso();
+    this.db
+      .query(
+        `INSERT INTO user_pending_items(
+          session_id, topic_id, kind, summary, chosen_default, impact, status, created_at, resolved_at, origin_message_id
+        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, NULL, ?8)`,
+      )
+      .run(
+        input.sessionId,
+        input.topicId,
+        input.kind,
+        redactSecrets(input.summary.trim()),
+        input.chosenDefault ? redactSecrets(input.chosenDefault.trim()) : null,
+        input.impact ? redactSecrets(input.impact.trim()) : null,
+        ts,
+        input.originMessageId ?? null,
+      );
+    const row = this.db
+      .query("SELECT last_insert_rowid() as id")
+      .get() as { id: number };
+    return row.id;
+  }
+
+  listOpenUserPendingItems(topicId: string, limit = 50): UserPendingItemRow[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.db
+      .query(
+        "SELECT * FROM user_pending_items WHERE topic_id = ?1 AND status = 'open' ORDER BY id ASC LIMIT ?2",
+      )
+      .all(topicId, safeLimit) as UserPendingItemRow[];
+  }
+
+  countOpenUserPendingItems(topicId: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) as n FROM user_pending_items WHERE topic_id = ?1 AND status = 'open'")
+      .get(topicId) as { n: number | null };
+    return row.n ?? 0;
+  }
+
+  resolveUserPendingItem(id: number): { ok: boolean; topicId?: string; sessionId?: string } {
+    const row = this.db
+      .query("SELECT id, topic_id, session_id, status FROM user_pending_items WHERE id = ?1 LIMIT 1")
+      .get(id) as { id: number; topic_id: string; session_id: string; status: string } | null;
+    if (!row) {
+      return { ok: false };
+    }
+    if (row.status !== "resolved") {
+      this.db
+        .query("UPDATE user_pending_items SET status = 'resolved', resolved_at = ?1 WHERE id = ?2")
+        .run(nowIso(), id);
+    }
+    return { ok: true, topicId: row.topic_id, sessionId: row.session_id };
+  }
+
+  getSupervisorChain(topicId: string): SupervisorChainRow | null {
+    return (this.db
+      .query("SELECT * FROM supervisor_chains WHERE topic_id = ?1 LIMIT 1")
+      .get(topicId) as SupervisorChainRow | null);
+  }
+
+  upsertSupervisorChain(input: {
+    topicId: string;
+    sessionId: string;
+    chainId: string;
+    goalText: string;
+    amendments: string[];
+    startedAt?: string;
+    stoppedUntilUser?: boolean;
+    continuationTurns?: number;
+    supervisorState?: string;
+    supervisorError?: string | null;
+  }): void {
+    const ts = nowIso();
+    const started = input.startedAt ?? ts;
+    this.db
+      .query(
+        `INSERT INTO supervisor_chains(
+          topic_id, session_id, chain_id, goal_text, amendments_json, started_at, updated_at, stopped_until_user, continuation_turns, supervisor_state, supervisor_error
+        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(topic_id) DO UPDATE SET
+          session_id = excluded.session_id,
+          chain_id = excluded.chain_id,
+          goal_text = excluded.goal_text,
+          amendments_json = excluded.amendments_json,
+          started_at = excluded.started_at,
+          updated_at = excluded.updated_at,
+          stopped_until_user = excluded.stopped_until_user,
+          continuation_turns = excluded.continuation_turns,
+          supervisor_state = excluded.supervisor_state,
+          supervisor_error = excluded.supervisor_error`,
+      )
+      .run(
+        input.topicId,
+        input.sessionId,
+        input.chainId,
+        redactSecrets(input.goalText.trim()),
+        JSON.stringify(input.amendments ?? []),
+        started,
+        ts,
+        input.stoppedUntilUser ? 1 : 0,
+        Math.max(0, Math.floor(input.continuationTurns ?? 0)),
+        input.supervisorState ?? "ok",
+        input.supervisorError ? redactSecrets(input.supervisorError) : null,
+      );
+  }
+
+  patchSupervisorChain(topicId: string, patch: {
+    amendments?: string[];
+    stoppedUntilUser?: boolean;
+    continuationTurns?: number;
+    supervisorState?: string;
+    supervisorError?: string | null;
+  }): void {
+    const row = this.getSupervisorChain(topicId);
+    if (!row) {
+      return;
+    }
+    const amendments = patch.amendments ?? JSON.parse(row.amendments_json || "[]");
+    const stopped = patch.stoppedUntilUser !== undefined ? (patch.stoppedUntilUser ? 1 : 0) : row.stopped_until_user;
+    const turns = patch.continuationTurns !== undefined ? Math.max(0, Math.floor(patch.continuationTurns)) : row.continuation_turns;
+    const state = patch.supervisorState ?? row.supervisor_state;
+    const err = patch.supervisorError !== undefined ? patch.supervisorError : row.supervisor_error;
+    this.db
+      .query(
+        `UPDATE supervisor_chains
+         SET amendments_json = ?1,
+             stopped_until_user = ?2,
+             continuation_turns = ?3,
+             supervisor_state = ?4,
+             supervisor_error = ?5,
+             updated_at = ?6
+         WHERE topic_id = ?7`,
+      )
+      .run(
+        JSON.stringify(amendments),
+        stopped,
+        turns,
+        state,
+        err ? redactSecrets(err) : null,
+        nowIso(),
+        topicId,
+      );
+  }
+
+  addSupervisorDecision(input: {
+    sessionId: string;
+    topicId: string;
+    chainId: string;
+    mode: SupervisorDecisionMode;
+    status: SupervisorObservationStatus;
+    observations: string[];
+    signals: string[];
+    model: string;
+    latencyMs?: number | null;
+    inputTokens?: number | null;
+    outputTokens?: number | null;
+  }): number {
+    const ts = nowIso();
+    this.db
+      .query(
+        `INSERT INTO supervisor_decisions(
+          session_id, topic_id, chain_id, mode, status, observations_json, signals_json, model, latency_ms, input_tokens, output_tokens, created_at
+        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+      )
+      .run(
+        input.sessionId,
+        input.topicId,
+        input.chainId,
+        input.mode,
+        input.status,
+        JSON.stringify(input.observations.map((v) => redactSecrets(v)).slice(0, 40)),
+        JSON.stringify(input.signals.map((v) => redactSecrets(v)).slice(0, 80)),
+        input.model,
+        input.latencyMs ?? null,
+        input.inputTokens ?? null,
+        input.outputTokens ?? null,
+        ts,
+      );
+    const row = this.db
+      .query("SELECT last_insert_rowid() as id")
+      .get() as { id: number };
+    return row.id;
+  }
+
+  listSupervisorDecisions(topicId: string, limit = 50): SupervisorDecisionRow[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.db
+      .query("SELECT * FROM supervisor_decisions WHERE topic_id = ?1 ORDER BY id DESC LIMIT ?2")
+      .all(topicId, safeLimit) as SupervisorDecisionRow[];
+  }
+
+  getToolEventsForTurn(topicId: string, userMessageId: number): Array<{
+    tool_name: string;
+    arguments: string;
+    result: string;
+    is_error: number;
+  }> {
+    return this.db
+      .query(
+        "SELECT tool_name, arguments, result, is_error FROM tool_events WHERE topic_id = ?1 AND user_message_id = ?2 ORDER BY id ASC",
+      )
+      .all(topicId, userMessageId) as Array<{
+      tool_name: string;
+      arguments: string;
+      result: string;
+      is_error: number;
+    }>;
   }
 
   saveFileSnapshot(input: {
