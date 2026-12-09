@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { platform } from "node:os";
 import { spawn } from "node:child_process";
+import { maskApiKey } from "../auth/credentials";
 import type { ChatToolDefinition, JsonSchema, ImageContent } from "../model/port";
 import type { SearchConfig } from "../config";
 import type { MemoryService } from "../memory/service";
@@ -264,7 +265,27 @@ function approvalKey(toolName: string, args: JsonRecord): string {
   if (toolName === "browser_eval") {
     return browserEvalApprovalSummary(args);
   }
+  if (toolName === "agent_config") {
+    const action = typeof args.action === "string" ? args.action.trim() : "";
+    return `agent_config:${action || "(unknown)"}`;
+  }
   return toolName;
+}
+
+function sanitizeAgentConfigApprovalArgs(args: JsonRecord): JsonRecord {
+  const action = typeof args.action === "string" ? args.action : "";
+  if (action !== "add_key") {
+    return args;
+  }
+  const safe = { ...args };
+  if (typeof safe.key === "string") {
+    safe.key = maskApiKey(safe.key);
+  }
+  return safe;
+}
+
+function agentConfigSummary(args: JsonRecord): string {
+  return summarizeArgs(sanitizeAgentConfigApprovalArgs(args), "agent_config");
 }
 
 const SHELL_ENV_WHITELIST = new Set([
@@ -539,6 +560,7 @@ export class ToolRegistry {
     toolName: string,
     args: JsonRecord,
     summary: string,
+    approvalArgs: JsonRecord = args,
   ): Promise<void> {
     if (
       this.isApproveAll() ||
@@ -550,7 +572,7 @@ export class ToolRegistry {
     if (this.denyPermissionPrompts) {
       throw new Error(`tool denied in non-interactive context: ${toolName}`);
     }
-    const decision = await this.confirm(toolName, summary, args);
+    const decision = await this.confirm(toolName, summary, approvalArgs);
     if (decision === "no") {
       throw new Error("user denied");
     }
@@ -767,7 +789,9 @@ export class ToolRegistry {
     const summary =
       request.name === "browser_eval"
         ? browserEvalApprovalSummary(parsedArgs)
-        : summarizeArgs(parsedArgs, request.name);
+        : request.name === "agent_config"
+          ? agentConfigSummary(parsedArgs)
+          : summarizeArgs(parsedArgs, request.name);
     const sessionKey = approvalKey(request.name, parsedArgs);
     if (
       tool.requiresPermission &&
@@ -1307,7 +1331,13 @@ export class ToolRegistry {
             }
             return JSON.stringify(this.agentConfig.get(section), null, 2);
           }
-          await this.ensureMutationApproved("agent_config", args, summarizeArgs(args, "agent_config"));
+          const approvalArgs = sanitizeAgentConfigApprovalArgs(args);
+          await this.ensureMutationApproved(
+            "agent_config",
+            args,
+            agentConfigSummary(args),
+            approvalArgs,
+          );
           if (action === "set_mcp_servers") {
             const servers = Array.isArray(args.servers) ? args.servers : null;
             if (!servers) {
@@ -2047,12 +2077,16 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
 
   /** Kill a shell's whole process tree (Windows: taskkill owns the kill so
       children aren't orphaned; POSIX: kill the detached process group). */
-  private killShellTree(child: ReturnType<typeof spawn>): void {
+  private killShellTree(child: ReturnType<typeof spawn>, startedAt?: number): void {
     if (!child.pid) {
       child.kill("SIGKILL");
       return;
     }
-    void killProcessTree(child.pid, () => child.kill());
+    void killProcessTree(
+      child.pid,
+      () => child.kill(),
+      startedAt ? { notBeforeMs: startedAt } : undefined,
+    );
   }
 
   static async killLiveShellTrees(): Promise<void> {
@@ -2100,6 +2134,14 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     if (child.pid) {
       ToolRegistry.liveShellPids.add(child.pid);
     }
+    let timedOut = false;
+    let aborted = false;
+    let forcedExit = false;
+    let userTerminatedAt: number | undefined;
+    let forceSettleRequestedEarly = false;
+    let requestForceSettle = () => {
+      forceSettleRequestedEarly = true;
+    };
     if (callId) {
       ToolRegistry.liveShellCalls.set(callId, {
         child,
@@ -2108,7 +2150,10 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         ...(typeof this.turnContext?.taskId === "number"
           ? { taskId: this.turnContext.taskId }
           : {}),
-        kill: () => this.killShellTree(child),
+        kill: () => {
+          this.killShellTree(child, startedAt);
+          requestForceSettle();
+        },
       });
     }
     let stdout = "";
@@ -2121,17 +2166,9 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     });
 
     const timeoutMs = timeoutSec * 1000;
-    let timedOut = false;
-    let aborted = false;
-    let forcedExit = false;
-    let userTerminatedAt: number | undefined;
-    let forceSettleRequestedEarly = false;
-    let requestForceSettle = () => {
-      forceSettleRequestedEarly = true;
-    };
     const timer = setTimeout(() => {
       timedOut = true;
-      this.killShellTree(child);
+      this.killShellTree(child, startedAt);
       requestForceSettle();
     }, timeoutMs);
     // Abort propagation: stop/cancel (turn abort, task cancel, liveness
@@ -2139,7 +2176,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     // waiting for the next loop step boundary.
     const onAbort = () => {
       aborted = true;
-      this.killShellTree(child);
+      this.killShellTree(child, startedAt);
       requestForceSettle();
     };
     if (signal?.aborted) {

@@ -31,6 +31,7 @@ import {
 import { Router } from "../router/router";
 import { openStore, type SessionRow, type TopicRow } from "../store/db";
 import { detectSystemProxy } from "../util/sysproxy";
+import { redactUnknown } from "../util/redact";
 import {
   loadRuntimeState,
   saveRuntimeState,
@@ -1041,7 +1042,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         };
       }
       return {
-        servers: ctx.config.mcp.servers,
+        servers: redactUnknown(ctx.config.mcp.servers),
         states: ctx.mcpManager.listStates().map((s) => ({
           name: s.name,
           transport: s.transport,
@@ -1128,7 +1129,12 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       });
       const rebuildError = ctx.rebuildMainModel();
       ctx.emitConfigChanged(["search"]);
-      return { ...ctx.agentConfigGet("search"), ...(rebuildError ? { rebuildError } : {}) };
+      return {
+        proxyURL: effectiveProxy,
+        configured: proxyURL,
+        proxyAutoDetect,
+        ...(rebuildError ? { rebuildError } : {}),
+      };
     },
     agentConfigSetRouter: async (mode) => {
       ctx.config.router.mode = mode;

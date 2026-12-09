@@ -1,9 +1,13 @@
 import { spawn } from "node:child_process";
 
-type WinProcessInfo = { ProcessId?: number; ParentProcessId?: number };
+type WinProcessInfo = { ProcessId?: number; ParentProcessId?: number; Created?: number };
+interface KillProcessTreeOptions {
+  notBeforeMs?: number;
+}
 
 async function listWindowsProcesses(): Promise<WinProcessInfo[]> {
-  const command = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress";
+  const command =
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{n='Created';e={[DateTimeOffset]$_.CreationDate | ForEach-Object { $_.ToUnixTimeMilliseconds() }}} | ConvertTo-Json -Compress";
   return await new Promise<WinProcessInfo[]>((resolve) => {
     const child = spawn(
       "powershell",
@@ -39,24 +43,46 @@ async function listWindowsProcesses(): Promise<WinProcessInfo[]> {
   });
 }
 
-function collectWindowsKillRoots(pid: number, list: WinProcessInfo[]): number[] {
+function collectWindowsKillRoots(
+  pid: number,
+  list: WinProcessInfo[],
+  notBeforeMs?: number,
+): number[] {
   const parentOf = new Map<number, number>();
+  const createdAt = new Map<number, number>();
   const allPids = new Set<number>();
   for (const row of list) {
     const child = Number(row.ProcessId);
     const parent = Number(row.ParentProcessId);
+    const created = Number(row.Created);
     if (Number.isInteger(child) && child > 0) {
       allPids.add(child);
       if (Number.isInteger(parent) && parent >= 0) {
         parentOf.set(child, parent);
       }
+      if (Number.isFinite(created) && created > 0) {
+        createdAt.set(child, created);
+      }
     }
   }
+  const threshold = typeof notBeforeMs === "number"
+    ? notBeforeMs - 2000
+    : null;
+  const isCandidate = (procPid: number): boolean => {
+    if (threshold === null) {
+      return true;
+    }
+    const created = createdAt.get(procPid);
+    return typeof created === "number" && created >= threshold;
+  };
   const roots = new Set<number>();
-  if (allPids.has(pid)) {
+  if (allPids.has(pid) && isCandidate(pid)) {
     roots.add(pid);
   }
   for (const child of allPids) {
+    if (!isCandidate(child)) {
+      continue;
+    }
     let cursor = child;
     const seen = new Set<number>();
     while (!seen.has(cursor)) {
@@ -88,13 +114,18 @@ async function taskkillPid(pid: number): Promise<boolean> {
   });
 }
 
-export async function killProcessTree(pid: number, onFail?: () => void): Promise<void> {
+export async function killProcessTree(
+  pid: number,
+  onFail?: () => void,
+  opts?: KillProcessTreeOptions,
+): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 0) {
     return;
   }
   if (process.platform === "win32") {
-    const roots = collectWindowsKillRoots(pid, await listWindowsProcesses());
-    const candidates = roots.length > 0 ? roots : [pid];
+    const roots = collectWindowsKillRoots(pid, await listWindowsProcesses(), opts?.notBeforeMs);
+    const candidates =
+      roots.length > 0 ? roots : opts?.notBeforeMs !== undefined ? [] : [pid];
     let anyKilled = false;
     for (const rootPid of candidates) {
       if (await taskkillPid(rootPid)) {
