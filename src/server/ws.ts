@@ -359,6 +359,70 @@ function currentOpenTodos(topic: TopicRow): Array<{ content: string; status: str
   return openTodos(topic);
 }
 
+type ChainUiStatus = "running" | "advancing" | "attention" | "error" | null;
+
+function computeWsTopicChainStatus(
+  ctx: AppContext,
+  sessionId: string,
+  topicId: string,
+): ChainUiStatus {
+  const chain = ctx.store.getSupervisorChain(topicId);
+  if (!chain) {
+    return null;
+  }
+  const topic = ctx.store.getTopic(topicId);
+  if (!topic || topic.session_id !== sessionId) {
+    return null;
+  }
+  const openCount = currentOpenTodos(topic).length;
+  const chainActive = openCount > 0 && chain.stopped_until_user !== 1;
+  if (!chainActive && chain.supervisor_state !== "attention" && chain.supervisor_state !== "error") {
+    return null;
+  }
+  if (chain.supervisor_state === "error") {
+    return "error";
+  }
+  if (chain.supervisor_state === "attention") {
+    return "attention";
+  }
+  if (isTopicTurnRunning(sessionId, topicId)) {
+    return "running";
+  }
+  return chainActive ? "advancing" : null;
+}
+
+function latestSupervisorObservation(ctx: AppContext, topicId: string): string | null {
+  const row = ctx.store.listSupervisorDecisions(topicId, 1)[0];
+  if (!row) {
+    return null;
+  }
+  try {
+    const observations = JSON.parse(row.observations_json) as string[];
+    const first = observations.find((item) => typeof item === "string" && item.trim());
+    if (first) {
+      return first.slice(0, 180);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function broadcastSupervisorChanged(
+  ctx: AppContext,
+  hub: Hub,
+  sessionId: string,
+  topicId: string,
+): void {
+  hub.broadcast({
+    type: "supervisor.changed",
+    sessionId,
+    topicId,
+    status: computeWsTopicChainStatus(ctx, sessionId, topicId),
+    latestObservation: latestSupervisorObservation(ctx, topicId),
+  });
+}
+
 function estimateTokenCount(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
@@ -451,6 +515,16 @@ function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | nul
   ): string | null {
     if (typeof userMessageId !== "number") {
       return null;
+    }
+
+    function todoStatusFingerprint(
+      todos: Array<{ content: string; status: string; blocker?: string }>,
+    ): string {
+      return todos
+        .map((todo) =>
+          `${todo.content}\u0001${todo.status}\u0001${typeof todo.blocker === "string" ? todo.blocker : ""}`,
+        )
+        .join("\u0002");
     }
     const events = ctx.store.getToolEventsForTurn(topicId, userMessageId);
     if (events.length === 0) {
@@ -605,6 +679,9 @@ async function startTurn(
     text: redactSecrets(text.slice(0, 500)),
     queueRemaining: pendingSends.get(sessionId)?.length ?? 0,
   });
+  if (turn.topicId) {
+    broadcastSupervisorChanged(ctx, hub, sessionId, turn.topicId);
+  }
   void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic, images, origin);
   return true;
 }
@@ -1023,18 +1100,47 @@ async function runSupervisorHealthCheck(input: {
     });
   }
   const chainRow = ctx.store.getSupervisorChain(topic.id);
+  const hasTermination = plan.callActions.some((action) => action.action === "terminate");
+  const desiredState = supervisorFailed
+    ? "error"
+    : (plan.observationsForMain.length > 0 || hasTermination)
+      ? "attention"
+      : "ok";
+  const previousState = chainRow?.supervisor_state ?? "ok";
   if (chainRow) {
     ctx.store.patchSupervisorChain(topic.id, {
-      supervisorState: supervisorFailed ? "error" : plan.observationsForMain.length > 0 ? "attention" : "ok",
+      supervisorState: desiredState,
       supervisorError: supervisorFailed ? "fallback in use" : null,
     });
+    if (previousState !== desiredState) {
+      ctx.store.addSupervisorDecision({
+        sessionId: session.id,
+        topicId: topic.id,
+        chainId: chainRow.chain_id,
+        mode: desiredState === "attention" || desiredState === "error" ? "status_set" : "status_clear",
+        status: desiredState === "attention" ? "attention" : desiredState === "error" ? "error" : "normal",
+        observations:
+          desiredState === "attention"
+            ? plan.observationsForMain.length > 0
+              ? plan.observationsForMain
+              : ["terminated a long-running call"]
+            : desiredState === "error"
+              ? ["fallback in use"]
+              : ["status cleared to normal"],
+        signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
+        model: modelInfo.name,
+        latencyMs: Math.max(0, Date.now() - checkStartedAt),
+        inputTokens,
+        outputTokens,
+      });
+    }
   }
   ctx.store.addSupervisorDecision({
     sessionId: session.id,
     topicId: topic.id,
     chainId: chainRow?.chain_id ?? `c_${topic.id}`,
-    mode: trigger === "turn_end" ? "between_turns" : "fallback",
-    status: plan.observationsForMain.length > 0 ? "attention" : "normal",
+    mode: trigger === "turn_end" ? "between_turns" : turnRunning ? "mid_turn" : "fallback",
+    status: desiredState === "attention" ? "attention" : desiredState === "error" ? "error" : "normal",
     observations: plan.observationsForMain,
     signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
     model: modelInfo.name,
@@ -1042,7 +1148,7 @@ async function runSupervisorHealthCheck(input: {
     inputTokens,
     outputTokens,
   });
-  hub.broadcast({ type: "supervisor.changed", sessionId: session.id, topicId: topic.id });
+  broadcastSupervisorChanged(ctx, hub, session.id, topic.id);
 
   for (const action of plan.callActions) {
     if (action.action !== "terminate") {
@@ -1050,14 +1156,14 @@ async function runSupervisorHealthCheck(input: {
     }
     if (action.id.startsWith("tool:")) {
       ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
-      appendSupervisorNotice(ctx, hub, topic, `[监工] 已终止 ${action.id}: ${action.reason}`, {
+      appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
         supervisorTermination: true,
         terminatedCallId: action.id,
       });
     } else if (action.id.startsWith("model:")) {
       const runtime = ctx.runtimes.get(session.id);
       runtime?.abortModelRequest(topic.id);
-      appendSupervisorNotice(ctx, hub, topic, `[监工] 已终止 ${action.id}: ${action.reason}`, {
+      appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
         supervisorTermination: true,
         terminatedCallId: action.id,
       });
@@ -1124,6 +1230,9 @@ async function runTurn(
   const sessionId = runtime.session.id;
   const active = [...activeTurns.values()].find((turn) => turn.turnId === turnId);
   const autoContinueMeta = active?.autoContinue ?? null;
+  const beforeTopicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
+  const beforeTodos = beforeTopicId ? ctx.topicService.getTopicTodos(beforeTopicId) : [];
+  const beforeTodoFingerprint = beforeTodos.length > 0 ? todoStatusFingerprint(beforeTodos) : null;
   let errorText: string | null = null;
   let statusLine = "";
   let memoryItemCount = 0;
@@ -1478,6 +1587,7 @@ async function runTurn(
     return;
   }
   markChainActivity(sessionId, topic.id);
+  broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
   const chainK = chainKey(sessionId, topic.id);
   const turnUserMessageId = ctx.store.getLastUserMessageId(topic.id);
   const progressSummary = summarizeTurnProgress(ctx, topic.id, turnUserMessageId);
@@ -1512,6 +1622,38 @@ async function runTurn(
 
   const chain = getOrCreateChain(sessionId, topic.id);
   const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
+  const afterTodos = ctx.topicService.getTopicTodos(topic.id);
+  const afterTodoFingerprint = todoStatusFingerprint(afterTodos);
+  const todoChanged =
+    beforeTopicId === topic.id &&
+    beforeTodoFingerprint !== null &&
+    beforeTodoFingerprint !== afterTodoFingerprint;
+  const todoCountProgressed =
+    !!autoContinueMeta?.before &&
+    (progress.completed !== autoContinueMeta.before.completed ||
+      progress.total !== autoContinueMeta.before.total);
+  const progressMade = successfulToolCalls >= 1 || todoChanged || todoCountProgressed;
+  const chainRowAfterTurn = ctx.store.getSupervisorChain(topic.id);
+  if (chainRowAfterTurn && chainRowAfterTurn.supervisor_state === "attention" && progressMade) {
+    ctx.store.patchSupervisorChain(topic.id, {
+      supervisorState: "ok",
+      supervisorError: null,
+    });
+    ctx.store.addSupervisorDecision({
+      sessionId,
+      topicId: topic.id,
+      chainId: chainRowAfterTurn.chain_id,
+      mode: "status_clear",
+      status: "normal",
+      observations: ["attention cleared: progress resumed"],
+      signals: [],
+      model: "runtime",
+      latencyMs: null,
+      inputTokens: null,
+      outputTokens: null,
+    });
+    broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
+  }
   if (!ctx.config.agent.autoContinue) {
     return;
   }
@@ -1581,7 +1723,7 @@ function handleMessageAbort(
     stopChainUntilNextUser(sessionId, lock.topicId);
     cancelCountdown(sessionId, lock.topicId);
     ctx.store.patchSupervisorChain(lock.topicId, { stoppedUntilUser: true });
-    hub.broadcast({ type: "supervisor.changed", sessionId, topicId: lock.topicId });
+    broadcastSupervisorChanged(ctx, hub, sessionId, lock.topicId);
   }
   // Pending approvals of the aborted turn resolve "no" (PROTOCOL §3).
   // Approvals are keyed per turn; the registry resolves via the run's finally,
@@ -1617,7 +1759,7 @@ function handleAutoContinueCancel(
     reason: "user_cancel",
   });
   hub.broadcast({ type: "autocontinue.cancelled", sessionId, topicId });
-  hub.broadcast({ type: "supervisor.changed", sessionId, topicId });
+  broadcastSupervisorChanged(ctx, hub, sessionId, topicId);
 }
 
 // handleMessageAbort needs the registry; wired once at server startup.

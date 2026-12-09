@@ -123,14 +123,45 @@ export function sessionSummaries(ctx: AppContext): Array<{
   cwd: string;
   topicCount: number;
   lastActiveAt: string;
+  chainStatus: "running" | "advancing" | "attention" | "error" | null;
+  chainAttentionCount: number;
 }> {
-  return ctx.store.listSessions().map((session) => ({
-    id: session.id,
-    name: session.title,
-    cwd: session.cwd,
-    topicCount: ctx.store.listTopics(session.id).length,
-    lastActiveAt: session.last_active_at,
-  }));
+  return ctx.store.listSessions().map((session) => {
+    const topics = ctx.store.listTopics(session.id);
+    let attentionCount = 0;
+    let status: "running" | "advancing" | "attention" | "error" | null = null;
+    const rank = (v: "running" | "advancing" | "attention" | "error" | null): number =>
+      v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
+    for (const topic of topics) {
+      const chain = ctx.store.getSupervisorChain(topic.id);
+      if (!chain) {
+        continue;
+      }
+      const todos = ctx.topicService.getTopicTodos(topic.id);
+      const open = todos.filter((todo) => todo.status === "pending" || todo.status === "in_progress").length;
+      let topicStatus: "running" | "advancing" | "attention" | "error" | null = null;
+      if (chain.supervisor_state === "error") {
+        topicStatus = "error";
+      } else if (chain.supervisor_state === "attention") {
+        topicStatus = "attention";
+        attentionCount += 1;
+      } else if (open > 0 && chain.stopped_until_user !== 1) {
+        topicStatus = "advancing";
+      }
+      if (rank(topicStatus) > rank(status)) {
+        status = topicStatus;
+      }
+    }
+    return {
+      id: session.id,
+      name: session.title,
+      cwd: session.cwd,
+      topicCount: topics.length,
+      lastActiveAt: session.last_active_at,
+      chainStatus: status,
+      chainAttentionCount: attentionCount,
+    };
+  });
 }
 
 /** Merge a patch into config.json on disk (preserves unknown keys). */
@@ -172,7 +203,55 @@ function topicSummary(ctx: AppContext, topicId: string): Record<string, unknown>
     title: topic.title,
     sessionId: topic.session_id,
     updatedAt: topic.last_active_at,
+    chainStatus: null,
   };
+}
+
+type ChainUiStatus = "running" | "advancing" | "attention" | "error" | null;
+
+function computeTopicChainStatus(input: {
+  ctx: AppContext;
+  topicId: string;
+  runningTurn: boolean;
+}): ChainUiStatus {
+  const { ctx, topicId, runningTurn } = input;
+  const chain = ctx.store.getSupervisorChain(topicId);
+  if (!chain) {
+    return null;
+  }
+  const todos = ctx.topicService.getTopicTodos(topicId);
+  const open = todos.filter((todo) => todo.status === "pending" || todo.status === "in_progress").length;
+  const chainActive = open > 0 && chain.stopped_until_user !== 1;
+  if (!chainActive && chain.supervisor_state !== "attention" && chain.supervisor_state !== "error") {
+    return null;
+  }
+  if (chain.supervisor_state === "error") {
+    return "error";
+  }
+  if (chain.supervisor_state === "attention") {
+    return "attention";
+  }
+  if (runningTurn) {
+    return "running";
+  }
+  return chainActive ? "advancing" : null;
+}
+
+function latestSupervisorOneLine(ctx: AppContext, topicId: string): string | null {
+  const row = ctx.store.listSupervisorDecisions(topicId, 1)[0];
+  if (!row) {
+    return null;
+  }
+  try {
+    const observations = JSON.parse(row.observations_json) as string[];
+    const first = observations.find((item) => typeof item === "string" && item.trim());
+    if (first) {
+      return first.slice(0, 180);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 /**
@@ -183,6 +262,7 @@ export interface RestActivity {
   activeTurns: number;
   runningTasks: number;
   runningShells: number;
+  activeTurnTopics?: Array<{ sessionId: string; topicId: string | null }>;
 }
 
 export async function handleRest(
@@ -194,6 +274,12 @@ export async function handleRest(
 ): Promise<Response | null> {
   const path = url.pathname;
   const method = req.method;
+  const activity = getActivity ? getActivity() : null;
+  const runningTurnTopics = new Set(
+    (activity?.activeTurnTopics ?? [])
+      .filter((entry) => entry.topicId)
+      .map((entry) => `${entry.sessionId}:${entry.topicId}`),
+  );
   if (!path.startsWith("/api/")) {
     return null;
   }
@@ -248,7 +334,73 @@ export async function handleRest(
 
     // ---- Sessions ----
     if (path === "/api/sessions" && method === "GET") {
-      return json(sessionSummaries(ctx));
+      const sessions = sessionSummaries(ctx);
+      return json(
+        sessions.map((session) => {
+          const topics = ctx.store.listTopics(session.id);
+          const hasRunning = topics.some((topic) =>
+            runningTurnTopics.has(`${session.id}:${topic.id}`),
+          );
+          const chainStatus: ChainUiStatus = hasRunning
+            ? "running"
+            : session.chainStatus;
+          return {
+            ...session,
+            chainStatus,
+          };
+        }),
+      );
+    }
+    if (path === "/api/patrol/summary" && method === "GET") {
+      const workspaces = ctx.store.listSessions().map((session) => {
+        const topics = ctx.store.listTopics(session.id)
+          .map((topic) => {
+            const status = computeTopicChainStatus({
+              ctx,
+              topicId: topic.id,
+              runningTurn: runningTurnTopics.has(`${session.id}:${topic.id}`),
+            });
+            if (!status) {
+              return null;
+            }
+            return {
+              topicId: topic.id,
+              topicTitle: topic.title,
+              status,
+              latestObservation: latestSupervisorOneLine(ctx, topic.id),
+            };
+          })
+          .filter((item): item is { topicId: string; topicTitle: string; status: ChainUiStatus; latestObservation: string | null } => !!item);
+        const rank = (v: ChainUiStatus): number =>
+          v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
+        const mostSevere = topics.reduce<ChainUiStatus>(
+          (best, item) => (rank(item.status) > rank(best) ? item.status : best),
+          null,
+        );
+        return {
+          workspaceId: session.id,
+          workspaceName: session.title,
+          status: mostSevere,
+          topics,
+        };
+      });
+      const active = workspaces.filter((ws) => ws.topics.length > 0);
+      const rank = (v: ChainUiStatus): number =>
+        v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
+      const mostSevere = active.reduce<ChainUiStatus>(
+        (best, ws) => (rank(ws.status) > rank(best) ? ws.status : best),
+        null,
+      );
+      const attentionTopicCount = active.reduce(
+        (sum, ws) => sum + ws.topics.filter((tp) => tp.status === "attention").length,
+        0,
+      );
+      return json({
+        mostSevere,
+        activeWorkspaceCount: active.length,
+        attentionTopicCount,
+        workspaces: active,
+      });
     }
     if (path === "/api/ui-state" && method === "PUT") {
       const body = await readJsonBody(req);
@@ -332,6 +484,12 @@ export async function handleRest(
       );
       return json(
         ctx.store.listTopics(sessionId).map((topic) => ({
+          chainStatus: computeTopicChainStatus({
+            ctx,
+            topicId: topic.id,
+            runningTurn: runningTurnTopics.has(`${sessionId}:${topic.id}`),
+          }),
+          supervisorNote: latestSupervisorOneLine(ctx, topic.id),
           id: topic.id,
           title: topic.title,
           messageCount: topic.message_count,
@@ -711,6 +869,12 @@ export async function handleRest(
               continuationTurns: chain.continuation_turns,
               supervisorState: chain.supervisor_state,
               supervisorError: chain.supervisor_error,
+              chainStatus: computeTopicChainStatus({
+                ctx,
+                topicId,
+                runningTurn: runningTurnTopics.has(`${topic.session_id}:${topicId}`),
+              }),
+              latestObservation: latestSupervisorOneLine(ctx, topicId),
             }
           : null,
         progress: {

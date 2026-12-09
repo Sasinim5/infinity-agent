@@ -173,6 +173,8 @@ const state = {
   pendingItemsByTopic: {},
   pendingOpenCountByTopic: {},
   supervisorByTopic: {},
+  patrolSummary: null,
+  patrolCollapsedByTopic: (() => { try { return JSON.parse(localStorage.getItem('ia.patrolCollapsedByTopic') || '{}'); } catch { return {}; } })(),
 };
 let uiStateSaveTimer = null;
 function queueUiStateSave(payload = {}) {
@@ -596,7 +598,10 @@ function dispatch(msg) {
     case 'turn.error': return onTurnError(msg);
     case 'route.preview.result': return onRoutePreviewResult(msg);
     case 'topics.changed': return onTopicsChanged(msg.sessionId);
-    case 'sessions.changed': return refreshSessions();
+    case 'sessions.changed':
+      void refreshSessions();
+      void loadPatrolSummary();
+      return;
     case 'memory.changed':
       // Always reload (cheap local call) so the tab badge stays fresh even
       // when the pane is not open.
@@ -628,6 +633,20 @@ function dispatch(msg) {
       return;
     }
     case 'supervisor.changed': {
+      if (msg.sessionId && msg.topicId && Array.isArray(state.topics[msg.sessionId])) {
+        state.topics[msg.sessionId] = state.topics[msg.sessionId].map((tp) => tp.id === msg.topicId
+          ? {
+            ...tp,
+            ...(msg.status !== undefined ? { chainStatus: msg.status } : {}),
+            ...(typeof msg.latestObservation === 'string' ? { supervisorNote: msg.latestObservation } : {}),
+          }
+          : tp);
+      }
+      renderWsSwitcher();
+      if (msg.sessionId === state.currentSessionId) {
+        renderTopics();
+      }
+      void loadPatrolSummary();
       if (msg.topicId && msg.topicId === curTopicId()) {
         void loadSupervisor();
       }
@@ -721,6 +740,7 @@ async function onHello(msg) {
     renderWsSwitcher();
     renderApprovalDock();
     await refreshSessions();           // also loads topics for current session
+    await loadPatrolSummary();
     await Promise.all([loadModelsData(), loadKeys(), loadConfigModels(), loadCatalog(), loadConfig(), loadTasks(), loadMemory(), loadKb(), loadMcpStatus(), loadSubModels(), loadMcpConfig(), loadQuotas()]);
     // Live turn shells are created EARLY in onHello (before model data loads) —
     // currentModelLabel() then fell back to a bare "assistant". Now that model
@@ -756,6 +776,52 @@ function mostRecentTopicId() {
   return tps.length ? tps[0].id : null; // server returns most-recent first
 }
 
+function chainStatusRank(status) {
+  if (status === 'error') return 4;
+  if (status === 'attention') return 3;
+  if (status === 'running') return 2;
+  if (status === 'advancing') return 1;
+  return 0;
+}
+
+function topicRuntimeStatus(sessionId, topicId, fallback) {
+  const running = Object.values(state.turns).some((ts) => ts.sessionId === sessionId && !ts.done && ts.topicId === topicId);
+  if (running) return 'running';
+  return fallback || null;
+}
+
+function workspaceAggregateStatus(sessionId) {
+  const topics = state.topics[sessionId] || [];
+  let max = null;
+  let attentionCount = 0;
+  const activeTopics = [];
+  for (const tp of topics) {
+    const status = topicRuntimeStatus(sessionId, tp.id, tp.chainStatus || null);
+    if (!status) continue;
+    if (status === 'attention') attentionCount += 1;
+    if (!max || chainStatusRank(status) > chainStatusRank(max)) max = status;
+    activeTopics.push(tp);
+  }
+  if (!max) {
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    const fallback = sess?.chainStatus || null;
+    return {
+      status: fallback,
+      attentionCount: Number(sess?.chainAttentionCount || 0),
+      activeTopics: [],
+    };
+  }
+  return { status: max, attentionCount, activeTopics };
+}
+
+function chainStatusBadge(status) {
+  if (status === 'running') return `● ${t('patrol.status.running')}`;
+  if (status === 'advancing') return `◐ ${t('patrol.status.advancing')}`;
+  if (status === 'attention') return `⚠ ${t('patrol.status.attention')}`;
+  if (status === 'error') return `✕ ${t('patrol.status.error')}`;
+  return '';
+}
+
 function onWsError(msg) {
   toast(esc(msg.message), 'error');
   if (msg.inReplyTo === 'approval.resolve' && msg.refId) {
@@ -774,6 +840,7 @@ async function refreshSessions() {
   renderWsSwitcher();
   if (state.currentSessionId) await loadTopics(state.currentSessionId);
   else { renderTopics(); renderStreamEmpty(t('empty.noSessions')); }
+  renderSupervisorChip();
 }
 
 function renderWsSwitcher() {
@@ -790,7 +857,12 @@ function renderWsSwitcher() {
         <span class="ws-row-name">${esc(s.name)}</span>
         <span class="ws-row-path">${esc(s.cwd)}</span>
       </div>
-      ${state.busy[s.id] ? `<span class="busy-dot" title="${t('ws.busy')}"></span>` : ''}
+      ${(() => {
+        const agg = workspaceAggregateStatus(s.id);
+        const st = agg.status;
+        if (!st) return '';
+        return `<span class="busy-dot st-${st}" title="${esc(chainStatusBadge(st))}"></span>`;
+      })()}
       <span class="ws-row-count mono">${t('ws.topicsCount', { n: s.topicCount })}</span>
       <span class="ws-check">${s.id === state.currentSessionId ? '✓' : ''}</span>
     </div>`).join('') || `<div class="empty" style="padding:14px">${t('empty.noSessions')}</div>`;
@@ -806,6 +878,7 @@ function switchWorkspace(id) {
   closeWsPop();
   renderWsSwitcher();
   loadTopics(id).then(() => selectTopic(state.viewTopic[id] || mostRecentTopicId(), { forceHistory: true }));
+  void loadPatrolSummary();
   loadTasks();
   if (currentPane() === 'memory') loadMemory();
   if (currentPane() === 'kb') loadKb();
@@ -1009,11 +1082,12 @@ function renderTopics() {
   const tps = visible.filter((tp) => !filter || tp.title.toLowerCase().includes(filter));
   const renderRow = (tp) => {
     const active = tp.id === curTopicId();
-    const running = Object.values(state.turns).some((ts) => ts.sessionId === state.currentSessionId && !ts.done && ts.topicId === tp.id);
+    const status = topicRuntimeStatus(state.currentSessionId, tp.id, tp.chainStatus || null);
+    const statusText = chainStatusBadge(status);
     return `<div class="topic${active ? ' active' : ''}" data-topic="${tp.id}" onclick="selectTopic('${tp.id}')">
       <div class="t-top"><span class="t-title">${esc(tp.title)}</span>${tp.isTaskTopic ? '<span class="t-badge task">task</span>' : ''}</div>
-      <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${running ? `<span class="t-run">● ${t('turn.inProgress')}</span>` : ''}</div>
-      ${running ? '' : `<div class="t-del" onclick="deleteTopic(event, '${tp.id}')" title="${t('topics.delete')}">🗑 ${t('topics.delete')}</div>`}
+      <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${statusText ? `<span class="t-run st-${status}">${esc(statusText)}</span>` : ''}</div>
+      ${status === 'running' ? '' : `<div class="t-del" onclick="deleteTopic(event, '${tp.id}')" title="${t('topics.delete')}">🗑 ${t('topics.delete')}</div>`}
     </div>`;
   };
   let html = tps.map(renderRow).join('') || `<div class="empty" style="padding:16px">${t('sidebar.noTopics')}</div>`;
@@ -1063,6 +1137,7 @@ async function createTopic() {
 }
 async function selectTopic(topicId, opts = {}) {
   if (!state.currentSessionId) return;
+  closeSupervisorChipDropdown();
   /* a completed live turn owns this topic's render while its DOM is attached;
      only a real switch-back (detached) falls through to a fresh server pull */
   const lf = state.liveFinal && state.liveFinal[state.currentSessionId];
@@ -2290,15 +2365,17 @@ function togglePendingPanel() {
   }
 }
 function supervisorStateLabel(stateName) {
-  if (stateName === 'running') return t('supervisor.state.patrolling');
-  if (stateName === 'attention') return t('supervisor.state.alerted');
-  if (stateName === 'error') return t('supervisor.state.error');
-  return t('supervisor.state.normal');
+  if (stateName === 'running') return t('patrol.status.running');
+  if (stateName === 'advancing') return t('patrol.status.advancing');
+  if (stateName === 'attention') return t('patrol.status.attention');
+  if (stateName === 'error') return t('patrol.status.error');
+  return t('patrol.status.normal');
 }
 function supervisorStateEmoji(stateName) {
-  if (stateName === 'running') return '🔵';
-  if (stateName === 'attention') return '🟠';
-  if (stateName === 'error') return '🔴';
+  if (stateName === 'running') return '●';
+  if (stateName === 'advancing') return '◐';
+  if (stateName === 'attention') return '⚠';
+  if (stateName === 'error') return '✕';
   return '🟢';
 }
 function durationMin(startedAt) {
@@ -2306,19 +2383,120 @@ function durationMin(startedAt) {
   if (!d) return '—';
   return `${Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000))}m`;
 }
-function renderSupervisorChip(data) {
+function renderSupervisorChip() {
   const chip = $('supervisorChip');
   const text = $('supervisorChipText');
   if (!chip || !text) return;
-  const chain = data?.chain || null;
-  if (!chain) {
+  const summary = state.patrolSummary;
+  if (!summary) {
     chip.style.display = 'none';
     return;
   }
-  const stateName = chain.supervisorState || 'ok';
-  const mapped = stateName === 'error' ? 'error' : stateName === 'running' ? 'running' : stateName === 'attention' ? 'attention' : 'normal';
-  text.textContent = `${supervisorStateEmoji(mapped)} ${supervisorStateLabel(mapped)}`;
+  const status = summary.mostSevere || null;
+  if (!status) {
+    text.textContent = `${supervisorStateEmoji('normal')} ${t('patrol.chip.globalNormal')}`;
+  } else {
+    text.textContent = `${supervisorStateEmoji(status)} ${t('patrol.chip.global', {
+      w: Number(summary.activeWorkspaceCount || 0),
+      a: Number(summary.attentionTopicCount || 0),
+    })}`;
+  }
   chip.style.display = '';
+  renderSupervisorChipDropdown(summary.workspaces || []);
+}
+
+function renderSupervisorChipDropdown(workspaces) {
+  const list = $('supervisorChipList');
+  if (!list) return;
+  const groups = (workspaces || []).filter((ws) => Array.isArray(ws.topics) && ws.topics.length > 0);
+  if (!groups.length) {
+    list.innerHTML = `<div class="mcp-empty">${esc(t('patrol.dropdown.empty'))}</div>`;
+    return;
+  }
+  list.innerHTML = groups.map((ws) => `
+    <div class="patrol-row-sub" style="padding:8px 10px 4px;font-weight:600">${esc(ws.workspaceName || ws.workspaceId || '')}</div>
+    ${ws.topics.map((tp) => `
+      <button class="patrol-row" data-workspace-id="${esc(ws.workspaceId)}" data-topic-id="${esc(tp.topicId)}">
+        <span class="patrol-row-icon st-${esc(tp.status || '')}">${esc(supervisorStateEmoji(tp.status || 'normal'))}</span>
+        <span class="patrol-row-body">
+          <span class="patrol-row-title">${esc(tp.topicTitle || tp.topicId)}</span>
+          <span class="patrol-row-sub">${esc(tp.latestObservation || t('patrol.dropdown.noNote'))}</span>
+        </span>
+      </button>
+    `).join('')}
+  `).join('');
+  list.querySelectorAll('button[data-topic-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const topicId = btn.getAttribute('data-topic-id');
+      const workspaceId = btn.getAttribute('data-workspace-id');
+      if (!topicId) return;
+      closeSupervisorChipDropdown();
+      if (workspaceId && state.currentSessionId === workspaceId) {
+        selectTopic(topicId, { forceHistory: false });
+      } else {
+        if (!workspaceId) return;
+        state.viewTopic[workspaceId] = topicId;
+        switchWorkspace(workspaceId);
+      }
+    });
+  });
+}
+
+function toggleSupervisorChipDropdown(e) {
+  if (e) e.stopPropagation();
+  const pop = $('supervisorChipPop');
+  if (!pop) return;
+  const opening = pop.style.display === 'none' || !pop.style.display;
+  pop.style.display = opening ? 'block' : 'none';
+  if (opening) {
+    void loadPatrolSummary();
+  }
+}
+
+function closeSupervisorChipDropdown() {
+  const pop = $('supervisorChipPop');
+  if (!pop) return;
+  pop.style.display = 'none';
+}
+
+function renderTopicPatrolBar(data) {
+  const bar = $('topicPatrolBar');
+  if (!bar) return;
+  const topicId = curTopicId();
+  const chain = data?.chain || null;
+  if (!topicId || !chain || !chain.chainStatus) {
+    bar.style.display = 'none';
+    return;
+  }
+  const status = chain.chainStatus;
+  const collapsed = !!state.patrolCollapsedByTopic[topicId];
+  bar.classList.toggle('compact', collapsed);
+  bar.style.display = '';
+  $('topicPatrolTitle').textContent = `🛡 ${t('insp.supervisor')} · ${supervisorStateLabel(status)}`;
+  $('topicPatrolSummary').textContent = `${data.progress?.done || 0}/${data.progress?.total || 0} · ${durationMin(chain.startedAt)}`;
+  $('topicPatrolProgress').textContent = `${t('supervisor.progress')}: ${data.progress?.done || 0}/${data.progress?.total || 0} · ${durationMin(chain.startedAt)}`;
+  const runningTasks = (data.tasks || []).filter((task) => task.status === 'running');
+  $('topicPatrolTasks').textContent = runningTasks.length
+    ? runningTasks.map((task) => t('patrol.topic.taskRunning', { id: task.id, m: durationMin(task.updatedAt) })).join(' · ')
+    : t('patrol.topic.noTasks');
+  const patrolDecisions = (data.decisions || []).filter((d) => d.mode === 'mid_turn' || d.mode === 'fallback').slice(0, 2);
+  $('topicPatrolCalls').textContent = patrolDecisions.length
+    ? patrolDecisions.map((d) => (d.observations || []).join(' | ') || d.mode).join(' · ')
+    : t('patrol.topic.noPatrol');
+  $('topicPatrolObservation').textContent = chain.latestObservation || t('patrol.dropdown.noNote');
+  const amendments = Array.isArray(chain.amendments) ? chain.amendments : [];
+  $('topicPatrolGoal').textContent = `${t('supervisor.goal')}: ${chain.goal || ''}${amendments.length ? ` · ${amendments.join(' / ')}` : ''}`;
+  const log = (data.decisions || []).slice(0, 3).map((d) => `${timeOf(d.createdAt || '')} ${d.mode} ${d.status}`).join(' · ');
+  $('topicPatrolLog').textContent = log || t('supervisor.logEmpty');
+}
+
+async function loadPatrolSummary() {
+  try {
+    state.patrolSummary = await api('/api/patrol/summary');
+  } catch {
+    state.patrolSummary = null;
+  }
+  renderSupervisorChip();
 }
 function renderSupervisorPanel(data) {
   const goalEl = $('supervisorGoal');
@@ -2354,23 +2532,32 @@ function renderSupervisorPanel(data) {
 async function loadSupervisor() {
   const tp = curTopicId();
   if (!tp) {
-    renderSupervisorChip(null);
+    renderSupervisorChip();
+    renderTopicPatrolBar(null);
     return;
   }
   try {
     const data = await api(`/api/topics/${tp}/supervisor`);
     state.supervisorByTopic[tp] = data;
-    renderSupervisorChip(data);
+    const topics = state.topics[state.currentSessionId] || [];
+    state.topics[state.currentSessionId] = topics.map((item) => item.id === tp
+      ? {
+        ...item,
+        ...(data?.chain?.chainStatus !== undefined ? { chainStatus: data.chain.chainStatus } : {}),
+        ...(typeof data?.chain?.latestObservation === 'string' ? { supervisorNote: data.chain.latestObservation } : {}),
+      }
+      : item);
+    renderSupervisorChip();
+    renderTopicPatrolBar(data);
     renderSupervisorPanel(data);
   } catch {
     const data = state.supervisorByTopic[tp] || null;
-    renderSupervisorChip(data);
+    renderSupervisorChip();
+    renderTopicPatrolBar(data);
     renderSupervisorPanel(data);
   }
 }
-function openSupervisorPane() {
-  switchPane('supervisor');
-}
+function openSupervisorPane() { switchPane('supervisor'); }
 async function putTodos(todos) {
   const tp = curTopicId();
   if (!tp) return;
@@ -3564,7 +3751,14 @@ function bind() {
     switchPane('todos');
     setTimeout(() => { const el = $('activitySection'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); }, 50);
   });
-  $('supervisorChip')?.addEventListener('click', openSupervisorPane);
+  $('supervisorChip')?.addEventListener('click', toggleSupervisorChipDropdown);
+  $('topicPatrolHead')?.addEventListener('click', () => {
+    const topicId = curTopicId();
+    if (!topicId) return;
+    state.patrolCollapsedByTopic[topicId] = !state.patrolCollapsedByTopic[topicId];
+    try { localStorage.setItem('ia.patrolCollapsedByTopic', JSON.stringify(state.patrolCollapsedByTopic)); } catch {}
+    renderTopicPatrolBar(state.supervisorByTopic[topicId] || null);
+  });
   $('rulesBtn').addEventListener('click', () => switchPane('rules'));
   $('renameTopicBtn').addEventListener('click', startRenameTopic);
   $('wrongRouteBtn').addEventListener('click', (e) => {
@@ -3626,6 +3820,9 @@ function bind() {
     const qWrap = $('quotaWrap');
     const qPop = $('quotaPop');
     if (qWrap && qPop && !qWrap.contains(e.target)) qPop.style.display = 'none';
+    const sWrap = $('supervisorChipWrap');
+    const sPop = $('supervisorChipPop');
+    if (sWrap && sPop && !sWrap.contains(e.target)) sPop.style.display = 'none';
   });
   $('crossWsChk')?.addEventListener('change', async (e) => {
     const crossWorkspace = e.target.checked;
@@ -3798,6 +3995,7 @@ function bind() {
       ddFinish(null);
       $('routeFixPop').classList.remove('open');
       $('keySelPop').classList.remove('open');
+      closeSupervisorChipDropdown();
     }
   });
 }
@@ -3806,6 +4004,8 @@ function bind() {
 window.onLangChange = () => {
   renderWsSwitcher();
   renderTopics();
+  renderSupervisorChip();
+  renderTopicPatrolBar(state.supervisorByTopic[curTopicId()] || null);
   renderRouterSeg();
   updateComposerState();
   renderApprovalDock();
