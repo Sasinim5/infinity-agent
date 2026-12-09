@@ -17,6 +17,12 @@ import { WebClient } from "../tools/web";
 import { runAgentLoop } from "../agent/loop";
 import { TurnTimingCollector, type TurnTimingSummary } from "../util/turnTiming";
 import {
+  compactTurnSegments,
+  parsePendingItemSegment,
+  pushTextSegment,
+  type PersistedTurnSegment,
+} from "./turnSegments";
+import {
   isToolErrorSearchTrigger,
   shellErrorLine,
   shouldTriggerWebGrounding,
@@ -703,12 +709,22 @@ export class SessionRuntime {
     let timingError: string | undefined;
     let timingTopicId: string | null = null;
     let timingSteps = 0;
+    let timingSummary: TurnTimingSummary | null = null;
+    const turnSegments: PersistedTurnSegment[] = [];
+    const emitNotice = (text: string): void => {
+      events.onNotice(text);
+      const clean = text.trim();
+      if (clean) {
+        turnSegments.push({ type: "notice", text: clean });
+      }
+    };
     const flushTiming = async (): Promise<void> => {
       const summary = turnTiming.finalize({
         status: timingStatus,
         steps: timingSteps,
         error: timingError,
       });
+      timingSummary = summary;
       if (timingTopicId) {
         events.onTiming?.(summary);
       }
@@ -726,7 +742,7 @@ export class SessionRuntime {
       if (!this.ctx.getModel().available) {
         timingStatus = "error";
         timingError = `Missing API key for ${this.ctx.mainSelection.provider}`;
-        events.onNotice(
+        emitNotice(
           `[error] Missing API key for ${this.ctx.mainSelection.provider}. Run /login ${this.ctx.mainSelection.provider} to save your API key.\n`,
         );
         return;
@@ -1113,6 +1129,7 @@ export class SessionRuntime {
           showReasoning: config.showReasoning,
           onContent: (text) => {
             streamedAnswer += text;
+            pushTextSegment(turnSegments, text);
             events.onContent(text);
           },
           onReasoning: (text) => {
@@ -1144,6 +1161,20 @@ export class SessionRuntime {
           },
           onToolEvent: async (event) => {
             turnTiming.addToolCall(event.name, event.durationMs);
+            turnSegments.push({
+              type: "tool",
+              callId: `step-${event.step}-${event.name}`,
+              tool: event.name,
+              argsSummary: event.argumentsText,
+              ok: !event.isError,
+              durationMs: event.durationMs,
+            });
+            if (event.name === "log_for_user") {
+              const pendingSegment = parsePendingItemSegment(event.result);
+              if (pendingSegment) {
+                turnSegments.push(pendingSegment);
+              }
+            }
             await logger.log("tool_call", {
               session_id: session.id,
               topic_id: topic.id,
@@ -1253,7 +1284,7 @@ export class SessionRuntime {
           timingStatus = "error";
           const message = error instanceof Error ? error.message : String(error);
           timingError = message;
-          events.onNotice(`\n[error] ${message}\n`);
+          emitNotice(`\n[error] ${message}\n`);
           await logger.log("error", {
             session_id: session.id,
             stage: "stream",
@@ -1281,8 +1312,30 @@ export class SessionRuntime {
       events.onContent("\n");
       const abortReason = this.abortReasons.get(topic.id);
       this.abortReasons.delete(topic.id);
-      const persistedAnswer = answer.trim() ? answer : streamedAnswer;
+      const persistedAnswer = streamedAnswer.trim() ? streamedAnswer : answer;
       const persistedReasoning = reasoning || streamedReasoning || null;
+      const persistedTiming =
+        timingSummary ??
+        turnTiming.finalize({
+          status: timingStatus,
+          steps: timingSteps,
+          error: timingError,
+        });
+      timingSummary = persistedTiming;
+
+      // Todo closure guard (program-driven): a finished turn must not leave
+      // silent in_progress items — remind so the next action closes them or
+      // records the blocker (paired with the Working-norms closure rule).
+      if (persistedAnswer.trim()) {
+        const openTodos = topicService
+          .getTopicTodos(topic.id)
+          .filter((t) => t.status === "in_progress" || t.status === "pending");
+        if (openTodos.length > 0) {
+          emitNotice(
+            `${openTodos.length} 条 todo 未关闭——若已完成请 todo_write 收尾；若未完成，请在条目中注明阻塞原因，不要静默离场。`,
+          );
+        }
+      }
 
       let assistantMessageId: number | null = null;
       if (persistedAnswer.trim()) {
@@ -1306,6 +1359,8 @@ export class SessionRuntime {
           },
           mem: memoryInjection.injectedCount,
           conflictCheck: memoryInjection.conflictCheckCount,
+          timing: persistedTiming,
+          segments: compactTurnSegments(turnSegments),
         };
         assistantMessageId = store.addMessage({
           sessionId: session.id,
@@ -1387,19 +1442,6 @@ export class SessionRuntime {
         });
       }
 
-      // Todo closure guard (program-driven): a finished turn must not leave
-      // silent in_progress items — remind so the next action closes them or
-      // records the blocker (paired with the Working-norms closure rule).
-      if (persistedAnswer.trim()) {
-        const openTodos = topicService
-          .getTopicTodos(topic.id)
-          .filter((t) => t.status === "in_progress" || t.status === "pending");
-        if (openTodos.length > 0) {
-          events.onNotice(
-            `${openTodos.length} 条 todo 未关闭——若已完成请 todo_write 收尾；若未完成，请在条目中注明阻塞原因，不要静默离场。`,
-          );
-        }
-      }
       await topicService.refreshTopicRepresentation(topic.id);
       topicService.scheduleTopicCardUpdate(topic.id);
       topicService.maybeStartBackgroundCompaction(topic.id);
@@ -1442,7 +1484,7 @@ export class SessionRuntime {
       timingStatus = "error";
       const message = error instanceof Error ? error.message : String(error);
       timingError = message;
-      events.onNotice(`[error] ${message}\n`);
+      emitNotice(`[error] ${message}\n`);
       await logger.log("error", {
         session_id: session.id,
         stage: "turn",

@@ -1260,6 +1260,67 @@ function histToolGroupHtml(toolEvents) {
       return te.args || te.resultPreview ? `<div class="tool-body"><div class="out-slot">${te.args ? `<pre style="color:var(--t-3)">${esc(te.args)}</pre>` : ''}${te.resultPreview ? `<pre>${esc(te.resultPreview)}</pre>` : ''}</div></div>` : '';
     })()}</div>`).join('')}</div></div>`;
 }
+function parsePersistedSegments(meta) {
+  const raw = meta && Array.isArray(meta.segments) ? meta.segments : null;
+  if (!raw) return null;
+  const out = [];
+  for (const seg of raw) {
+    if (!seg || typeof seg !== 'object' || typeof seg.type !== 'string') continue;
+    if (seg.type === 'text' && typeof seg.text === 'string') {
+      out.push({ type: 'text', text: seg.text });
+      continue;
+    }
+    if (seg.type === 'notice' && typeof seg.text === 'string') {
+      out.push({ type: 'notice', text: seg.text });
+      continue;
+    }
+    if (seg.type === 'tool' && typeof seg.tool === 'string') {
+      out.push({
+        type: 'tool',
+        tool: seg.tool,
+        ok: seg.ok !== false,
+        argsSummary: typeof seg.argsSummary === 'string' ? seg.argsSummary : '',
+        durationMs: Number(seg.durationMs) || 0,
+      });
+      continue;
+    }
+    if (seg.type === 'pending_item' && typeof seg.kind === 'string' && typeof seg.summary === 'string') {
+      out.push({
+        type: 'pending_item',
+        kind: seg.kind,
+        summary: seg.summary,
+        chosenDefault: typeof seg.chosenDefault === 'string' ? seg.chosenDefault : null,
+        impact: typeof seg.impact === 'string' ? seg.impact : null,
+      });
+    }
+  }
+  return out.length ? out : null;
+}
+function renderPersistedSegmentsHtml(segments) {
+  return segments.map((seg) => {
+    if (seg.type === 'text') {
+      return `<div class="md">${md(seg.text)}</div>`;
+    }
+    if (seg.type === 'notice') {
+      return `<div class="sys-mini-notice" style="margin:6px 0;color:var(--t-3);font-size:12px">${esc(seg.text)}</div>`;
+    }
+    if (seg.type === 'pending_item') {
+      return pendingCardHtml({
+        kind: seg.kind,
+        summary: seg.summary,
+        chosen_default: seg.chosenDefault,
+        impact: seg.impact,
+      });
+    }
+    const secs = Number.isFinite(seg.durationMs) && seg.durationMs > 0 ? ` · ${fmtSecFromMs(seg.durationMs) || ''}` : '';
+    return `<div class="tool static"><button class="tool-head" onclick="this.parentElement.classList.toggle('open')" style="cursor:pointer">
+      <span class="tool-ico ${TOOL_CLASS[seg.tool] || 'read'}">${TOOL_ICON[seg.tool] || '⚙'}</span>
+      <span class="tool-name">${esc(seg.tool)}</span>
+      <span class="tool-arg">${esc((seg.argsSummary || '').slice(0, 90))}${esc(secs)}</span>
+      <span class="tool-status">${seg.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
+    </button></div>`;
+  }).join('');
+}
 function fmtSecFromMs(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
   return `${(ms / 1000).toFixed(ms >= 10000 ? 0 : 1)}s`;
@@ -1361,8 +1422,11 @@ function renderMessage(m, toolEventsOverride) {
           <span>${t('inject.title')}</span><span class="n">${meta.injected.count} · ${meta.injected.tokens} tok</span></summary>
           <div class="inject-body">${(meta.injected.items || []).map((it) => `<div class="inj-item"><span class="kind ${esc(it.kind)}">${esc(it.kind)}</span><span class="lbl">${esc(it.label)}</span></div>`).join('')}</div>
         </details>` : '';
+    const segments = parsePersistedSegments(meta);
     const events = toolEventsOverride || m.toolEvents;
-    const tools = (events && events.length) ? histToolGroupHtml(events) : '';
+    const tools = segments
+      ? renderPersistedSegmentsHtml(segments)
+      : ((events && events.length) ? histToolGroupHtml(events) : '');
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
     const timing = (m.id != null ? state.turnTimingByMessageId[m.id] : null) || (meta && meta.timing) || null;
@@ -1375,7 +1439,7 @@ function renderMessage(m, toolEventsOverride) {
       : `<div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>`;
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
       <div class="msg-head"><span class="who">${esc(who)}</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
-      ${inject}${reasoning}${tools}<div class="md">${md(m.content)}</div>
+      ${inject}${reasoning}${tools}${segments ? '' : `<div class="md">${md(m.content)}</div>`}
       ${statusLine}
     </div></div>`;
   }
