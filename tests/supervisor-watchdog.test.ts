@@ -342,6 +342,119 @@ describe("B) no false kill", () => {
     expect(planned.observationsForMain.length).toBe(0);
     expect(planned.continuationMessage).toBeNull();
   });
+
+  test("task shell with scrolling output for 20m is not terminated", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [
+          {
+            id: "task:13:tool:call-build",
+            kind: "tool",
+            toolName: "shell",
+            argsSummary: "npm run build",
+            elapsedSeconds: 20 * 60,
+            secondsSinceOutput: 4,
+            hasOutputStream: true,
+            outputTailLines: ["building...", "chunk 98%"],
+            cpuBusy: true,
+            ownTimeoutSeconds: 3600,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      {
+        observations_for_main: [],
+        calls: [{ id: "task:13:tool:call-build", decision: "terminate", reason: "too long" }],
+        next_check_seconds: 300,
+      },
+    );
+    expect(planned.callActions.find((x) => x.id === "task:13:tool:call-build")?.action).toBe("wait");
+  });
+
+  test("idle task shell call can be terminated without stopping chain", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [
+          {
+            id: "task:13:tool:call-hung",
+            kind: "tool",
+            toolName: "shell",
+            argsSummary: "make all",
+            elapsedSeconds: 15 * 60,
+            secondsSinceOutput: 15 * 60,
+            hasOutputStream: true,
+            outputTailLines: ["last line 15m ago"],
+            cpuBusy: false,
+            ownTimeoutSeconds: 3600,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      {
+        observations_for_main: [],
+        calls: [{ id: "task:13:tool:call-hung", decision: "terminate", reason: "no output and idle cpu" }],
+        next_check_seconds: 300,
+      },
+    );
+    expect(planned.callActions.find((x) => x.id === "task:13:tool:call-hung")?.action).toBe("terminate");
+    expect(planned.stopChain).toBe(false);
+  });
+
+  test("task model silence can be terminated by suspect threshold", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [
+          {
+            id: "task:13:model:4",
+            kind: "model",
+            toolName: "model",
+            argsSummary: "task=13,step=4",
+            elapsedSeconds: 500,
+            secondsSinceOutput: 500,
+            hasOutputStream: true,
+            outputTailLines: [],
+            cpuBusy: null,
+            ownTimeoutSeconds: null,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      {
+        observations_for_main: [],
+        calls: [{ id: "task:13:model:4", decision: "terminate", reason: "silent too long" }],
+        next_check_seconds: 300,
+      },
+    );
+    expect(planned.callActions.find((x) => x.id === "task:13:model:4")?.action).toBe("terminate");
+  });
+
+  test("fallback never kills task calls before hard ceilings", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        runningCalls: [
+          {
+            id: "task:9:tool:call-1",
+            kind: "tool",
+            toolName: "shell",
+            argsSummary: "pnpm test",
+            elapsedSeconds: 1200,
+            secondsSinceOutput: 1200,
+            hasOutputStream: true,
+            outputTailLines: [],
+            cpuBusy: false,
+            ownTimeoutSeconds: 7200,
+            nextPatrolAt: null,
+          },
+        ],
+      }),
+      cfg,
+      null,
+    );
+    expect(planned.callActions.some((x) => x.action === "terminate")).toBe(false);
+  });
 });
 
 describe("C) safe failure", () => {
