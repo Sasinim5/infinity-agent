@@ -396,6 +396,7 @@ function defaultCard(title: string): TopicCard {
 }
 
 export const HISTORY_WINDOW_TRIM_RATIO = 0.6;
+const HISTORY_WINDOW_FALLBACK_SCAN_LIMIT = 500;
 
 function clampHistoryTrimRatio(value: number): number {
   if (!Number.isFinite(value)) {
@@ -1010,11 +1011,34 @@ ORDER BY t.last_active_at DESC
     const topic = this.db
       .query("SELECT history_window_start_message_id FROM topics WHERE id = ?1 LIMIT 1")
       .get(topicId) as { history_window_start_message_id: number | null } | null;
-    const rows = this.db
-      .query(
-        "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 ORDER BY id ASC",
-      )
-      .all(topicId) as MessageRow[];
+    let rows: MessageRow[];
+    const anchorMessageId = topic?.history_window_start_message_id ?? null;
+    if (typeof anchorMessageId === "number") {
+      const anchorExists = this.db
+        .query(
+          "SELECT id FROM messages WHERE topic_id = ?1 AND id = ?2 AND compacted = 0 LIMIT 1",
+        )
+        .get(topicId, anchorMessageId) as { id: number } | null;
+      if (anchorExists) {
+        rows = this.db
+          .query(
+            "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 AND id >= ?2 ORDER BY id ASC",
+          )
+          .all(topicId, anchorMessageId) as MessageRow[];
+      } else {
+        rows = (this.db
+          .query(
+            "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 ORDER BY id DESC LIMIT ?2",
+          )
+          .all(topicId, HISTORY_WINDOW_FALLBACK_SCAN_LIMIT) as MessageRow[]).reverse();
+      }
+    } else {
+      rows = (this.db
+        .query(
+          "SELECT * FROM messages WHERE topic_id = ?1 AND compacted = 0 ORDER BY id DESC LIMIT ?2",
+        )
+        .all(topicId, HISTORY_WINDOW_FALLBACK_SCAN_LIMIT) as MessageRow[]).reverse();
+    }
     const selected = selectSteppedHistoryWindow({
       rows,
       tokenBudget,

@@ -255,6 +255,17 @@ function isNonEmptyBlock(block: Record<string, unknown>): boolean {
   return true;
 }
 
+function isCacheMarkableBlock(block: Record<string, unknown>): boolean {
+  const type = typeof block.type === "string" ? block.type : "";
+  if (type === "thinking" || type === "redacted_thinking") {
+    return false;
+  }
+  if (type === "text" || type === "tool_use" || type === "tool_result" || type === "image") {
+    return true;
+  }
+  return false;
+}
+
 function ensureContentBlocks(content: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(content)) {
     return content.filter(
@@ -272,6 +283,9 @@ function markLastCacheBreakpoint(blocks: Array<Record<string, unknown>>): boolea
   for (let i = blocks.length - 1; i >= 0; i--) {
     const block = blocks[i];
     if (!isNonEmptyBlock(block)) {
+      continue;
+    }
+    if (!isCacheMarkableBlock(block)) {
       continue;
     }
     block.cache_control = { type: "ephemeral" };
