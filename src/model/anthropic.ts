@@ -29,6 +29,8 @@ interface BlockState {
   input_json?: string;
 }
 
+const ANTHROPIC_MAX_CACHE_BREAKPOINTS = 4;
+
 function buildUrl(baseURL: string): string {
   return baseURL.replace(/\/+$/, "") + "/messages";
 }
@@ -99,10 +101,10 @@ function parseToolArguments(value: string): string {
 }
 
 function toAnthropicMessages(messages: ChatMessage[], vision: boolean): {
-  system: string;
+  system: Array<Record<string, unknown>>;
   messages: Array<{ role: "user" | "assistant"; content: unknown }>;
 } {
-  const systemBlocks: string[] = [];
+  const systemTextBlocks: string[] = [];
   const out: Array<{ role: "user" | "assistant"; content: unknown }> = [];
   const append = (role: "user" | "assistant", content: unknown): void => {
     const last = out[out.length - 1];
@@ -147,7 +149,9 @@ function toAnthropicMessages(messages: ChatMessage[], vision: boolean): {
   };
   for (const message of messages) {
     if (message.role === "system") {
-      systemBlocks.push(message.content);
+      if (message.content.trim().length > 0) {
+        systemTextBlocks.push(message.content);
+      }
       continue;
     }
     if (message.role === "user") {
@@ -218,10 +222,109 @@ function toAnthropicMessages(messages: ChatMessage[], vision: boolean): {
       ],
     });
   }
+  const system = systemTextBlocks.map((text) => ({ type: "text", text }));
   return {
-    system: systemBlocks.join("\n\n"),
+    system,
     messages: out,
   };
+}
+
+function isNonEmptyBlock(block: Record<string, unknown>): boolean {
+  const type = typeof block.type === "string" ? block.type : "";
+  if (type === "text") {
+    return typeof block.text === "string" && block.text.trim().length > 0;
+  }
+  if (type === "tool_result") {
+    if (typeof block.content === "string") {
+      return block.content.trim().length > 0;
+    }
+    if (Array.isArray(block.content)) {
+      return block.content.length > 0;
+    }
+    return block.content != null;
+  }
+  if (type === "thinking") {
+    return typeof block.thinking === "string" && block.thinking.trim().length > 0;
+  }
+  if (type === "image") {
+    return Boolean(block.source);
+  }
+  if (type === "tool_use") {
+    return typeof block.id === "string" && block.id.length > 0;
+  }
+  return true;
+}
+
+function ensureContentBlocks(content: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(content)) {
+    return content.filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" && item !== null,
+    );
+  }
+  if (typeof content === "string") {
+    return content.length > 0 ? [{ type: "text", text: content }] : [];
+  }
+  return [];
+}
+
+function markLastCacheBreakpoint(blocks: Array<Record<string, unknown>>): boolean {
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (!isNonEmptyBlock(block)) {
+      continue;
+    }
+    block.cache_control = { type: "ephemeral" };
+    return true;
+  }
+  return false;
+}
+
+function applyAnthropicCacheBreakpoints(mapped: {
+  system: Array<Record<string, unknown>>;
+  messages: Array<{ role: "user" | "assistant"; content: unknown }>;
+}): void {
+  let breakpoints = 0;
+  if (
+    mapped.system.length > 0 &&
+    breakpoints < ANTHROPIC_MAX_CACHE_BREAKPOINTS &&
+    markLastCacheBreakpoint(mapped.system)
+  ) {
+    breakpoints += 1;
+  }
+
+  const finalMessageIndex = mapped.messages.length - 1;
+  if (finalMessageIndex >= 0) {
+    if (mapped.messages[finalMessageIndex].role === "user") {
+      for (let i = finalMessageIndex - 1; i >= 0; i--) {
+        if (mapped.messages[i].role !== "assistant") {
+          continue;
+        }
+        if (breakpoints >= ANTHROPIC_MAX_CACHE_BREAKPOINTS) {
+          break;
+        }
+        const assistantBlocks = ensureContentBlocks(mapped.messages[i].content);
+        if (assistantBlocks.length === 0) {
+          continue;
+        }
+        mapped.messages[i].content = assistantBlocks;
+        if (markLastCacheBreakpoint(assistantBlocks)) {
+          breakpoints += 1;
+        }
+        break;
+      }
+    }
+
+    if (breakpoints < ANTHROPIC_MAX_CACHE_BREAKPOINTS) {
+      const finalBlocks = ensureContentBlocks(mapped.messages[finalMessageIndex].content);
+      if (finalBlocks.length > 0) {
+        mapped.messages[finalMessageIndex].content = finalBlocks;
+        if (markLastCacheBreakpoint(finalBlocks)) {
+          breakpoints += 1;
+        }
+      }
+    }
+  }
 }
 
 function normalizeVectorUsage(raw: unknown): Usage | undefined {
@@ -229,12 +332,27 @@ function normalizeVectorUsage(raw: unknown): Usage | undefined {
     return undefined;
   }
   const usage = raw as Record<string, unknown>;
-  const inputTokens =
+  const baseInputTokens =
     typeof usage.input_tokens === "number" ? usage.input_tokens : undefined;
-  const cachedInputTokens =
+  const cacheReadInputTokens =
     typeof usage.cache_read_input_tokens === "number"
       ? usage.cache_read_input_tokens
       : undefined;
+  const cacheCreationInputTokens =
+    typeof usage.cache_creation_input_tokens === "number"
+      ? usage.cache_creation_input_tokens
+      : undefined;
+  const hasInputComponent =
+    typeof baseInputTokens === "number" ||
+    typeof cacheReadInputTokens === "number" ||
+    typeof cacheCreationInputTokens === "number";
+  const inputTokens = hasInputComponent
+    ? (baseInputTokens ?? 0) +
+      (cacheReadInputTokens ?? 0) +
+      (cacheCreationInputTokens ?? 0)
+    : undefined;
+  const cachedInputTokens =
+    typeof cacheReadInputTokens === "number" ? cacheReadInputTokens : undefined;
   const outputTokens =
     typeof usage.output_tokens === "number" ? usage.output_tokens : undefined;
   const totalTokens =
@@ -248,6 +366,35 @@ function normalizeVectorUsage(raw: unknown): Usage | undefined {
   ) {
     return undefined;
   }
+  return {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    totalTokens,
+  };
+}
+
+function mergeUsage(current: Usage | undefined, incoming: Usage | undefined): Usage | undefined {
+  if (!current) {
+    return incoming;
+  }
+  if (!incoming) {
+    return current;
+  }
+  const inputTokens =
+    typeof incoming.inputTokens === "number" ? incoming.inputTokens : current.inputTokens;
+  const cachedInputTokens =
+    typeof incoming.cachedInputTokens === "number"
+      ? incoming.cachedInputTokens
+      : current.cachedInputTokens;
+  const outputTokens =
+    typeof incoming.outputTokens === "number"
+      ? incoming.outputTokens
+      : current.outputTokens;
+  const totalTokens =
+    typeof inputTokens === "number" || typeof outputTokens === "number"
+      ? (inputTokens ?? 0) + (outputTokens ?? 0)
+      : incoming.totalTokens ?? current.totalTokens;
   return {
     inputTokens,
     cachedInputTokens,
@@ -285,14 +432,17 @@ export class AnthropicModel implements ModelPort {
       );
     }
     const mapped = toAnthropicMessages(messages, this.options.vision === true);
+    applyAnthropicCacheBreakpoints(mapped);
     const body: Record<string, unknown> = {
       model: this.options.model,
-      system: mapped.system,
       messages: mapped.messages,
       max_tokens:
         Math.floor(opts?.maxTokens ?? this.options.maxOutput ?? 8192) || 8192,
       stream: true,
     };
+    if (mapped.system.length > 0) {
+      body.system = mapped.system;
+    }
     if (opts?.tools && opts.tools.length > 0) {
       body.tools = opts.tools.map((tool) => ({
         name: tool.function.name,
@@ -363,7 +513,10 @@ export class AnthropicModel implements ModelPort {
           const type =
             typeof obj.type === "string" ? obj.type : parsed.event ?? "";
           if (type === "message_start") {
-            usage = normalizeVectorUsage(obj.message && (obj.message as Record<string, unknown>).usage);
+            usage = mergeUsage(
+              usage,
+              normalizeVectorUsage(obj.message && (obj.message as Record<string, unknown>).usage),
+            );
             if (usage) {
               yield { type: "usage", usage };
             }
@@ -457,8 +610,10 @@ export class AnthropicModel implements ModelPort {
             }
             const usageMaybe = normalizeVectorUsage(obj.usage);
             if (usageMaybe) {
-              usage = usageMaybe;
-              yield { type: "usage", usage: usageMaybe };
+              usage = mergeUsage(usage, usageMaybe);
+              if (usage) {
+                yield { type: "usage", usage };
+              }
             }
           } else if (type === "message_stop") {
             yield {
