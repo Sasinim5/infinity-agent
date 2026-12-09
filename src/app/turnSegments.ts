@@ -141,6 +141,12 @@ export function compactTurnSegments(
         if (remain > 32) {
           out.push({ type: "text", text: truncate(seg.text, remain) });
         }
+      } else if (seg.type === "tool") {
+        const remain = maxChars - used;
+        const argsBudget = remain - (seg.tool.length + seg.callId.length + 20);
+        if (argsBudget > 0) {
+          out.push({ ...seg, argsSummary: truncate(seg.argsSummary, argsBudget) });
+        }
       } else if (seg.type === "notice") {
         const remain = maxChars - used;
         if (remain > 24) {
