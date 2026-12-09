@@ -88,6 +88,38 @@ export interface SupervisorPlanResult {
   stopChain: boolean;
 }
 
+function normalizeSteerSignal(signal: string): string {
+  return signal.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+export function collectUnsteeredFailureSignals(
+  turnId: string,
+  signals: string[],
+  steeredByTurn: Map<string, Set<string>>,
+): string[] {
+  const out: string[] = [];
+  const seen = steeredByTurn.get(turnId) ?? new Set<string>();
+  const perBatch = new Set<string>();
+  for (const raw of signals) {
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const normalized = normalizeSteerSignal(trimmed);
+    if (perBatch.has(normalized) || seen.has(normalized)) {
+      continue;
+    }
+    perBatch.add(normalized);
+    seen.add(normalized);
+    out.push(trimmed);
+  }
+  steeredByTurn.set(turnId, seen);
+  return out;
+}
+
 function clampRecheckSeconds(value: number | null | undefined): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return null;
