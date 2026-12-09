@@ -149,6 +149,7 @@ const state = {
   topics: {},        // sessionId -> [{id,title,messageCount,updatedAt,isTaskTopic}]
   viewTopic: {},     // sessionId -> topicId | null
   msgCache: {},      // topicId -> {messages, hasMore}
+  turnTimingByMessageId: {}, // messageId -> turn timing (live events only)
   busy: {},          // sessionId -> turnId
   turns: {},         // turnId -> live turn state
   approvals: new Map(), // approvalId -> {sessionId,turnId,tool,args,display}
@@ -1144,6 +1145,69 @@ function histToolGroupHtml(toolEvents) {
       <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
     </button>${te.args || te.resultPreview ? `<div class="tool-body"><div class="out-slot">${te.args ? `<pre style="color:var(--t-3)">${esc(te.args)}</pre>` : ''}${te.resultPreview ? `<pre>${esc(te.resultPreview)}</pre>` : ''}</div></div>` : ''}</div>`).join('')}</div></div>`;
 }
+function fmtSecFromMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+  return `${(ms / 1000).toFixed(ms >= 10000 ? 0 : 1)}s`;
+}
+function fmtTok(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+  if (Math.abs(n) >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return `${Math.round(n)}`;
+}
+function buildTimingSummary(timing) {
+  if (!timing || typeof timing !== 'object') return '';
+  const prep = timing.prep || {};
+  const totals = timing.totals || {};
+  const model = timing.model || {};
+  const tools = timing.tools || {};
+  const parts = [];
+  const prepSec = fmtSecFromMs(prep.totalMs);
+  if (prepSec) {
+    const prepBits = [];
+    const memSec = fmtSecFromMs(prep.memoryMs); if (memSec) prepBits.push(`${t('timing.mem')} ${memSec}`);
+    const kbSec = fmtSecFromMs(prep.kbMs); if (kbSec) prepBits.push(`${t('timing.kb')} ${kbSec}`);
+    const web = prep.web || {};
+    if (web.ran) {
+      const webSec = fmtSecFromMs(web.ms);
+      if (webSec) prepBits.push(`${t('timing.web')} ${webSec}${web.timedOut ? ` ${t('timing.timeout')}` : ''}`);
+      else prepBits.push(`${t('timing.web')}${web.timedOut ? ` ${t('timing.timeout')}` : ''}`);
+    }
+    parts.push(`${t('timing.prep')} ${prepSec}${prepBits.length ? ` (${prepBits.join(' · ')})` : ''}`);
+  }
+  const requests = Array.isArray(model.requests) ? model.requests : [];
+  if (requests.length > 0) {
+    const firsts = requests
+      .map((r) => fmtSecFromMs(r.timeToFirstTokenMs))
+      .filter((v) => typeof v === 'string');
+    let modelPart = `${t('timing.model')} ${requests.length}${t('timing.steps')}`;
+    if (firsts.length > 0) modelPart += `: ${t('timing.first')} ${firsts.join('/')}`;
+    parts.push(modelPart);
+    const tpsVals = requests
+      .map((r) => (typeof r.tokensPerSecond === 'number' && Number.isFinite(r.tokensPerSecond) ? r.tokensPerSecond : null))
+      .filter((v) => v !== null);
+    if (tpsVals.length > 0) {
+      const avg = tpsVals.reduce((s, v) => s + v, 0) / tpsVals.length;
+      parts.push(`${t('timing.generation')} ${avg.toFixed(avg >= 100 ? 0 : 1)} tok/s`);
+    }
+    const first = requests[0] || {};
+    if (typeof first.inputTokens === 'number') {
+      const inTok = fmtTok(first.inputTokens);
+      const cacheTok = fmtTok(first.cachedInputTokens);
+      if (inTok) {
+        parts.push(
+          cacheTok
+            ? `${t('timing.input')} ${inTok} (${t('timing.cache')} ${cacheTok})`
+            : `${t('timing.input')} ${inTok}`,
+        );
+      }
+    }
+  }
+  const toolSec = fmtSecFromMs(tools.totalMs);
+  if (toolSec) parts.push(`${t('timing.tools')} ${toolSec}`);
+  const totalSec = fmtSecFromMs(totals.turnMs);
+  if (totalSec) parts.push(`${t('timing.total')} ${totalSec}`);
+  return parts.join(' · ');
+}
 function renderMessage(m, toolEventsOverride) {
   if (m.role === 'user') {
     let route = '';
@@ -1180,10 +1244,13 @@ function renderMessage(m, toolEventsOverride) {
     const tools = (events && events.length) ? histToolGroupHtml(events) : '';
     const reasoning = m.reasoning
       ? `<details class="reasoning"><summary><span class="chev">▶</span>${t('turn.thinking')}</summary><div class="r-body">${esc(m.reasoning)}</div></details>` : '';
+    const timing = (m.id != null ? state.turnTimingByMessageId[m.id] : null) || (meta && meta.timing) || null;
+    const timingLine = buildTimingSummary(timing);
     const statusLine = meta
       ? `<div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span><span class="sep">·</span>
           <span class="sl mem">${t('topbar.mem')} ${meta.mem ?? 0}</span><span class="sep">·</span>
-          <span class="sl conflict">${t('topbar.conflict')} ${meta.conflictCheck ?? 0}</span></div>`
+          <span class="sl conflict">${t('topbar.conflict')} ${meta.conflictCheck ?? 0}</span></div>
+          ${timingLine ? `<div class="timing-line" title="${esc(timingLine)}">${esc(timingLine)}</div>` : ''}`
       : `<div class="status-line"><span class="sl">≈ ${m.tokenEstimate} tok</span></div>`;
     return `<div class="msg assistant"><div class="avatar">∞</div><div class="msg-body">
       <div class="msg-head"><span class="who">${esc(who)}</span><time>${esc(timeOf(m.createdAt))}</time>${m.compacted ? `<span class="sl compacted" style="font-family:var(--mono);font-size:10px">↻</span>` : ''}</div>
@@ -1448,6 +1515,9 @@ function onShellKillResult(msg) {
 function onTurnEnd(msg) {
   const ts = turnOf(msg);
   if (state.busy[msg.sessionId] === msg.turnId) delete state.busy[msg.sessionId];
+  if (msg.messageId != null && msg.timing) {
+    state.turnTimingByMessageId[msg.messageId] = msg.timing;
+  }
   if (ts) {
     ts.done = true;
     collapseToolGroup(ts); /* trailing tool segment collapses at turn end too */
@@ -1473,12 +1543,13 @@ function onTurnEnd(msg) {
     // known server behavior: status.compacted is always null → read statusLine text
     const compacted = st.statusLine && /compacted/i.test(st.statusLine);
     const firstBit = typeof msg.tokenEstimate === 'number' ? `≈ ${msg.tokenEstimate} tok` : (st.model || '');
+    const timingLine = buildTimingSummary(msg.timing || null);
     ts.statusSlot.innerHTML = `<div class="status-line" title="${esc(st.statusLine || '')}">
       <span class="sl">${esc(firstBit)}</span><span class="sep">·</span>
       <span class="sl mem">${t('topbar.mem')} ${st.mem ?? 0}</span><span class="sep">·</span>
       <span class="sl conflict">${t('topbar.conflict')} ${st.conflictCheck ?? 0}</span>
       ${compacted ? `<span class="sep">·</span><span class="sl compacted">${t('status.compacted')}</span>` : ''}
-    </div>`;
+    </div>${timingLine ? `<div class="timing-line" title="${esc(timingLine)}">${esc(timingLine)}</div>` : ''}`;
     if (msg.sessionId === state.currentSessionId) refreshTopbarChips(st);
     /* keep the live DOM as this topic's final render; invalidate the history
        cache so the next visit pulls fresh messages from the server */

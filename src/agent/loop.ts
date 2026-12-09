@@ -5,6 +5,7 @@ import type {
   Usage,
 } from "../model/port";
 import type { ToolRegistry } from "../tools/registry";
+import { performance } from "node:perf_hooks";
 
 export interface AgentLoopResult {
   finalText: string;
@@ -36,6 +37,18 @@ export interface AgentLoopOptions {
   onReasoning: (text: string) => void;
   onToolTrace: (text: string) => void;
   onToolStart?: (input: { callId: string; name: string; argumentsText: string }) => void;
+  onModelRequestStart?: (input: { step: number }) => void;
+  onModelFirstDelta?: (input: {
+    step: number;
+    kind: "content" | "reasoning" | "tool_call";
+  }) => void;
+  onModelRequestEnd?: (input: {
+    step: number;
+    totalMs: number;
+    timeToFirstTokenMs?: number;
+    reasoningMs?: number;
+    usage?: Usage;
+  }) => void;
   onToolEvent: (input: {
     step: number;
     callId: string;
@@ -102,34 +115,81 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     let assistantText = "";
     let assistantReasoning = "";
     const toolCalls: ChatToolCall[] = [];
+    let stepUsage: Usage | undefined;
+    let firstDeltaAt: number | undefined;
+    let firstReasoningAt: number | undefined;
+    let firstContentOrToolAt: number | undefined;
+    const requestStartedAt = performance.now();
+    options.onModelRequestStart?.({ step });
 
     let assistantProviderData: { anthropic_content?: Array<Record<string, unknown>> } | undefined;
-    for await (const event of options.model.chat(messages, {
-      signal: options.signal,
-      tools: toolSchemas,
-    })) {
-      if (event.type === "content") {
-        assistantText += event.text;
-        options.onContent(event.text);
-      } else if (event.type === "reasoning") {
-        assistantReasoning += event.text;
-        if (options.showReasoning) {
-          options.onReasoning(event.text);
+    try {
+      for await (const event of options.model.chat(messages, {
+        signal: options.signal,
+        tools: toolSchemas,
+      })) {
+        if (event.type === "content") {
+          assistantText += event.text;
+          options.onContent(event.text);
+          if (firstDeltaAt === undefined) {
+            firstDeltaAt = performance.now();
+            options.onModelFirstDelta?.({ step, kind: "content" });
+          }
+          if (firstContentOrToolAt === undefined) {
+            firstContentOrToolAt = performance.now();
+          }
+        } else if (event.type === "reasoning") {
+          assistantReasoning += event.text;
+          if (options.showReasoning) {
+            options.onReasoning(event.text);
+          }
+          if (firstReasoningAt === undefined) {
+            firstReasoningAt = performance.now();
+          }
+          if (firstDeltaAt === undefined) {
+            firstDeltaAt = firstReasoningAt;
+            options.onModelFirstDelta?.({ step, kind: "reasoning" });
+          }
+        } else if (event.type === "usage") {
+          usage = event.usage;
+          stepUsage = event.usage;
+        } else if (event.type === "tool_call") {
+          toolCalls.push({
+            id: event.id,
+            type: "function",
+            function: {
+              name: event.name,
+              arguments: event.arguments,
+            },
+          });
+          if (firstDeltaAt === undefined) {
+            firstDeltaAt = performance.now();
+            options.onModelFirstDelta?.({ step, kind: "tool_call" });
+          }
+          if (firstContentOrToolAt === undefined) {
+            firstContentOrToolAt = performance.now();
+          }
+        } else if (event.type === "done") {
+          assistantProviderData = event.providerData;
         }
-      } else if (event.type === "usage") {
-        usage = event.usage;
-      } else if (event.type === "tool_call") {
-        toolCalls.push({
-          id: event.id,
-          type: "function",
-          function: {
-            name: event.name,
-            arguments: event.arguments,
-          },
-        });
-      } else if (event.type === "done") {
-        assistantProviderData = event.providerData;
       }
+    } finally {
+      const requestEndedAt = performance.now();
+      const timeToFirstTokenMs =
+        firstDeltaAt !== undefined ? firstDeltaAt - requestStartedAt : undefined;
+      const reasoningMs =
+        firstReasoningAt !== undefined &&
+        firstContentOrToolAt !== undefined &&
+        firstReasoningAt <= firstContentOrToolAt
+          ? firstContentOrToolAt - firstReasoningAt
+          : undefined;
+      options.onModelRequestEnd?.({
+        step,
+        totalMs: requestEndedAt - requestStartedAt,
+        timeToFirstTokenMs,
+        reasoningMs,
+        usage: stepUsage,
+      });
     }
 
     finalText = assistantText;

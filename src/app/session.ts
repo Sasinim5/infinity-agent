@@ -14,11 +14,13 @@ import { ToolRegistry, type ConfirmDecision } from "../tools";
 import { KbService } from "../kb/service";
 import { WebClient } from "../tools/web";
 import { runAgentLoop } from "../agent/loop";
+import { TurnTimingCollector, type TurnTimingSummary } from "../util/turnTiming";
 import {
   isToolErrorSearchTrigger,
   shellErrorLine,
   shouldTriggerWebGrounding,
 } from "../tools/web";
+import { performance } from "node:perf_hooks";
 import {
   isAbortError,
   normalizeForcedTitle,
@@ -68,6 +70,8 @@ export interface TurnEvents {
   onStatus(line: string): void;
   /** Steer messages queued while the turn ran but never consumed (turn ended first). */
   onSteerLeftover?(texts: string[]): void;
+  /** Per-turn timing summary. */
+  onTiming?(timing: TurnTimingSummary): void;
   /** Pre-formatted notice line (replaces scattered stdout writes). */
   onNotice(text: string): void;
   confirm(
@@ -563,8 +567,34 @@ export class SessionRuntime {
     const toolRegistry = this.toolRegistry;
     const kbService = this.kbService;
     const webClient = this.webClient;
+    const turnTiming = new TurnTimingCollector();
+    let timingStatus: TurnTimingSummary["status"] = "ok";
+    let timingError: string | undefined;
+    let timingTopicId: string | null = null;
+    let timingSteps = 0;
+    const flushTiming = async (): Promise<void> => {
+      const summary = turnTiming.finalize({
+        status: timingStatus,
+        steps: timingSteps,
+        error: timingError,
+      });
+      if (timingTopicId) {
+        events.onTiming?.(summary);
+      }
+      try {
+        await logger.log("turn_timing", {
+          session_id: session.id,
+          topic_id: timingTopicId,
+          ...summary,
+        });
+      } catch {
+        // timing logging must never break the turn
+      }
+    };
     try {
       if (!this.ctx.getModel().available) {
+        timingStatus = "error";
+        timingError = `Missing API key for ${this.ctx.mainSelection.provider}`;
         events.onNotice(
           `[error] Missing API key for ${this.ctx.mainSelection.provider}. Run /login ${this.ctx.mainSelection.provider} to save your API key.\n`,
         );
@@ -626,12 +656,14 @@ export class SessionRuntime {
               : false
             : false;
 
+        const routerStartedAt = performance.now();
         const decision = await router.decide({
           sessionId: session.id,
           currentTopicId: state.currentTopic?.id ?? null,
           message: input,
           previousAssistantAskedQuestion,
         });
+        turnTiming.markRouter(performance.now() - routerStartedAt);
         action = decision.action;
         topicId = decision.topicId;
         method = decision.method;
@@ -666,9 +698,12 @@ export class SessionRuntime {
       state.pendingForcedNewTitle = null;
 
       if (!topic) {
+        timingStatus = "error";
+        timingError = "failed to resolve topic";
         events.onNotice("[error] failed to resolve topic.\n");
         return;
       }
+      timingTopicId = topic.id;
 
       const decisionId = store.insertRouteDecision({
         sessionId: session.id,
@@ -714,19 +749,52 @@ export class SessionRuntime {
         config.search.backend !== "off" &&
         shouldTriggerWebGrounding(input);
       const [memoryInjection, kbInjection, webPreRetrieve] = await Promise.all([
-        memoryService.buildInjection({
-          sessionId: session.id,
-          sessionCwd: session.cwd,
-          topic,
-          userMessage: input,
-          previousUserMessage: previousUser?.content ?? null,
-          excludeChunkIds: excludedChunkIds,
-          excludeHistoryMessageIds: historyMessageIds,
-        }),
-        Promise.resolve(kbService.buildInjection({ topicId: topic.id, query: input })),
+        (async () => {
+          const startedAt = performance.now();
+          try {
+            return await memoryService.buildInjection({
+              sessionId: session.id,
+              sessionCwd: session.cwd,
+              topic,
+              userMessage: input,
+              previousUserMessage: previousUser?.content ?? null,
+              excludeChunkIds: excludedChunkIds,
+              excludeHistoryMessageIds: historyMessageIds,
+            });
+          } finally {
+            turnTiming.markMemory(performance.now() - startedAt);
+          }
+        })(),
+        (async () => {
+          const startedAt = performance.now();
+          try {
+            return await Promise.resolve(
+              kbService.buildInjection({ topicId: topic.id, query: input }),
+            );
+          } finally {
+            turnTiming.markKb(performance.now() - startedAt);
+          }
+        })(),
         shouldWebPreRetrieve
-          ? webClient.preRetrieveWebContext(input, new Date())
-          : Promise.resolve({ block: "", resultCount: 0, timedOut: false }),
+          ? (async () => {
+              const startedAt = performance.now();
+              try {
+                const result = await webClient.preRetrieveWebContext(input, new Date());
+                turnTiming.markWeb({
+                  ran: true,
+                  ms: performance.now() - startedAt,
+                  timedOut: result.timedOut,
+                });
+                return result;
+              } catch (error) {
+                turnTiming.markWeb({ ran: true, ms: performance.now() - startedAt });
+                throw error;
+              }
+            })()
+          : (() => {
+              turnTiming.markWeb({ ran: false });
+              return Promise.resolve({ block: "", resultCount: 0, timedOut: false });
+            })(),
       ]);
       const injectedItems = memoryInjection.items.map((item) => ({
         id: item.id,
@@ -748,6 +816,7 @@ export class SessionRuntime {
       });
       const topicTodos = parseTopicTodos(topic);
 
+      const contextBuildStartedAt = performance.now();
       const context = buildMainContext({
         store,
         sessionId: session.id,
@@ -777,6 +846,8 @@ export class SessionRuntime {
         language: config.language,
         modelId: this.ctx.currentMainModel,
       });
+      turnTiming.markContextBuild(performance.now() - contextBuildStartedAt);
+      turnTiming.markEstimatedPromptTokens(context.tokenEstimate);
       state.lastContextComposition = context.composition;
 
       await logger.log("route_decision", {
@@ -907,7 +978,15 @@ export class SessionRuntime {
           onToolStart: (info) => {
             events.onToolStart?.(info);
           },
+          onModelRequestStart: ({ step }) => {
+            timingSteps = Math.max(timingSteps, step);
+            turnTiming.markFirstModelRequestStart();
+          },
+          onModelRequestEnd: (event) => {
+            turnTiming.addModelRequest(event);
+          },
           onToolEvent: async (event) => {
+            turnTiming.addToolCall(event.name, event.durationMs);
             await logger.log("tool_call", {
               session_id: session.id,
               topic_id: topic.id,
@@ -992,10 +1071,16 @@ export class SessionRuntime {
         reasoning = loopResult.finalReasoning;
         usage = loopResult.usage;
         steps = loopResult.steps;
+        timingSteps = steps;
         toolCalls = loopResult.toolCalls;
       } catch (error) {
-        if (!isAbortError(error)) {
+        if (isAbortError(error)) {
+          timingStatus = "aborted";
+          timingError = "aborted";
+        } else {
+          timingStatus = "error";
           const message = error instanceof Error ? error.message : String(error);
+          timingError = message;
           events.onNotice(`\n[error] ${message}\n`);
           await logger.log("error", {
             session_id: session.id,
@@ -1161,13 +1246,17 @@ export class SessionRuntime {
         usage,
       });
     } catch (error) {
+      timingStatus = "error";
       const message = error instanceof Error ? error.message : String(error);
+      timingError = message;
       events.onNotice(`[error] ${message}\n`);
       await logger.log("error", {
         session_id: session.id,
         stage: "turn",
         message,
       });
+    } finally {
+      await flushTiming();
     }
   }
 }

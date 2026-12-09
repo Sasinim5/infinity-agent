@@ -55,6 +55,7 @@ export type ChatMessage =
 
 export interface Usage {
   inputTokens?: number;
+  cachedInputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
 }

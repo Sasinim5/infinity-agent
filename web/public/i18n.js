@@ -1137,6 +1137,38 @@ Object.assign(I18N.zh, {
   'dd.cancel':'取消',
 });
 
+Object.assign(I18N.en, {
+  'timing.prep':'Prep',
+  'timing.mem':'mem',
+  'timing.kb':'kb',
+  'timing.web':'web',
+  'timing.timeout':'(timeout)',
+  'timing.model':'Model',
+  'timing.steps':' steps',
+  'timing.first':'first',
+  'timing.generation':'gen',
+  'timing.tools':'tools',
+  'timing.input':'input',
+  'timing.cache':'cache',
+  'timing.total':'total',
+});
+
+Object.assign(I18N.zh, {
+  'timing.prep':'准备',
+  'timing.mem':'记忆',
+  'timing.kb':'知识库',
+  'timing.web':'联网',
+  'timing.timeout':'（超时）',
+  'timing.model':'模型',
+  'timing.steps':' 次',
+  'timing.first':'首字',
+  'timing.generation':'生成',
+  'timing.tools':'工具',
+  'timing.input':'输入',
+  'timing.cache':'缓存',
+  'timing.total':'共',
+});
+
 let LANG = (()=>{ try{ return localStorage.getItem('ia-lang') || 'en'; }catch(_){ return 'en'; } })();
 function t(key, vars){
   let s = (I18N[LANG] && I18N[LANG][key]) ?? I18N.en[key] ?? key;
