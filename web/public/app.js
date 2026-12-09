@@ -170,6 +170,9 @@ const state = {
   configModels: null,
   dataDir: null,     // GET /api/config/data-dir → {dataDir, configuredDataDir, pending}
   helloDone: false,
+  pendingItemsByTopic: {},
+  pendingOpenCountByTopic: {},
+  supervisorByTopic: {},
 };
 let uiStateSaveTimer = null;
 function queueUiStateSave(payload = {}) {
@@ -615,6 +618,35 @@ function dispatch(msg) {
       if (msg.topicId && msg.topicId === curTopicId()) void loadTodos();
       return;
     }
+    case 'pending.changed': {
+      if (msg.topicId) {
+        state.pendingOpenCountByTopic[msg.topicId] = msg.openCount || 0;
+        if (msg.topicId === curTopicId()) {
+          void loadPendingItems();
+        }
+      }
+      return;
+    }
+    case 'supervisor.changed': {
+      if (msg.topicId && msg.topicId === curTopicId()) {
+        void loadSupervisor();
+      }
+      return;
+    }
+    case 'autocontinue.pending': {
+      if (msg.sessionId !== state.currentSessionId || msg.topicId !== curTopicId()) return;
+      toastAction(
+        t('autocontinue.pending', { done: msg.done, total: msg.total }),
+        t('autocontinue.cancel'),
+        () => wsSend({ type: 'autocontinue.cancel', sessionId: state.currentSessionId, topicId: msg.topicId }),
+      );
+      return;
+    }
+    case 'autocontinue.cancelled':
+      if (msg.sessionId === state.currentSessionId && msg.topicId === curTopicId()) {
+        toast(t('autocontinue.cancelled'));
+      }
+      return;
     case 'task.stream.delta': return onTaskStreamDelta(msg);
     case 'toast': return toast(esc(msg.text), msg.level);
   }
@@ -1057,6 +1089,8 @@ async function selectTopic(topicId, opts = {}) {
   if (opts.forceHistory || !state.msgCache[topicId]) await loadMessages(topicId);
   else renderHistory(topicId);
   loadTodos();
+  loadPendingItems();
+  loadSupervisor();
   mountLiveTurn();
 }
 async function loadMessages(topicId, before) {
@@ -1143,7 +1177,13 @@ function histToolGroupHtml(toolEvents) {
       <span class="tool-name">${esc(te.tool)}</span>
       <span class="tool-arg">${esc((te.args || '').slice(0, 90))}</span>
       <span class="tool-status">${te.ok ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</span>
-    </button>${te.args || te.resultPreview ? `<div class="tool-body"><div class="out-slot">${te.args ? `<pre style="color:var(--t-3)">${esc(te.args)}</pre>` : ''}${te.resultPreview ? `<pre>${esc(te.resultPreview)}</pre>` : ''}</div></div>` : ''}</div>`).join('')}</div></div>`;
+    </button>${(() => {
+      if (te.tool === 'log_for_user') {
+        const payload = parseLogForUserPayload(te.resultPreview || '');
+        return payload ? `<div class="tool-body"><div class="out-slot">${pendingCardHtml(payload)}</div></div>` : '';
+      }
+      return te.args || te.resultPreview ? `<div class="tool-body"><div class="out-slot">${te.args ? `<pre style="color:var(--t-3)">${esc(te.args)}</pre>` : ''}${te.resultPreview ? `<pre>${esc(te.resultPreview)}</pre>` : ''}</div></div>` : '';
+    })()}</div>`).join('')}</div></div>`;
 }
 function fmtSecFromMs(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
@@ -1413,7 +1453,7 @@ function scrollStream() {
   const s = $('stream');
   if (s.scrollHeight - s.scrollTop - s.clientHeight < 240) s.scrollTop = s.scrollHeight;
 }
-const TOOL_ICON = { read_file: 'R', list_dir: 'L', glob: 'G', grep: 'G', edit_file: 'E', write_file: 'W', shell: '$', memory_search: 'M', memory_save: 'M', memory_forget: 'M', todo_read: 'T', todo_write: 'T', web_search: 'W', web_fetch: 'W', kb_search: 'K', kb_read: 'K', kb_outline: 'K', kb_ingest: 'K' };
+const TOOL_ICON = { read_file: 'R', list_dir: 'L', glob: 'G', grep: 'G', edit_file: 'E', write_file: 'W', shell: '$', memory_search: 'M', memory_save: 'M', memory_forget: 'M', todo_read: 'T', todo_write: 'T', log_for_user: 'U', web_search: 'W', web_fetch: 'W', kb_search: 'K', kb_read: 'K', kb_outline: 'K', kb_ingest: 'K' };
 const TOOL_CLASS = { edit_file: 'edit', write_file: 'edit', shell: 'shell', web_search: 'web', web_fetch: 'web', memory_search: 'mem', memory_save: 'mem', memory_forget: 'mem', kb_ingest: 'edit' };
 function argsSummary(tool, args) {
   if (tool === 'shell' && typeof args.command === 'string') return args.command.split('\n')[0].slice(0, 90);
@@ -1421,6 +1461,27 @@ function argsSummary(tool, args) {
   for (const k of keys) if (typeof args[k] === 'string') return args[k].slice(0, 90);
   const k = Object.keys(args || {})[0];
   return k ? String(args[k]).slice(0, 90) : '';
+}
+function parseLogForUserPayload(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return null;
+    if (typeof obj.kind !== 'string' || typeof obj.summary !== 'string') return null;
+    return obj;
+  } catch {
+    return null;
+  }
+}
+function pendingCardHtml(payload) {
+  const icon = pendingKindIcon(payload.kind);
+  const kindLabel = pendingKindLabel(payload.kind);
+  return `<div class="pending-inline-card">
+    <div class="pending-inline-head">${icon} ${kindLabel}</div>
+    <div class="pending-inline-summary">${esc(payload.summary || '')}</div>
+    ${payload.chosen_default ? `<div class="pending-inline-sub">${t('pending.default', { v: esc(payload.chosen_default) })}</div>` : ''}
+    ${payload.impact ? `<div class="pending-inline-sub">${t('pending.impact', { v: esc(payload.impact) })}</div>` : ''}
+  </div>`;
 }
 function badgeText(b) { return b === 'auto' ? t('tool.autoApproved') : b === 'always' ? t('tool.always') : t('tool.approvedOnce'); }
 
@@ -1505,7 +1566,14 @@ function onToolEnd(msg) {
     ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>';
   card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
   const out = card.querySelector('.out-slot');
-  out.innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>${msg.truncated ? `<div class="trunc">${t('tool.trunc2')}</div>` : ''}`;
+  if (msg.ok && msg.tool === 'log_for_user') {
+    const payload = parseLogForUserPayload(msg.outputPreview || '');
+    out.innerHTML = payload
+      ? pendingCardHtml(payload)
+      : `<pre>${esc(msg.outputPreview || '')}</pre>`;
+  } else {
+    out.innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>${msg.truncated ? `<div class="trunc">${t('tool.trunc2')}</div>` : ''}`;
+  }
   if (!msg.ok) card.querySelector('.tool-name').style.color = 'var(--red)';
 }
 function onShellKillResult(msg) {
@@ -2020,7 +2088,7 @@ async function compactTopic() {
 }
 
 /* ---------------- inspector panels ---------------- */
-const PANES = ['todos', 'memory', 'kb', 'rules'];
+const PANES = ['todos', 'memory', 'kb', 'rules', 'supervisor'];
 function currentPane() { return document.querySelector('.insp-tab.on')?.dataset.pane || 'todos'; }
 function switchPane(name) {
   if (name === 'tasks') name = 'todos'; // Tasks tab merged into the Todos pane (activity section)
@@ -2031,6 +2099,7 @@ function switchPane(name) {
   if (name === 'kb') loadKb();
   if (name === 'todos') { loadTodos(); loadTasks(); }
   if (name === 'rules') loadRules();
+  if (name === 'supervisor') loadSupervisor();
 }
 
 /* memory */
@@ -2149,15 +2218,158 @@ async function loadTodos() {
 }
 function renderTodos(todos) {
   $('cntTodos').textContent = todos.length || '';
-  const done = todos.filter((x) => x.status === 'done').length;
+  const done = todos.filter((x) => x.status === 'done' || x.status === 'blocked').length;
   $('todoProgress').style.width = todos.length ? Math.round((done / todos.length) * 100) + '%' : '0%';
   $('todoProgressText').textContent = todos.length ? t('todo.progressN', { done, total: todos.length }) : '';
-  $('todoList').innerHTML = todos.map((td, i) => `<div class="todo ${td.status === 'done' ? 'done' : ''}">
-    <span class="cb ${td.status === 'in_progress' ? 'inprog' : ''}" onclick="todoToggle(${i})">${td.status === 'done' ? '✓' : td.status === 'in_progress' ? '◐' : ''}</span>
-    <span class="t-text">${esc(td.content)}</span>
+  $('todoList').innerHTML = todos.map((td, i) => `<div class="todo ${td.status === 'done' ? 'done' : ''} ${td.status === 'blocked' ? 'blocked' : ''}">
+    <span class="cb ${td.status === 'in_progress' ? 'inprog' : ''}" onclick="todoToggle(${i})">${td.status === 'done' ? '✓' : td.status === 'blocked' ? '⛔' : td.status === 'in_progress' ? '◐' : ''}</span>
+    <span class="t-text">${esc(td.content)}${td.status === 'blocked' && td.blocker ? `<div class="t-blocker">${esc(td.blocker)}</div>` : ''}</span>
     <button class="del" onclick="todoDelete(${i})">✕</button>
   </div>`).join('') || `<div class="empty" style="padding:12px">${t('empty.todos')}</div>`;
   state.currentTodos = todos;
+}
+async function loadPendingItems() {
+  const tp = curTopicId();
+  if (!tp) {
+    renderPendingItems([]);
+    return;
+  }
+  try {
+    const data = await api(`/api/topics/${tp}/pending-items`);
+    const items = data.items || [];
+    state.pendingItemsByTopic[tp] = items;
+    state.pendingOpenCountByTopic[tp] = data.openCount || items.length || 0;
+    renderPendingItems(items);
+  } catch {
+    renderPendingItems(state.pendingItemsByTopic[tp] || []);
+  }
+}
+function pendingKindLabel(kind) {
+  if (kind === 'assumption') return t('pending.kind.assumption');
+  if (kind === 'decision_needed') return t('pending.kind.decision');
+  return t('pending.kind.action');
+}
+function pendingKindIcon(kind) {
+  if (kind === 'assumption') return '◇';
+  if (kind === 'decision_needed') return '⚑';
+  return '☑';
+}
+function renderPendingItems(items) {
+  const chip = $('pendingChip');
+  const text = $('pendingChipText');
+  const n = items.length;
+  if (!chip || !text) return;
+  text.textContent = t('pending.chip', { n });
+  chip.style.display = n > 0 ? '' : 'none';
+  const list = $('pendingList');
+  if (!list) return;
+  list.innerHTML = items.map((item) => `
+    <div class="pending-row">
+      <div class="pending-row-top"><span class="k">${pendingKindIcon(item.kind)} ${pendingKindLabel(item.kind)}</span></div>
+      <div class="pending-row-summary">${esc(item.summary || '')}</div>
+      ${item.chosen_default ? `<div class="pending-row-sub">${t('pending.default', { v: esc(item.chosen_default) })}</div>` : ''}
+      ${item.impact ? `<div class="pending-row-sub">${t('pending.impact', { v: esc(item.impact) })}</div>` : ''}
+      <div class="pending-row-act"><button class="mini-btn" onclick="resolvePendingItem(${Number(item.id)})">${t('pending.resolve')}</button></div>
+    </div>
+  `).join('') || `<div class="empty" style="padding:10px">${t('pending.empty')}</div>`;
+}
+async function resolvePendingItem(id) {
+  try {
+    await api(`/api/pending-items/${id}/resolve`, { method: 'POST' });
+    await loadPendingItems();
+  } catch (e) {
+    toast(t('app.restFailed', { msg: esc(e.message) }), 'error');
+  }
+}
+function togglePendingPanel() {
+  const panel = $('pendingPanel');
+  if (!panel) return;
+  panel.classList.toggle('open');
+  if (panel.classList.contains('open')) {
+    loadPendingItems();
+  }
+}
+function supervisorStateLabel(stateName) {
+  if (stateName === 'running') return t('supervisor.state.patrolling');
+  if (stateName === 'attention') return t('supervisor.state.alerted');
+  if (stateName === 'error') return t('supervisor.state.error');
+  return t('supervisor.state.normal');
+}
+function supervisorStateEmoji(stateName) {
+  if (stateName === 'running') return '🔵';
+  if (stateName === 'attention') return '🟠';
+  if (stateName === 'error') return '🔴';
+  return '🟢';
+}
+function durationMin(startedAt) {
+  const d = parseTs(startedAt);
+  if (!d) return '—';
+  return `${Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000))}m`;
+}
+function renderSupervisorChip(data) {
+  const chip = $('supervisorChip');
+  const text = $('supervisorChipText');
+  if (!chip || !text) return;
+  const chain = data?.chain || null;
+  if (!chain) {
+    chip.style.display = 'none';
+    return;
+  }
+  const stateName = chain.supervisorState || 'ok';
+  const mapped = stateName === 'error' ? 'error' : stateName === 'running' ? 'running' : stateName === 'attention' ? 'attention' : 'normal';
+  text.textContent = `${supervisorStateEmoji(mapped)} ${supervisorStateLabel(mapped)}`;
+  chip.style.display = '';
+}
+function renderSupervisorPanel(data) {
+  const goalEl = $('supervisorGoal');
+  const progressEl = $('supervisorProgress');
+  const tasksEl = $('supervisorTasks');
+  const patrolsEl = $('supervisorPatrols');
+  const logEl = $('supervisorLog');
+  if (!goalEl || !progressEl || !tasksEl || !patrolsEl || !logEl) return;
+  const chain = data?.chain || null;
+  if (!chain) {
+    goalEl.innerHTML = `<div class="empty">${t('supervisor.empty')}</div>`;
+    progressEl.textContent = '—';
+    tasksEl.innerHTML = `<div class="empty">${t('supervisor.tasksEmpty')}</div>`;
+    patrolsEl.innerHTML = `<div class="empty">${t('supervisor.patrolEmpty')}</div>`;
+    logEl.innerHTML = `<div class="empty">${t('supervisor.logEmpty')}</div>`;
+    return;
+  }
+  const amendments = Array.isArray(chain.amendments) ? chain.amendments : [];
+  goalEl.innerHTML = `<div class="pending-row-summary">${esc(chain.goal || '')}</div>${
+    amendments.length ? `<div class="pending-row-sub">${amendments.map((a) => `+ ${esc(a)}`).join('<br>')}</div>` : ''
+  }`;
+  progressEl.textContent = `${data.progress?.done || 0}/${data.progress?.total || 0} · ${durationMin(chain.startedAt)}`;
+  const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  tasksEl.innerHTML = tasks.map((x) =>
+    `<div class="pending-row-sub">#${x.id} · ${esc(x.status)} · rev ${Number(x.revisionCount || 0)} · ${esc(timeOf(x.updatedAt || ''))}</div>`
+  ).join('') || `<div class="empty">${t('supervisor.tasksEmpty')}</div>`;
+  patrolsEl.innerHTML = `<div class="pending-row-sub">${t('supervisor.patrolPlaceholder')}</div>`;
+  const decisions = Array.isArray(data.decisions) ? data.decisions : [];
+  logEl.innerHTML = decisions.map((d) =>
+    `<div class="pending-row-sub">${esc(timeOf(d.createdAt || ''))} · ${esc(d.mode || '')} · ${esc(d.status || '')} · ${esc((d.observations || []).join(' | '))}</div>`
+  ).join('') || `<div class="empty">${t('supervisor.logEmpty')}</div>`;
+}
+async function loadSupervisor() {
+  const tp = curTopicId();
+  if (!tp) {
+    renderSupervisorChip(null);
+    return;
+  }
+  try {
+    const data = await api(`/api/topics/${tp}/supervisor`);
+    state.supervisorByTopic[tp] = data;
+    renderSupervisorChip(data);
+    renderSupervisorPanel(data);
+  } catch {
+    const data = state.supervisorByTopic[tp] || null;
+    renderSupervisorChip(data);
+    renderSupervisorPanel(data);
+  }
+}
+function openSupervisorPane() {
+  switchPane('supervisor');
 }
 async function putTodos(todos) {
   const tp = curTopicId();
@@ -2169,7 +2381,11 @@ async function putTodos(todos) {
   } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); }
 }
 function todoToggle(i) {
-  const todos = (state.currentTodos || []).map((x, j) => j === i ? { ...x, status: x.status === 'done' ? 'pending' : 'done' } : x);
+  const todos = (state.currentTodos || []).map((x, j) => {
+    if (j !== i) return x;
+    if (x.status === 'done' || x.status === 'blocked') return { ...x, status: 'pending', blocker: undefined };
+    return { ...x, status: 'done' };
+  });
   putTodos(todos);
 }
 function todoDelete(i) {
@@ -2296,7 +2512,12 @@ function onTaskToolEnd(msg) {
   const card = tl.toolEls.get(msg.callId); if (!card) return;
   unbindRunningShellCard(msg.callId);
   card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
-  card.querySelector('.out-slot').innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>`;
+  if (msg.ok && msg.tool === 'log_for_user') {
+    const payload = parseLogForUserPayload(msg.outputPreview || '');
+    card.querySelector('.out-slot').innerHTML = payload ? pendingCardHtml(payload) : `<pre>${esc(msg.outputPreview || '')}</pre>`;
+  } else {
+    card.querySelector('.out-slot').innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>`;
+  }
   if (msg.ok === false) card.querySelector('.tool-name').style.color = 'var(--red)';
   scrollStream();
 }
@@ -3343,6 +3564,7 @@ function bind() {
     switchPane('todos');
     setTimeout(() => { const el = $('activitySection'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); }, 50);
   });
+  $('supervisorChip')?.addEventListener('click', openSupervisorPane);
   $('rulesBtn').addEventListener('click', () => switchPane('rules'));
   $('renameTopicBtn').addEventListener('click', startRenameTopic);
   $('wrongRouteBtn').addEventListener('click', (e) => {

@@ -815,8 +815,11 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
   font-size:9px;color:transparent;transition:all .13s;cursor:pointer;
 }
 .todo.done .cb{background:var(--green);border-color:var(--green);color:#08110C}
+.todo.blocked .cb{border-color:var(--amber);color:var(--amber)}
 .todo .t-text{font-size:12.5px;color:var(--t-1);flex:1}
 .todo.done .t-text{color:var(--t-3);text-decoration:line-through}
+.todo.blocked .t-text{color:var(--amber)}
+.todo .t-blocker{font-size:11px;color:var(--t-3);margin-top:3px}
 .todo .t-pri{font-family:var(--mono);font-size:9px;padding:1px 5px;border-radius:4px;flex:none;margin-top:2px}
 .t-pri.high{color:var(--red);background:var(--red-soft)}
 .t-pri.med{color:var(--amber);background:var(--amber-soft)}
@@ -1161,6 +1164,13 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
 .tool.static{margin:6px 0;box-shadow:none}
 .tool.static .tool-head{cursor:default}
 .tool.static .tool-head:hover{background:transparent}
+.pending-inline-card{
+  border:1px solid rgba(224,163,78,.28);background:var(--amber-soft);
+  border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:4px;
+}
+.pending-inline-head{font-family:var(--mono);font-size:10px;color:var(--amber)}
+.pending-inline-summary{font-size:12px;color:var(--t-1)}
+.pending-inline-sub{font-size:11px;color:var(--t-2)}
 
 /* injected-context item label truncation (history meta panel) */
 .inj-item .lbl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1211,6 +1221,18 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
   display:none;align-items:center;gap:7px;margin:0 2px 8px;font-family:var(--mono);
   font-size:10.5px;color:var(--acc);
 }
+.pending-panel{
+  display:none;flex:none;margin:0 26px 8px;border:1px solid var(--line);border-radius:8px;
+  background:var(--bg-2);padding:8px;max-height:220px;overflow:auto;
+}
+.pending-panel.open{display:block}
+.pending-row{border:1px solid var(--line);border-radius:8px;padding:8px;margin-bottom:8px;background:var(--bg-1)}
+.pending-row:last-child{margin-bottom:0}
+.pending-row-top{display:flex;align-items:center;gap:8px}
+.pending-row-top .k{font-family:var(--mono);font-size:10px;color:var(--amber)}
+.pending-row-summary{font-size:12px;color:var(--t-1);margin-top:4px}
+.pending-row-sub{font-size:11px;color:var(--t-2);margin-top:3px}
+.pending-row-act{margin-top:6px;display:flex;justify-content:flex-end}
 .override-chip.show{display:flex}
 .override-chip button{color:var(--t-3);text-decoration:underline;text-underline-offset:2px;font-size:10px}
 .override-chip button:hover{color:var(--red)}
@@ -1381,6 +1403,7 @@ details.args-fold>summary:hover{color:var(--t-1)}
 
     <span class="chip mem" id="chipMem" title="Memory items injected this turn" data-i18n-title="topbar.memTitle"><span data-i18n="topbar.mem">mem</span> <b>–</b></span>
     <span class="chip conflict" id="chipConflict" title="Facts pending conflict check" data-i18n-title="topbar.conflictTitle"><span data-i18n="topbar.conflict">conflict-check</span> <b>–</b></span>
+    <button class="chip" id="supervisorChip" style="display:none;cursor:pointer"><span id="supervisorChipText">🟢 监工：正常</span></button>
     <span style="position:relative;display:inline-flex" id="mcpWrap">
       <span class="conn-pill ok" id="mcpPill" style="display:none;cursor:pointer" title="MCP servers" data-i18n-title="topbar.mcpTitle"><span class="dot green" id="mcpDot"></span><span class="spin" id="mcpSpin">◌</span><span id="mcpPillText">MCP</span></span>
       <div class="msel-pop" id="mcpPop" style="position:absolute;top:calc(100% + 6px);right:0;z-index:60;min-width:320px;display:none">
@@ -1456,6 +1479,7 @@ details.args-fold>summary:hover{color:var(--t-1)}
         <span class="crumb-id" id="chatCrumbId"></span>
         <span class="sp"></span>
         <button class="mini-btn" id="rulesBtn" data-i18n="chat.rules">⛨ rules</button>
+        <button class="mini-btn" id="pendingChip" style="display:none" onclick="togglePendingPanel()"><span id="pendingChipText">For you (0)</span></button>
         <button class="mini-btn warn" id="wrongRouteBtn"><span data-i18n="chat.wrongRoute">⚠ wrong route?</span> <span class="mono" style="font-size:10px">/wrong</span></button>
         <button class="mini-btn" id="renameTopicBtn" data-i18n="chat.rename">✎ rename</button>
       </div>
@@ -1463,6 +1487,9 @@ details.args-fold>summary:hover{color:var(--t-1)}
       <div id="approvalDock">
         <div class="dock-title">⚠ <span data-i18n="approval.pendingTitle">Pending approvals</span> <span class="mono" id="approvalCount"></span></div>
         <div id="approvalList"></div>
+      </div>
+      <div class="pending-panel" id="pendingPanel">
+        <div id="pendingList"></div>
       </div>
 
       <div class="stream" id="stream">
@@ -1516,6 +1543,7 @@ details.args-fold>summary:hover{color:var(--t-1)}
         <button class="insp-tab" data-pane="memory"><span data-i18n="insp.memory">Memory</span> <span class="n" id="cntMemory"></span></button>
         <button class="insp-tab" data-pane="kb"><span data-i18n="insp.kb">KB</span> <span class="n" id="cntKb"></span></button>
         <button class="insp-tab" data-pane="rules"><span data-i18n="insp.rules">Rules</span></button>
+        <button class="insp-tab" data-pane="supervisor"><span data-i18n="insp.supervisor">Supervisor</span></button>
       </div>
       <div class="insp-body">
 
@@ -1576,6 +1604,17 @@ details.args-fold>summary:hover{color:var(--t-1)}
               <button class="mini-btn" id="sessNewBtn">new</button>
             </div>
           </div>
+        </div>
+
+        <div class="insp-pane" data-pane="supervisor">
+          <div class="sec-title"><span data-i18n="supervisor.goal">Goal</span></div>
+          <div id="supervisorGoal" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div class="sec-title"><span data-i18n="supervisor.progress">Progress</span> <span class="n" id="supervisorProgress"></span></div>
+          <div id="supervisorTasks" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div class="sec-title"><span data-i18n="supervisor.patrols">Patrols</span></div>
+          <div id="supervisorPatrols" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div class="sec-title"><span data-i18n="supervisor.log">Check log</span></div>
+          <div id="supervisorLog" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
 
       </div>
