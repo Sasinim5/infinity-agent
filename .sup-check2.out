@@ -1,0 +1,10 @@
+﻿=== 鍏ㄥ簱鎼?airwin锛坢essages/tool_events/facts/tasks锛?===
+=== 鍏ㄩ儴 session锛堝惈鍏朵粬宸ヤ綔鍖猴級 ===
+   827bf39b | D:\herocompany\ab-kimi | 12-09T15:37:45
+   6ae43c62 | D:\herocompany\ab-flash | 12-09T15:02:08
+   a9594b04 | C:\Users\shasi | 12-09T13:02:03
+=== JSONL 鏃ュ織鎼?airwin / context7 ===
+   2026-12-09.jsonl | {"ts":"2026-12-09T14:58:24.236Z","event":"error","session_id":"6ae43c62","stage":"turn","message":"context7 tool failed: Request failed with status 414. Please try again later."}
+   2026-12-09.jsonl | {"ts":"2026-12-09T14:58:24.237Z","event":"turn_timing","session_id":"6ae43c62","topic_id":"fb81b22d","status":"error","prep":{"memoryMs":14.035300000105053,"kbMs":1.7954000001773238,"web":{"ran":true,"ms":5958.958600000013},"totalMs":5974.95589999994
+   2026-12-09.jsonl | {"ts":"2026-12-09T15:33:22.681Z","event":"error","session_id":"827bf39b","stage":"turn","message":"context7 tool failed: No documentation in \"/baconpaul/airwin2rack\" matched this query. Try a more specific query with different terms, or search for 
+   2026-12-09.jsonl | {"ts":"2026-12-09T15:33:22.681Z","event":"turn_timing","session_id":"827bf39b","topic_id":"3c5d7369","status":"error","prep":{"memoryMs":8.619300000369549,"kbMs":0.956500000320375,"web":{"ran":true,"ms":6981.571299999952},"totalMs":6993.322600000538}
