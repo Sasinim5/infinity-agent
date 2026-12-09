@@ -134,11 +134,10 @@ describe("restart recovery attempt scoping (F-03/IA-004)", () => {
 });
 
 describe("terminal-state guard (F-07)", () => {
-  test("liveness timeout stays failed, not overwritten to cancelled", async () => {
+  test("scheduler no longer hard-fails a silent running task", async () => {
     const store = await makeStore();
     insertSessionTopic(store, "s1", "t1");
-    // Model hangs until aborted, then throws AbortError — the exact race where
-    // liveness marks failed and the abort error lands in the catch branch.
+    // Model hangs until aborted; scheduler must not kill it by legacy liveness.
     const hangingModel: ModelPort = {
       modelName: "hang",
       available: true,
@@ -159,14 +158,15 @@ describe("terminal-state guard (F-07)", () => {
     const taskId = insertTask(store, { sessionId: "s1", topicId: "t1", status: "queued", updatedAt: now });
     const service = makeService(store, hangingModel);
     service.start();
-    // Scheduler tick (1s) starts the task; liveness (1s) then kills it.
+    // Scheduler tick (1s) starts the task. Without patrol intervention, it
+    // should stay running (not failed/cancelled by scheduler liveness).
     await new Promise((resolve) => setTimeout(resolve, 4000));
+    service.cancelTask(taskId, "s1");
     service.stop();
     const row = store.db.query("SELECT status, result FROM tasks WHERE id = ?1").get(taskId) as {
       status: string;
-      result: string;
+      result: string | null;
     };
-    expect(row.status).toBe("failed");
-    expect(row.result).toContain("liveness");
+    expect(row.status === "running" || row.status === "cancelled").toBe(true);
   }, 10000);
 });

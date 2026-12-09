@@ -56,6 +56,9 @@ export interface AgentLoopOptions {
     reasoningMs?: number;
     usage?: Usage;
   }) => void;
+  /** Continue the loop when a single model request is aborted by the patrol
+      controller (request-level abort), instead of failing the whole run. */
+  continueOnRequestAbort?: boolean;
   onToolEvent: (input: {
     step: number;
     callId: string;
@@ -79,6 +82,17 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
     (error as { name?: string }).name = "AbortError";
     throw error;
   }
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!error) {
+    return false;
+  }
+  const name = typeof error === "object" && error !== null && "name" in error
+    ? String((error as { name?: unknown }).name ?? "")
+    : "";
+  const message = error instanceof Error ? error.message : String(error);
+  return name === "AbortError" || /aborted/i.test(message);
 }
 
 function stringifyToolResult(ok: boolean, output: string): string {
@@ -140,6 +154,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     options.onModelRequestControl?.({ step, abort: () => requestAbort.abort() });
 
     let assistantProviderData: { anthropic_content?: Array<Record<string, unknown>> } | undefined;
+    let requestAbortError: unknown = null;
     try {
       for await (const event of options.model.chat(messages, {
         signal: requestAbort.signal,
@@ -190,6 +205,8 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           assistantProviderData = event.providerData;
         }
       }
+    } catch (error) {
+      requestAbortError = error;
     } finally {
       if (options.signal) {
         options.signal.removeEventListener("abort", forwardAbort);
@@ -210,6 +227,21 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         reasoningMs,
         usage: stepUsage,
       });
+    }
+    if (requestAbortError) {
+      const requestOnlyAbort =
+        requestAbort.signal.aborted &&
+        !(options.signal?.aborted) &&
+        isAbortError(requestAbortError);
+      if (requestOnlyAbort && options.continueOnRequestAbort) {
+        messages.push({
+          role: "user",
+          content:
+            "[System] The previous model request was terminated by patrol. Continue from current context; keep finished work and proceed.",
+        });
+        continue;
+      }
+      throw requestAbortError;
     }
 
     finalText = assistantText;

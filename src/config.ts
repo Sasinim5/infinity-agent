@@ -127,13 +127,11 @@ export interface TasksConfig {
   /** When the list is empty, auto-derive fast-model candidates from connected
       providers instead of following the main model. Default false. */
   modelsAuto: boolean;
-  /** Liveness dead-detection: a running task with NO output or tool activity
-      for this many seconds is aborted and failed (wedged connection/hung
-      tool). Progressing tasks never trip it, regardless of duration.
-      0 disables. Default 300. */
+  /** Deprecated alias for watchdog.modelSuspectSeconds (task model-request
+      suspect threshold). Kept for backward compatibility. */
   livenessTimeoutSeconds: number;
-  /** Optional hard wall-clock cap ON TOP of liveness (alive-but-too-long
-      tasks). 0 = off (default). */
+  /** Optional hard wall-clock cap for alive-but-too-long tasks.
+      0 = off (default). */
   batchTimeoutMinutes: number;
 }
 
@@ -580,6 +578,11 @@ function mergeConfig(partial: unknown): AgentConfig {
   const catalogInput = isObject(partial.catalog) ? partial.catalog : {};
   const mcpInput = isObject(partial.mcp) ? partial.mcp : {};
   const watchdogInput = isObject(partial.watchdog) ? partial.watchdog : {};
+  const taskLivenessAlias =
+    typeof tasksInput.livenessTimeoutSeconds === "number" &&
+    tasksInput.livenessTimeoutSeconds > 0
+      ? Math.floor(tasksInput.livenessTimeoutSeconds)
+      : null;
 
   const config: AgentConfig = {
     providers: providerMap,
@@ -684,7 +687,7 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof watchdogInput.modelSuspectSeconds === "number" &&
         watchdogInput.modelSuspectSeconds > 0
           ? Math.floor(watchdogInput.modelSuspectSeconds)
-          : defaults.watchdog.modelSuspectSeconds,
+          : taskLivenessAlias ?? defaults.watchdog.modelSuspectSeconds,
       toolSuspectSeconds:
         typeof watchdogInput.toolSuspectSeconds === "number" &&
         watchdogInput.toolSuspectSeconds > 0

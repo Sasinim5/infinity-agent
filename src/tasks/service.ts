@@ -52,6 +52,26 @@ interface TaskFacts {
   builtAt: string;
 }
 
+export interface TaskPatrolCallSnapshot {
+  id: string;
+  taskId: number;
+  sessionId: string;
+  parentTopicId: string;
+  kind: "tool" | "model";
+  toolName?: string;
+  argsSummary?: string;
+  elapsedSeconds: number;
+  startedAtMs: number;
+  secondsSinceOutput: number | null;
+  lastOutputAtMs: number | null;
+  hasOutputStream: boolean;
+  outputTailLines: string[];
+  cpuBusy: boolean | null;
+  cpuDeltaMs: number | null;
+  ownTimeoutSeconds: number | null;
+  nextPatrolAt: number | null;
+}
+
 const MAX_REVISIONS = 3;
 const MAX_CONTINUES = 2;
 
@@ -213,10 +233,11 @@ export class TaskService {
     openCount: number;
   }) => void;
   private readonly running = new Map<number, AbortController>();
-  /** Liveness heartbeat: epoch ms of the last output/tool activity per running
-      task. Silence past livenessTimeoutSeconds = dead (wedged connection or
-      hung tool), regardless of wall-clock age. */
+  /** Activity heartbeat: epoch ms of the last output/tool activity per task.
+      Used for telemetry/inspection; patrol decisions own termination. */
   private readonly lastLive = new Map<number, number>();
+  private readonly patrolCalls = new Map<string, TaskPatrolCallSnapshot>();
+  private readonly patrolModelAborters = new Map<string, () => void>();
   private schedulerHandle: ReturnType<typeof setInterval> | null = null;
   /** This process's birth time — restart recovery must only touch tasks that
       were running BEFORE it, never work started by the current process. */
@@ -354,6 +375,12 @@ export class TaskService {
     if (this.schedulerHandle) {
       return;
     }
+    ToolRegistry.setShellOutputListener((event) => {
+      if (typeof event.taskId !== "number") {
+        return;
+      }
+      this.lastLive.set(event.taskId, event.atMs);
+    });
     this.schedulerHandle = setInterval(() => {
       void this.runScheduler();
     }, 1000);
@@ -365,6 +392,42 @@ export class TaskService {
     }
     clearInterval(this.schedulerHandle);
     this.schedulerHandle = null;
+    ToolRegistry.setShellOutputListener(null);
+  }
+
+  listPatrolCalls(sessionId: string, parentTopicId: string): TaskPatrolCallSnapshot[] {
+    const nowMs = Date.now();
+    return [...this.patrolCalls.values()]
+      .filter((call) => call.sessionId === sessionId && call.parentTopicId === parentTopicId)
+      .map((call) => {
+        const elapsedSeconds = Math.max(0, Math.floor((nowMs - call.startedAtMs) / 1000));
+        const secondsSinceOutput =
+          typeof call.lastOutputAtMs === "number"
+            ? Math.max(0, Math.floor((nowMs - call.lastOutputAtMs) / 1000))
+            : call.secondsSinceOutput ?? elapsedSeconds;
+        return {
+          ...call,
+          elapsedSeconds,
+          secondsSinceOutput,
+        };
+      });
+  }
+
+  terminatePatrolCall(callId: string): boolean {
+    const modelAbort = this.patrolModelAborters.get(callId);
+    if (modelAbort) {
+      modelAbort();
+      return true;
+    }
+    const toolMatch = /^task:(\d+):tool:(.+)$/.exec(callId);
+    if (!toolMatch) {
+      return false;
+    }
+    const rawCallId = toolMatch[2];
+    if (!rawCallId) {
+      return false;
+    }
+    return ToolRegistry.killLiveShellByCallId(rawCallId);
   }
 
   getRunningTaskCount(): number {
@@ -703,7 +766,7 @@ export class TaskService {
   /**
    * REVIEW IA-001: verification commands run under the task's lifecycle —
    * the task AbortSignal kills the whole process tree, output/heartbeats
-   * refresh liveness, and an abort rejects with AbortError so the task's
+   * refresh activity heartbeat, and an abort rejects with AbortError so the task's
    * guarded terminal-state handling decides the outcome (late results never
    * overwrite it).
    */
@@ -746,7 +809,7 @@ export class TaskService {
       const timer = setTimeout(() => {
         kill();
       }, 120_000);
-      // Keep liveness quiet while the command shows signs of life (and a
+      // Keep the activity heartbeat fresh while the command shows signs of life (and a
       // slow-but-bounded heartbeat so a silent-but-alive build isn't killed).
       const heartbeat = setInterval(() => onActivity?.(), 5000);
       child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -888,33 +951,8 @@ export class TaskService {
   }
 
   private async runScheduler(): Promise<void> {
-    // Liveness dead-detection (replaces the wall-clock default): any output or
-    // tool activity refreshes lastLive. A running task silent past
-    // livenessTimeoutSeconds is wedged (dead model connection / hung tool) —
-    // abort it and fail it. Slow-but-progressing tasks never trip this.
-    const liveTimeoutSec = this.config.livenessTimeoutSeconds ?? 300;
-    if (liveTimeoutSec > 0) {
-      const nowMs = Date.now();
-      for (const id of [...this.running.keys()]) {
-        const last = this.lastLive.get(id) ?? 0;
-        if (last > 0 && nowMs - last > liveTimeoutSec * 1000) {
-          const row = this.store.db
-            .query("SELECT session_id FROM tasks WHERE id = ?1")
-            .get(id) as { session_id: string } | null;
-          this.running.get(id)?.abort();
-          this.running.delete(id);
-          this.lastLive.delete(id);
-          if (row) {
-            this.store.db
-              .query("UPDATE tasks SET status = 'failed', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'")
-              .run(`dead: no output or tool activity for ${liveTimeoutSec}s (liveness timeout)`, nowIso(), id);
-            this.onTaskEvent?.({ sessionId: row.session_id, taskId: id, state: "failed" });
-          }
-        }
-      }
-    }
     // Optional hard cap (opt-in): batchTimeoutMinutes > 0 adds a wall-clock
-    // limit on top of liveness, for alive-but-too-long tasks.
+    // limit for alive-but-too-long tasks.
     const timeoutMin = this.config.batchTimeoutMinutes ?? 0;
     if (timeoutMin > 0) {
       const cutoffIso = new Date(Date.now() - timeoutMin * 60_000).toISOString();
@@ -971,7 +1009,7 @@ export class TaskService {
     kind: "tool.start" | "tool.end" | "content.delta",
     payload: Record<string, unknown>,
   ): void {
-    // Liveness heartbeat: ANY live output proves the task is still working.
+    // Activity heartbeat: ANY live output proves the task is still working.
     this.lastLive.set(task.id, Date.now());
     try {
       this.onTaskLive?.({
@@ -983,6 +1021,15 @@ export class TaskService {
       });
     } catch {
       // live progress must never break task execution
+    }
+  }
+
+  private clearTaskPatrolState(taskId: number): void {
+    for (const id of [...this.patrolCalls.keys()]) {
+      if (id.startsWith(`task:${taskId}:`)) {
+        this.patrolCalls.delete(id);
+        this.patrolModelAborters.delete(id);
+      }
     }
   }
 
@@ -1153,6 +1200,8 @@ export class TaskService {
     });
     let resultText = "";
     let finalReasoning = "";
+    const makeTaskToolCallId = (callId: string): string => `task:${task.id}:tool:${callId}`;
+    const makeTaskModelCallId = (step: number): string => `task:${task.id}:model:${step}`;
     try {
       const loopResult = await runAgentLoop({
         model: taskModel.model,
@@ -1189,6 +1238,7 @@ export class TaskService {
           }
         },
         signal: controller.signal,
+        continueOnRequestAbort: true,
         showReasoning: this.showReasoning,
         onContent: (text) => {
           resultText += text;
@@ -1199,9 +1249,52 @@ export class TaskService {
           finalReasoning += text;
         },
         onToolStart: (info) => {
+          let ownTimeoutSeconds: number | null = null;
+          let argsSummary = truncate(info.argumentsText.replace(/\s+/g, " ").trim(), 300);
+          if (info.name === "shell") {
+            try {
+              const parsed = JSON.parse(info.argumentsText || "{}") as { command?: unknown };
+              if (typeof parsed.command === "string" && parsed.command.trim()) {
+                argsSummary = truncate(parsed.command.replace(/\s+/g, " ").trim(), 400);
+              }
+            } catch {
+              // keep fallback args summary
+            }
+          }
+          if (info.name === "shell") {
+            try {
+              const parsed = JSON.parse(info.argumentsText || "{}") as { timeoutSec?: number };
+              if (typeof parsed.timeoutSec === "number" && Number.isFinite(parsed.timeoutSec)) {
+                ownTimeoutSeconds = Math.max(1, Math.floor(parsed.timeoutSec));
+              }
+            } catch {
+              ownTimeoutSeconds = null;
+            }
+          }
+          const callId = makeTaskToolCallId(info.callId);
+          const nowMs = Date.now();
+          this.patrolCalls.set(callId, {
+            id: callId,
+            taskId: task.id,
+            sessionId: task.session_id,
+            parentTopicId: task.parent_topic_id,
+            kind: "tool",
+            toolName: info.name,
+            argsSummary,
+            elapsedSeconds: 0,
+            startedAtMs: nowMs,
+            secondsSinceOutput: info.name === "shell" ? 0 : null,
+            lastOutputAtMs: info.name === "shell" ? nowMs : null,
+            hasOutputStream: info.name === "shell",
+            outputTailLines: info.name === "shell" ? [] : ["(no output stream)"],
+            cpuBusy: null,
+            cpuDeltaMs: null,
+            ownTimeoutSeconds,
+            nextPatrolAt: null,
+          });
           this.emitLive(task, "tool.start", {
             callId: info.callId,
-            startedAt: Date.now(),
+            startedAt: nowMs,
             tool: info.name,
             argsSummary: truncate(info.argumentsText.replace(/\s+/g, " ").trim(), 200),
           });
@@ -1225,6 +1318,52 @@ export class TaskService {
             outputPreview: truncate(event.result, 500),
             durationMs: event.durationMs,
           });
+          this.patrolCalls.delete(makeTaskToolCallId(event.callId));
+          this.patrolModelAborters.delete(makeTaskToolCallId(event.callId));
+        },
+        onModelRequestStart: ({ step }) => {
+          const nowMs = Date.now();
+          const callId = makeTaskModelCallId(step);
+          this.patrolCalls.set(callId, {
+            id: callId,
+            taskId: task.id,
+            sessionId: task.session_id,
+            parentTopicId: task.parent_topic_id,
+            kind: "model",
+            toolName: "model",
+            argsSummary: `task=${task.id},step=${step}`,
+            elapsedSeconds: 0,
+            startedAtMs: nowMs,
+            secondsSinceOutput: 0,
+            lastOutputAtMs: nowMs,
+            hasOutputStream: true,
+            outputTailLines: [],
+            cpuBusy: null,
+            cpuDeltaMs: null,
+            ownTimeoutSeconds: null,
+            nextPatrolAt: null,
+          });
+        },
+        onModelRequestControl: ({ step, abort }) => {
+          this.patrolModelAborters.set(makeTaskModelCallId(step), abort);
+        },
+        onModelFirstDelta: ({ step }) => {
+          const callId = makeTaskModelCallId(step);
+          const existing = this.patrolCalls.get(callId);
+          if (!existing) {
+            return;
+          }
+          const nowMs = Date.now();
+          this.patrolCalls.set(callId, {
+            ...existing,
+            lastOutputAtMs: nowMs,
+            secondsSinceOutput: 0,
+          });
+        },
+        onModelRequestEnd: ({ step }) => {
+          const callId = makeTaskModelCallId(step);
+          this.patrolCalls.delete(callId);
+          this.patrolModelAborters.delete(callId);
         },
         consumeNotifications: async () => this.consumeTopicInbox(topic.id),
       });
@@ -1243,13 +1382,14 @@ export class TaskService {
         if (tools.hadUnconfirmedMcpAbort()) {
           this.mcpAbortUnconfirmedTasks.add(task.id);
         }
-        // REVIEW F-07: conditional transition — a liveness/batch timeout that
+        // REVIEW F-07: conditional transition — a timeout that
         // already marked this task 'failed' must not be overwritten as
         // 'cancelled' when the abort error reaches this branch.
         const cancelTransition = this.store.db
           .query("UPDATE tasks SET status = 'cancelled', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'")
           .run("cancelled", nowIso(), task.id);
         this.running.delete(task.id);
+        this.clearTaskPatrolState(task.id);
         if (cancelTransition.changes > 0) {
           this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "canceled" });
         }
@@ -1263,6 +1403,7 @@ export class TaskService {
         )
         .run(resultText, nowIso(), task.id);
       this.running.delete(task.id);
+      this.clearTaskPatrolState(task.id);
       if (failedTransition.changes === 0) {
         return; // cancelled while finishing — cancellation wins
       }
@@ -1325,7 +1466,7 @@ export class TaskService {
         }
       } catch (error) {
         if ((error as { name?: string }).name === "AbortError") {
-          // Task cancelled / liveness-killed during verification — propagate to
+          // Task cancelled during verification — propagate to
           // the guarded terminal-state path instead of swallowing it here.
           throw error;
         }
@@ -1358,5 +1499,6 @@ export class TaskService {
       summary: truncate(resultText.replace(/\s+/g, " ").trim(), 200),
     });
     this.running.delete(task.id);
+    this.clearTaskPatrolState(task.id);
   }
 }

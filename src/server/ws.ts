@@ -408,6 +408,21 @@ function latestSupervisorObservation(ctx: AppContext, topicId: string): string |
   return null;
 }
 
+function extractRawShellCallId(patrolCallId: string): string | null {
+  if (patrolCallId.startsWith("tool:")) {
+    return patrolCallId.slice("tool:".length);
+  }
+  const taskTool = /^task:\d+:tool:(.+)$/.exec(patrolCallId);
+  if (taskTool && taskTool[1]) {
+    return taskTool[1];
+  }
+  return null;
+}
+
+function isTaskPatrolCallId(patrolCallId: string): boolean {
+  return /^task:\d+:(tool|model):/.test(patrolCallId);
+}
+
 function broadcastSupervisorChanged(
   ctx: AppContext,
   hub: Hub,
@@ -887,10 +902,36 @@ async function runSupervisorHealthCheck(input: {
   const key = chainKey(session.id, topic.id);
   const nowMs = Date.now();
   const turnRunning = isTopicTurnRunning(session.id, topic.id);
-  const runningCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])].map((call) => {
+  const taskCalls = ctx.taskService.listPatrolCalls(session.id, topic.id).map((call) => ({
+    ...call,
+    nextPatrolAt: supervisorNextCheckAt.get(key) ?? call.nextPatrolAt ?? null,
+  }));
+  const runningCalls = [...(supervisorLongCalls.get(key)?.values() ?? []), ...taskCalls].map((call) => {
     let updated: RunningCallSnapshot = { ...call };
-    if (call.kind === "tool" && call.id.startsWith("tool:")) {
-      const shellCallId = call.id.slice("tool:".length);
+    if (call.kind === "tool") {
+      const shellCallId = extractRawShellCallId(call.id);
+      if (!shellCallId) {
+        updated = {
+          ...updated,
+          hasOutputStream: false,
+          outputTailLines: ["(no output stream)"],
+          cpuBusy: null,
+          cpuDeltaMs: null,
+        };
+        const elapsedSeconds =
+          typeof updated.startedAtMs === "number"
+            ? Math.max(0, Math.floor((nowMs - updated.startedAtMs) / 1000))
+            : updated.elapsedSeconds;
+        const secondsSinceOutput = typeof updated.lastOutputAtMs === "number"
+          ? Math.max(0, Math.floor((nowMs - updated.lastOutputAtMs) / 1000))
+          : updated.secondsSinceOutput ?? elapsedSeconds;
+        return {
+          ...updated,
+          elapsedSeconds,
+          secondsSinceOutput,
+          nextPatrolAt: supervisorNextCheckAt.get(key) ?? updated.nextPatrolAt ?? null,
+        };
+      }
       const shell = ToolRegistry.getLiveShellSnapshot(shellCallId);
       if (shell) {
         const totalCpuMs = shell.pid ? sampleProcessTreeCpuMs(shell.pid) : null;
@@ -932,14 +973,6 @@ async function runSupervisorHealthCheck(input: {
           cpuDeltaMs: null,
         };
       }
-    } else if (call.kind === "tool") {
-      updated = {
-        ...updated,
-        hasOutputStream: false,
-        outputTailLines: ["(no output stream)"],
-        cpuBusy: null,
-        cpuDeltaMs: null,
-      };
     }
     const elapsedSeconds =
       typeof updated.startedAtMs === "number"
@@ -1053,6 +1086,7 @@ async function runSupervisorHealthCheck(input: {
     '{"observations_for_main":["..."],"calls":[{"id":"...","decision":"wait|terminate","reason":"..."}],"next_check_seconds":null|N}',
     "Focus only on health signals and stuck risk. Do not review quality/design.",
     "Facts only. No advice. No quality critique. Keep observations concise.",
+    "Exception rule: do not operate sub-tasks directly, except you MAY terminate a clearly hung in-flight call (main or task call) based on evidence.",
     `Trigger=${trigger}`,
     `TurnRunning=${turnRunning}`,
     `OpenTodos=${open.length}`,
@@ -1155,6 +1189,12 @@ async function runSupervisorHealthCheck(input: {
     }
     if (action.id.startsWith("tool:")) {
       ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
+      appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
+        supervisorTermination: true,
+        terminatedCallId: action.id,
+      });
+    } else if (isTaskPatrolCallId(action.id)) {
+      ctx.taskService.terminatePatrolCall(action.id);
       appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
         supervisorTermination: true,
         terminatedCallId: action.id,
@@ -1804,7 +1844,18 @@ export function startSupervisorWatchdog(
           currentOpenTodos(topic).length > 0 &&
           (Date.now() - lastActivityMs) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
         const calls = supervisorLongCalls.get(key);
+        const taskCalls = ctx.taskService.listPatrolCalls(sessionId, topicId);
         const hasPatrolCandidate = [...(calls?.values() ?? [])].some((call) => {
+          const elapsedSeconds =
+            typeof call.startedAtMs === "number"
+              ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
+              : call.elapsedSeconds;
+          if (elapsedSeconds < ctx.config.watchdog.patrolStartSeconds) {
+            return false;
+          }
+          const nextAt = supervisorNextCheckAt.get(key) ?? call.nextPatrolAt ?? null;
+          return nextAt === null || Math.floor(Date.now() / 1000) >= nextAt;
+        }) || taskCalls.some((call) => {
           const elapsedSeconds =
             typeof call.startedAtMs === "number"
               ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))

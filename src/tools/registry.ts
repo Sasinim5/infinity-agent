@@ -153,6 +153,14 @@ interface RunningShellHandle {
   userTerminatedAt?: number;
 }
 
+type ShellOutputListener = (event: {
+  callId: string;
+  taskId?: number;
+  sessionId?: string;
+  text: string;
+  atMs: number;
+}) => void;
+
 interface ToolDefinition {
   schema: ChatToolDefinition;
   requiresPermission: boolean;
@@ -366,6 +374,7 @@ function matchesGlob(pathname: string, pattern: string | null): boolean {
 export class ToolRegistry {
   private static readonly liveShellPids = new Set<number>();
   private static readonly liveShellCalls = new Map<string, RunningShellHandle>();
+  private static shellOutputListener: ShellOutputListener | null = null;
   private cwd: string;
   private readonly allowOutsideCwd: boolean;
   private readonly readOnlyPaths: string[];
@@ -2185,6 +2194,10 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     return ToolRegistry.liveShellPids.size;
   }
 
+  static setShellOutputListener(listener: ShellOutputListener | null): void {
+    ToolRegistry.shellOutputListener = listener;
+  }
+
   static killLiveShellByCallId(callId: string): boolean {
     const handle = ToolRegistry.liveShellCalls.get(callId);
     if (!handle) {
@@ -2289,7 +2302,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
       if (!handle) {
         return;
       }
-      handle.lastOutputAt = Date.now();
+      const nowMs = Date.now();
+      handle.lastOutputAt = nowMs;
       const joined = `${handle.outputTailCarry}${text}`;
       const normalized = joined.replace(/\r\n/g, "\n");
       const lines = normalized.split("\n");
@@ -2302,6 +2316,13 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         handle.outputTailLines.splice(0, handle.outputTailLines.length - 20);
       }
       ToolRegistry.liveShellCalls.set(callId, handle);
+      ToolRegistry.shellOutputListener?.({
+        callId,
+        ...(typeof handle.taskId === "number" ? { taskId: handle.taskId } : {}),
+        ...(typeof handle.sessionId === "string" ? { sessionId: handle.sessionId } : {}),
+        text,
+        atMs: nowMs,
+      });
     };
     child.stdout?.on("data", (chunk: Buffer | string) => {
       const text = chunk.toString();
