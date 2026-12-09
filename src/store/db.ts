@@ -145,8 +145,13 @@ export interface SupervisorChainRow {
   supervisor_error: string | null;
 }
 
-export type SupervisorDecisionMode = "between_turns" | "mid_turn" | "fallback";
-export type SupervisorObservationStatus = "normal" | "attention";
+export type SupervisorDecisionMode =
+  | "between_turns"
+  | "mid_turn"
+  | "fallback"
+  | "status_set"
+  | "status_clear";
+export type SupervisorObservationStatus = "normal" | "attention" | "error";
 
 export interface SupervisorDecisionRow {
   id: number;

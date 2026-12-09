@@ -349,6 +349,10 @@ async function main(): Promise<void> {
         activeTurns: activeTurnSnapshot().length,
         runningTasks: ctx.taskService.getRunningTaskCount(),
         runningShells: ToolRegistry.liveShellCount(),
+        activeTurnTopics: activeTurnSnapshot().map((turn) => ({
+          sessionId: turn.sessionId,
+          topicId: turn.topicId,
+        })),
       }));
       if (apiResponse) {
         return apiResponse;
