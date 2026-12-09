@@ -132,11 +132,26 @@ function resolvePort(input: string | undefined, fallback: number): number {
   return parsed;
 }
 
+function isAddrInUse(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return code === "EADDRINUSE" || /EADDRINUSE|address already in use/i.test(message);
+}
+
 async function main(): Promise<void> {
   const ctx = await createAppContext(resolve(process.cwd()));
   const hub = new Hub();
   const approvals = new ApprovalRegistry(hub);
   bindApprovals(approvals);
+  ctx.emitConfigChanged = (keys) => {
+    hub.broadcast({ type: "config.changed", keys });
+  };
+  ctx.emitMcpChanged = () => {
+    hub.broadcast({ type: "mcp.changed" });
+  };
   const desktopMode = process.env.IA_DESKTOP === "1";
   if (desktopMode) {
     initDesktopBridge();
@@ -277,10 +292,11 @@ async function main(): Promise<void> {
     return shutdownPromise;
   };
 
-  server = Bun.serve<WsData>({
-    hostname: "127.0.0.1",
-    port: requestedPort,
-    async fetch(req, serverRef) {
+  const startServer = (port: number): ReturnType<typeof Bun.serve<WsData>> =>
+    Bun.serve<WsData>({
+      hostname: "127.0.0.1",
+      port,
+      async fetch(req, serverRef) {
       const url = new URL(req.url);
       if (url.pathname === "/ws") {
         // WS gate: browsers can't set headers on upgrade → token via query param.
@@ -333,7 +349,7 @@ async function main(): Promise<void> {
       }
       return new Response("not found", { status: 404 });
     },
-    websocket: {
+      websocket: {
       // Backstop only; the 30s app-level ping below is the primary keepalive.
       idleTimeout: 255,
       open(ws) {
@@ -353,8 +369,20 @@ async function main(): Promise<void> {
         // Disconnects never resolve approvals (PROTOCOL §3); hello restores them.
         hub.remove(ws);
       },
-    },
-  });
+      },
+    });
+  try {
+    server = startServer(requestedPort);
+  } catch (error) {
+    if (desktopMode && requestedPort > 0 && isAddrInUse(error)) {
+      process.stderr.write(
+        `[desktop] requested port ${requestedPort} is busy; falling back to random port\n`,
+      );
+      server = startServer(0);
+    } else {
+      throw error;
+    }
+  }
   listeningPort = server.port!;
 
   const launchUrl = `http://127.0.0.1:${listeningPort}/?token=${authToken}`;

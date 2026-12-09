@@ -48,6 +48,38 @@ function stateFilePath() {
   return path.join(app.getPath('userData'), 'window-state.json');
 }
 
+function desktopStateFilePath() {
+  return path.join(app.getPath('userData'), 'desktop-state.json');
+}
+
+function loadDesktopState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(desktopStateFilePath(), 'utf8'));
+    const lastSidecarPort = Number(raw.lastSidecarPort);
+    return {
+      lastSidecarPort: Number.isInteger(lastSidecarPort) && lastSidecarPort > 0 && lastSidecarPort <= 65535
+        ? lastSidecarPort
+        : 0,
+    };
+  } catch {
+    return { lastSidecarPort: 0 };
+  }
+}
+
+function saveDesktopState(partial) {
+  const prev = loadDesktopState();
+  const next = {
+    ...prev,
+    ...partial,
+  };
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(desktopStateFilePath(), JSON.stringify(next, null, 2));
+  } catch {
+    // ignore
+  }
+}
+
 function pointInRect(x, y, rect) {
   return x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height;
 }
@@ -651,10 +683,12 @@ function writeBrowserRes(payload) {
 
 function buildSidecarSpec() {
   const repoRoot = path.resolve(__dirname, '..');
+  const desktopState = loadDesktopState();
+  const preferredPort = desktopState.lastSidecarPort > 0 ? desktopState.lastSidecarPort : 0;
   const env = {
     ...process.env,
     IA_DESKTOP: '1',
-    IA_PORT: '0',
+    IA_PORT: String(preferredPort),
     IA_NO_BROWSER: '1',
     IA_HOME: app.getPath('userData'),
     IA_WEB_DIR: app.isPackaged ? path.join(process.resourcesPath, 'web') : path.resolve(__dirname, '..', 'web', 'public'),
@@ -779,6 +813,7 @@ async function startSidecar() {
       const ready = parseReadyLine(line);
       if (ready) {
         sidecarReady = ready;
+        saveDesktopState({ lastSidecarPort: ready.port });
         clearReadyTimer();
         sendBootStatus('服务已就绪，正在加载界面…', 60);
         mainWindow.loadURL(`${appOrigin()}/?token=${encodeURIComponent(ready.token)}`).then(() => {
