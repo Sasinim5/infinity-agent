@@ -178,17 +178,30 @@ export async function recordFailedDataDirChange(configPath: string, error: strin
 }
 
 async function updateConfiguredDataDir(configPath: string, target: string): Promise<void> {
-  let raw: Record<string, unknown> = {};
+  // REVIEW IA-R4-02: never fall back to an empty object on read/parse failure
+  // — that would overwrite the user's config (providers, models, MCP, ...)
+  // with a bare {dataDir}. Abort the migration instead, and write atomically
+  // (temp file + verify + rename) so a crash can't leave a torn config.
+  let raw: Record<string, unknown>;
   try {
     const parsed = JSON.parse(await readFile(configPath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      raw = parsed as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("config.json is not a JSON object");
     }
-  } catch {
-    raw = {};
+    raw = parsed as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(
+      `refusing to migrate data directory: cannot read/parse config.json at ${configPath} ` +
+        `(${error instanceof Error ? error.message : String(error)}). Fix or remove it first — ` +
+        `migrating now would overwrite it with only {"dataDir": ...}.`,
+    );
   }
   raw.dataDir = resolve(target);
-  await writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+  const tmpPath = `${configPath}.tmp-${process.pid}`;
+  await writeFile(tmpPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+  // Verify the temp file parses before atomically replacing the real config.
+  JSON.parse(await readFile(tmpPath, "utf8"));
+  await rename(tmpPath, configPath);
 }
 
 function backupPathFor(target: string): string {

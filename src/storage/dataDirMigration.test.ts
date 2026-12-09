@@ -36,6 +36,21 @@ async function makeSource(root: string): Promise<string> {
 }
 
 describe("data directory migration", () => {
+  test("corrupt config aborts migration and leaves the original bytes untouched (IA-R4-02)", async () => {
+    await withTempDir(async (root) => {
+      const source = await makeSource(root);
+      const target = join(root, "target");
+      const configPath = join(root, "config.json");
+      const corrupt = "{ not valid json ,,,";
+      await writeFile(configPath, corrupt, "utf8");
+      await writePendingDataDirChange(configPath, { source, target, action: "migrate" });
+
+      await expect(applyPendingDataDirChange(configPath)).rejects.toThrow(/refusing to migrate/);
+      // The original (corrupt) config must NOT be overwritten with a bare {dataDir}.
+      expect(await readFile(configPath, "utf8")).toBe(corrupt);
+    });
+  });
+
   test("migrates all files to an absent target and keeps the source", async () => {
     await withTempDir(async (root) => {
       const source = await makeSource(root);

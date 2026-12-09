@@ -47,8 +47,9 @@ interface TaskFacts {
   files: Array<{ path: string; actions: Array<"read" | "write">; via?: string[]; hash: string | null }>;
   claimRefusals: Array<{ path: string; ownerTaskId: number }>;
   observations: string | null;
-  /** F2: runtime-executed verification commands (exit code + output tail). */
-  verificationCommands?: Array<{ cmd: string; exitCode: number; outputTail: string }>;
+  /** F2: runtime-executed verification commands (exit code + output tail +
+      structured outcome: timeout vs cancel vs ordinary failure). */
+  verificationCommands?: Array<{ cmd: string; exitCode: number; outputTail: string; timedOut?: boolean; cancelled?: boolean; shell?: string }>;
   builtAt: string;
 }
 
@@ -114,16 +115,17 @@ const MCP_PATH_ARG_KEYS = ["path", "file", "filePath", "file_path", "filepath", 
 function extractMcpWritePaths(argsText: string, taskCwd: string): string[] {
   const out = new Set<string>();
   for (const key of MCP_PATH_ARG_KEYS) {
-    const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, "i");
-    const m = re.exec(argsText);
-    if (!m) {
-      continue;
+    // REVIEW IA-R4-03: match ALL occurrences (nested arrays repeat the same
+    // key), not just the first — TaskFacts must cover every file the gate
+    // and snapshot logic saw.
+    const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, "gi");
+    for (const m of argsText.matchAll(re)) {
+      const value = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+      if (!value || (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !value.toLowerCase().startsWith("file://"))) {
+        continue;
+      }
+      out.add(resolve(taskCwd, value.replace(/^file:\/\//i, "")));
     }
-    const value = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
-    if (!value || (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !value.toLowerCase().startsWith("file://"))) {
-      continue;
-    }
-    out.add(resolve(taskCwd, value.replace(/^file:\/\//i, "")));
   }
   return [...out];
 }
@@ -613,6 +615,8 @@ export class TaskService {
             for (const vc of facts.verificationCommands) {
               lines.push(
                 `  CHECK: ${vc.cmd} → exit ${vc.exitCode}` +
+                  (vc.timedOut ? " (timed out)" : "") +
+                  (vc.cancelled ? " (cancelled)" : "") +
                   (vc.exitCode === 0 ? "" : ` — ${truncate(vc.outputTail.replace(/\s+/g, " ").trim(), 200)}`),
               );
             }
@@ -775,7 +779,7 @@ export class TaskService {
     cwd: string,
     signal?: AbortSignal,
     onActivity?: () => void,
-  ): Promise<{ cmd: string; exitCode: number; outputTail: string }> {
+  ): Promise<{ cmd: string; exitCode: number; outputTail: string; timedOut: boolean; cancelled: boolean; shell: string }> {
     return new Promise((resolvePromise, rejectPromise) => {
       if (signal?.aborted) {
         const error = new Error("Aborted");
@@ -783,6 +787,7 @@ export class TaskService {
         rejectPromise(error);
         return;
       }
+      const shellName = process.platform === "win32" ? "powershell" : "bash";
       const child = (() => {
         // Match the agent's interactive shell (PowerShell on Windows, bash
         // elsewhere) so verify_commands written in the agent's daily syntax
@@ -802,6 +807,7 @@ export class TaskService {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      let timedOut = false;
       const finish = (fn: () => void) => {
         if (settled) {
           return;
@@ -822,6 +828,7 @@ export class TaskService {
       const onAbort = () => kill();
       // Bound every command; a wedged verify must not outlive its welcome.
       const timer = setTimeout(() => {
+        timedOut = true;
         kill();
       }, 120_000);
       // Keep the activity heartbeat fresh while the command shows signs of life (and a
@@ -838,7 +845,7 @@ export class TaskService {
       signal?.addEventListener("abort", onAbort, { once: true });
       child.on("error", (error) => {
         finish(() =>
-          resolvePromise({ cmd, exitCode: 1, outputTail: `spawn failed: ${error.message}` }),
+          resolvePromise({ cmd, exitCode: 1, outputTail: `spawn failed: ${error.message}`, timedOut: false, cancelled: false, shell: shellName }),
         );
       });
       child.on("close", (code) => {
@@ -850,7 +857,9 @@ export class TaskService {
             return;
           }
           const tail = `${stdout}${stderr ? `\n${stderr}` : ""}`.trim().slice(-1500);
-          resolvePromise({ cmd, exitCode: code ?? 1, outputTail: tail });
+          // REVIEW IA-R4-05: timeout is a distinct outcome, not a generic
+          // non-zero exit — record it structurally.
+          resolvePromise({ cmd, exitCode: code ?? 1, outputTail: tail, timedOut, cancelled: false, shell: shellName });
         });
       });
     });
@@ -1469,7 +1478,7 @@ export class TaskService {
     // the cancelled state (and skipped verification) wins.
     // F2: run the contract's verification commands (project-existing checks)
     // BEFORE building facts, so pass/fail becomes an objective program fact.
-    let verifyResults: Array<{ cmd: string; exitCode: number; outputTail: string }> = [];
+    let verifyResults: Array<{ cmd: string; exitCode: number; outputTail: string; timedOut: boolean; cancelled: boolean; shell: string }> = [];
     if (task.verify_commands) {
       try {
         const cmds = JSON.parse(task.verify_commands) as string[];
