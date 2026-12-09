@@ -553,11 +553,34 @@ export class WebClient {
         this.config.timeoutMs,
       );
     });
-    return Promise.race([run(), timeoutPromise]);
+    // Pre-retrieval is best-effort grounding: a failure here (search backend
+    // down, context7 error, oversized query) must NEVER kill the turn.
+    try {
+      return await Promise.race([run(), timeoutPromise]);
+    } catch (error) {
+      this.onWarning(
+        `web pre-retrieval failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { block: "", resultCount: 0, timedOut: false };
+    }
   }
 }
 
+/** Synthetic runtime messages (auto-continue, supervisor steers, inbox
+    notifications) are not user questions — never ground them on the web. */
+const SYNTHETIC_INPUT_PREFIXES = [
+  "[system]",
+  "[supervisor]",
+  "[notifications]",
+  "[context update]",
+  "[watchdog]",
+];
+
 export function shouldTriggerWebGrounding(text: string): boolean {
+  const lowered = text.toLowerCase().trimStart();
+  if (SYNTHETIC_INPUT_PREFIXES.some((prefix) => lowered.startsWith(prefix))) {
+    return false;
+  }
   const patterns = [
     "最新",
     "现在",
@@ -580,15 +603,17 @@ export function shouldTriggerWebGrounding(text: string): boolean {
     "wrong",
     "outdated",
   ];
-  const lowered = text.toLowerCase();
   return patterns.some((item) => lowered.includes(item.toLowerCase()));
 }
 
 function rewriteSearchQuery(query: string): string {
-  return query
+  const cleaned = query
     .replace(/\b(please|帮我|请问|可以|一下|谢谢|thx|thanks)\b/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
+  // Cap the query: long multi-line inputs (e.g. pasted logs) blow past search
+  // backends' URI limits (context7 414).
+  return cleaned.length > 200 ? cleaned.slice(0, 200) : cleaned;
 }
 
 export function shellErrorLine(output: string): string | null {
