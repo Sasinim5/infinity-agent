@@ -2,7 +2,8 @@ import { buildMainContext } from "../context/builder";
 import { loadRulesForSession, type LoadedRules } from "../context/rules";
 import { buildSelfConfigBlock } from "../context/selfconfig";
 import type { ImageContent, Usage } from "../model/port";
-import type { ArbitrationVerdict } from "../memory/service";
+import type { ArbitrationVerdict, EndorsementCandidate } from "../memory/service";
+import { recordFailureObservation, resolveFailureObservationOnSuccess } from "../memory/failureObservation";
 import type { SessionRow, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { createHash } from "node:crypto";
@@ -427,7 +428,7 @@ export class SessionRuntime {
       const msg = store.db
         .query("SELECT role, content, created_at FROM messages WHERE id = ?1 AND session_id = ?2")
         .get(id, sessionId) as { role: string; content: string; created_at: string } | null;
-      if (msg && msg.role === "user" && !msg.content.startsWith("[System")) {
+      if (msg && msg.role === "user" && msg.origin === "user" && !msg.content.startsWith("[System")) {
         const day = msg.created_at.slice(0, 10);
         const hash = createHash("sha256").update(msg.content).digest("hex").slice(0, 12);
         quotes.push(`- [${day}] (message #${id}, sha256:${hash})\n"""\n${msg.content}\n"""`);
@@ -556,10 +557,90 @@ export class SessionRuntime {
     }
   }
 
+  private async runEndorsementJudgment(input: {
+    topicId: string;
+    session: SessionRow;
+    userMessage: string;
+    previousAssistant: string;
+    candidates: EndorsementCandidate[];
+  }): Promise<void> {
+    if (input.candidates.length === 0) {
+      return;
+    }
+    const { memoryService, logger } = this.ctx;
+    const candidateLines = input.candidates
+      .map((item) => `- ${item.id} [${item.type}] ${item.content}`)
+      .join("\n");
+    const prompt = [
+      "You judge whether the user's message EXPLICITLY endorses or rejects specific candidate memory items.",
+      "",
+      "Rules:",
+      "- endorsed: user explicitly agrees to that specific item.",
+      "- rejected: user explicitly refuses that specific item.",
+      "- Questions, hedges, negations, uncertainty, or unrelated replies => neither.",
+      "- If unsure, leave it out.",
+      "- Only use candidate ids from the list.",
+      "",
+      "Assistant reply before the user message:",
+      input.previousAssistant.slice(0, 1600),
+      "",
+      "User message (verbatim):",
+      input.userMessage.slice(0, 1200),
+      "",
+      "Candidates:",
+      candidateLines,
+      "",
+      'Return JSON only: {"endorsed":[ids], "rejected":[ids]}',
+    ].join("\n");
+    let parsed: { endorsed?: unknown; rejected?: unknown } | null = null;
+    try {
+      const result = await this.ctx.auxModel.complete([{ role: "user", content: prompt }], {
+        maxTokens: 1200,
+      });
+      const jsonText = extractFirstJsonObject(result.text);
+      if (!jsonText) {
+        return;
+      }
+      parsed = JSON.parse(jsonText) as { endorsed?: unknown; rejected?: unknown };
+    } catch {
+      return;
+    }
+    const toIds = (value: unknown): number[] => {
+      if (!Array.isArray(value)) {
+        return [];
+      }
+      const out: number[] = [];
+      for (const id of value) {
+        if (typeof id !== "number" || !Number.isInteger(id)) {
+          continue;
+        }
+        out.push(id);
+      }
+      return [...new Set(out)];
+    };
+    const applied = memoryService.applyEndorsementVerdict({
+      candidates: input.candidates,
+      endorsed: toIds(parsed?.endorsed),
+      rejected: toIds(parsed?.rejected),
+    });
+    const endorsed = applied.endorsed;
+    const rejected = applied.rejected;
+    if (endorsed.length > 0 || rejected.length > 0) {
+      await logger.log("memory_endorsement", {
+        session_id: input.session.id,
+        topic_id: input.topicId,
+        model: this.ctx.auxModel.modelName,
+        candidates: input.candidates.map((item) => item.id),
+        endorsed,
+        rejected,
+      });
+    }
+  }
+
   async handleUserMessage(
     input: string,
     events: TurnEvents,
-    options?: { forceTopic?: TopicRow | null; images?: ImageContent[] },
+    options?: { forceTopic?: TopicRow | null; images?: ImageContent[]; origin?: "user" | "system" },
   ): Promise<void> {
     const { config, store, logger, memoryService, topicService, router, taskService } = this.ctx;
     const state = this.state;
@@ -609,6 +690,7 @@ export class SessionRuntime {
       let score: number | null = null;
 
       const forceTopic = options?.forceTopic ?? null;
+      const turnOrigin = options?.origin ?? "user";
       // Explicit-topic turns are parallelizable: they get their own registry
       // and never mutate the session-shared currentTopic/coreMemory/turnEvents.
       const parallel = forceTopic !== null;
@@ -732,6 +814,7 @@ export class SessionRuntime {
         }
       }
       const previousUser = store.getLastNUserMessages(topic.id, 1)[0] ?? null;
+      const previousAssistantForEndorsement = store.getLastAssistantMessage(topic.id)?.content ?? "";
       const excludedChunkIds = store.getRecentChunkIdsForTopic(topic.id, 6);
       // MI1: exclude chunks whose exchange is already inside this turn's
       // history window (far more than the recent-6 heuristic) so memory
@@ -896,6 +979,7 @@ export class SessionRuntime {
         sessionId: session.id,
         topicId: topic.id,
         role: "user",
+        origin: turnOrigin,
         content: input,
         tokenEstimate: estimateTokens(input) + userImages.length * 1100,
         meta: userImages.length > 0 ? { images: userImages } : undefined,
@@ -904,7 +988,7 @@ export class SessionRuntime {
       // 2B.3 trigger: a conflict flagged in an earlier turn of this topic is
       // answered by THIS user message — arbitrate in the background. Judgment
       // by the aux model, execution by the program; never blocks this turn.
-      if (!parallel && this.getPendingArbitration(topic.id)) {
+      if (!parallel && turnOrigin === "user" && this.getPendingArbitration(topic.id)) {
         void this.runConflictArbitration(topic.id, session, input, events).catch(() => {
           // arbitration failure must never break the user's turn
         });
@@ -912,7 +996,7 @@ export class SessionRuntime {
       // Name default-titled topics from the very first user message instead of
       // waiting for the (possibly long) first reply to finish.
       topicService.scheduleTopicCardUpdate(topic.id);
-      const userRememberIntent = memoryService.hasRememberPhrase(input);
+      const userRememberIntent = turnOrigin === "user" && memoryService.hasRememberPhrase(input);
       registry.setTurnContext({
         sessionId: session.id,
         topicId: topic.id,
@@ -943,25 +1027,31 @@ export class SessionRuntime {
           maxSteps: config.agent.maxSteps,
           streakWarn: config.agent.streakWarn,
           streakBlock: config.agent.streakBlock,
-          onStreakTrip: ({ toolName, failures, lastError }) => {
-            // Persist the failure pattern as a confirmed project-scope fact so
-            // future turns retrieve it and avoid re-entering the same loop.
+          onStreakTrip: ({ toolName, lastError, lastArgs }) => {
             try {
-              memoryService.saveFact({
-                type: "correction",
-                content:
-                  `Tool "${toolName}" failed ${failures} times consecutively in this workspace ` +
-                  `(last error: ${lastError}). When this error pattern appears, do not retry the ` +
-                  `same approach — switch tools/arguments or route around the blocker.`,
+              recordFailureObservation({
+                memoryService,
                 topicId: topic.id,
                 sessionCwd: session.cwd,
-                scope: "project",
-                source: "agent_saved",
-                autoConfirm: true,
-                evidence: `failure-streak breaker trip (tool ${toolName})`,
+                turnRef: `msg:${userMessageId}`,
+                toolName,
+                lastArgs,
+                lastError,
               });
             } catch {
               // memory write failures never break the turn
+            }
+          },
+          onToolSucceeded: ({ toolName, args }) => {
+            try {
+              resolveFailureObservationOnSuccess({
+                memoryService,
+                sessionCwd: session.cwd,
+                toolName,
+                argsText: args,
+              });
+            } catch {
+              // observation resolution failure never breaks the turn
             }
           },
           signal: streamingAbort.signal,
@@ -1022,6 +1112,7 @@ export class SessionRuntime {
                   sessionId: session.id,
                   topicId: topic.id,
                   role: "user",
+                  origin: "user",
                   content: text,
                   tokenEstimate: estimateTokens(text),
                 });
@@ -1149,19 +1240,32 @@ export class SessionRuntime {
           userText: input,
           assistantText: answer,
           cwd: session.cwd,
+          speakerLabel: turnOrigin === "system" ? "system" : "user",
+          source: turnOrigin === "system" ? "system_turn" : undefined,
         });
       }
-      if (memoryService.hasConfirmationPhrase(input)) {
+      if (turnOrigin === "user" && answer.trim()) {
         const allTopicMessages = store.getAllTopicMessages(topic.id);
-        memoryService.confirmRecentTopicProposedDecisions(topic.id, allTopicMessages);
-        // Approval also confirms recently proposed conventions/facts (the
-        // agent's autonomous choices the user just endorsed).
-        memoryService.confirmRecentTopicProposedFacts(topic.id, allTopicMessages);
+        const oldestTs = memoryService.getUserTurnWindowStart(allTopicMessages);
+        if (oldestTs) {
+          const candidates = memoryService.listRecentTopicProposedCandidates(topic.id, oldestTs);
+          if (candidates.length > 0) {
+            void this.runEndorsementJudgment({
+              topicId: topic.id,
+              session,
+              userMessage: input,
+              previousAssistant: previousAssistantForEndorsement,
+              candidates,
+            }).catch(() => {
+              // endorsement judgment failure must never break the turn
+            });
+          }
+        }
       }
       // 2B.3 capture: the answer flagged a conflict with injected confirmed
       // decisions — queue an arbitration that runs when the user's reply
       // arrives (triggered at the start of the next turn in this topic).
-      if (!parallel) {
+      if (!parallel && turnOrigin === "user") {
         const markerAt = answer.indexOf("⚠ Possible conflict with earlier decisions");
         if (markerAt >= 0) {
           const conflictedIds = memoryInjection.items

@@ -404,6 +404,7 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
   font-size:12px;font-weight:600;margin-top:2px;
 }
 .msg.user .avatar{background:var(--bg-3);color:var(--t-2);border:1px solid var(--line-strong)}
+.msg.system-notice .avatar{background:rgba(255,255,255,.04);color:var(--t-3);border:1px solid var(--line)}
 .msg.assistant .avatar{
   background:linear-gradient(135deg,rgba(124,131,246,.25),rgba(79,195,216,.2));
   border:1px solid var(--acc-line);color:var(--acc);font-family:var(--mono);
@@ -420,6 +421,12 @@ input,textarea{font-family:var(--sans);color:var(--t-1);outline:none}
   background:var(--bg-2);border:1px solid var(--line);
   border-radius:var(--r-lg);padding:10px 14px;display:inline-block;max-width:100%;
 }
+.msg.system-notice .bubble{
+  background:rgba(255,255,255,.02);border:1px dashed var(--line);
+  border-radius:var(--r-lg);padding:10px 14px;display:inline-block;max-width:100%;
+}
+.msg.system-notice .bubble .md{color:var(--t-2)}
+.sys-tag{font-size:10px;font-family:var(--mono);color:var(--t-3);margin-bottom:5px;text-transform:uppercase;letter-spacing:.6px}
 .bubble p+p{margin-top:8px}
 .bubble code{
   font-size:12px;background:var(--bg-inset);border:1px solid var(--line);

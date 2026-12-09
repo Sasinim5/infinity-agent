@@ -7,6 +7,7 @@ import { redactSecrets } from "../util/redact";
 import { toHybridSearchText } from "../util/text";
 
 export type MessageRole = "user" | "assistant" | "system";
+export type MessageOrigin = "user" | "system";
 
 export interface SessionRow {
   id: string;
@@ -56,6 +57,7 @@ export interface MessageRow {
   session_id: string;
   topic_id: string;
   role: MessageRole;
+  origin: MessageOrigin;
   content: string;
   reasoning: string | null;
   created_at: string;
@@ -153,6 +155,7 @@ CREATE TABLE IF NOT EXISTS messages (
   session_id TEXT NOT NULL,
   topic_id TEXT NOT NULL,
   role TEXT NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'user',
   content TEXT NOT NULL,
   reasoning TEXT NULL,
   created_at TEXT NOT NULL,
@@ -248,6 +251,20 @@ CREATE INDEX IF NOT EXISTS idx_facts_topic ON facts(topic_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_facts_type_status ON facts(type, status);
 CREATE INDEX IF NOT EXISTS idx_facts_validity ON facts(valid_to, valid_from);
 CREATE INDEX IF NOT EXISTS idx_facts_use ON facts(use_count DESC, last_used_at DESC);
+CREATE TABLE IF NOT EXISTS failure_observations (
+  fact_id INTEGER PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  target_key TEXT NOT NULL,
+  occurrences INTEGER NOT NULL DEFAULT 1,
+  distinct_turns_json TEXT NOT NULL DEFAULT '[]',
+  last_seen TEXT NOT NULL,
+  last_error TEXT NOT NULL,
+  FOREIGN KEY(fact_id) REFERENCES facts(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_failure_observations_scope_signature ON failure_observations(scope_key, signature);
+CREATE INDEX IF NOT EXISTS idx_failure_observations_tool_target ON failure_observations(tool_name, target_key);
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
   tokenized_text,
   tokenize='unicode61'
@@ -575,6 +592,9 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "messages", "meta_json")) {
     db.exec("ALTER TABLE messages ADD COLUMN meta_json TEXT NULL");
   }
+  if (!hasColumn(db, "messages", "origin")) {
+    db.exec("ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'");
+  }
   if (!hasColumn(db, "tasks", "revision_count")) {
     db.exec("ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0");
   }
@@ -616,6 +636,46 @@ function applyMigrations(db: Database): void {
   }
   if (!hasColumn(db, "chunks", "task_id")) {
     db.exec("ALTER TABLE chunks ADD COLUMN task_id INTEGER NULL");
+  }
+  if (!hasTable(db, "failure_observations")) {
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS failure_observations (
+        fact_id INTEGER PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        target_key TEXT NOT NULL,
+        occurrences INTEGER NOT NULL DEFAULT 1,
+        distinct_turns_json TEXT NOT NULL DEFAULT '[]',
+        last_seen TEXT NOT NULL,
+        last_error TEXT NOT NULL,
+        FOREIGN KEY(fact_id) REFERENCES facts(id)
+      )`,
+    );
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_failure_observations_scope_signature ON failure_observations(scope_key, signature)",
+    );
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_failure_observations_tool_target ON failure_observations(tool_name, target_key)",
+    );
+  } else {
+    if (!hasColumn(db, "failure_observations", "scope_key")) {
+      db.exec("ALTER TABLE failure_observations ADD COLUMN scope_key TEXT NULL");
+      db.exec(
+        `UPDATE failure_observations
+         SET scope_key = COALESCE((
+           SELECT f.scope_key FROM facts f WHERE f.id = failure_observations.fact_id
+         ), '')`,
+      );
+      db.exec("UPDATE failure_observations SET scope_key = '' WHERE scope_key IS NULL");
+      db.exec("DROP INDEX IF EXISTS idx_failure_observations_scope_signature");
+      db.exec(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_failure_observations_scope_signature ON failure_observations(scope_key, signature)",
+      );
+    }
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_failure_observations_tool_target ON failure_observations(tool_name, target_key)",
+    );
   }
   // F2: project-existing check commands the runtime executes after the task
   // finishes; results become objective facts for verification.
@@ -932,6 +992,7 @@ ORDER BY t.last_active_at DESC
     sessionId: string;
     topicId: string;
     role: MessageRole;
+    origin?: MessageOrigin;
     content: string;
     reasoning?: string | null;
     tokenEstimate: number;
@@ -954,12 +1015,13 @@ ORDER BY t.last_active_at DESC
     }
     this.db
       .query(
-        "INSERT INTO messages(session_id, topic_id, role, content, reasoning, created_at, token_estimate, meta_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO messages(session_id, topic_id, role, origin, content, reasoning, created_at, token_estimate, meta_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
       )
       .run(
         input.sessionId,
         input.topicId,
         input.role,
+        input.origin ?? "user",
         redactedContent,
         redactedReasoning,
         ts,
@@ -1087,7 +1149,7 @@ ORDER BY t.last_active_at DESC
   getLastNUserMessages(topicId: string, count: number): MessageRow[] {
     return this.db
       .query(
-        "SELECT * FROM messages WHERE topic_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT ?2",
+        "SELECT * FROM messages WHERE topic_id = ?1 AND role = 'user' AND origin = 'user' ORDER BY id DESC LIMIT ?2",
       )
       .all(topicId, count) as MessageRow[];
   }
@@ -1280,7 +1342,7 @@ LIMIT ?3
   getLastUserMessageId(topicId: string): number | null {
     const row = this.db
       .query(
-        "SELECT id FROM messages WHERE topic_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM messages WHERE topic_id = ?1 AND role = 'user' AND origin = 'user' ORDER BY id DESC LIMIT 1",
       )
       .get(topicId) as { id: number } | null;
     return row?.id ?? null;

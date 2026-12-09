@@ -7,6 +7,7 @@
     "start": "bun run src/index.ts",
     "web": "bun run src/server/index.ts",
     "build:sidecar": "bun run scripts/build-sidecar.ts",
+    "audit:memory": "bun run scripts/audit-memory.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

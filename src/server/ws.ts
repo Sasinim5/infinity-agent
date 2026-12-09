@@ -43,6 +43,7 @@ interface ActiveTurn {
   turnId: string;
   sessionId: string;
   topicId: string | null;
+  origin: "user" | "system";
 }
 
 /**
@@ -76,11 +77,13 @@ export function activeTurnSnapshot(): Array<{
   sessionId: string;
   turnId: string;
   topicId: string | null;
+  origin: "user" | "system";
 }> {
   return [...activeTurns.values()].map((turn) => ({
     sessionId: turn.sessionId,
     turnId: turn.turnId,
     topicId: turn.topicId,
+    origin: turn.origin,
   }));
 }
 
@@ -197,7 +200,7 @@ export async function tryAutoTaskVerifyTurn(
     return false;
   }
   const turnId = `t_${++turnCounter}`;
-  activeTurns.set(lockKey(sessionId, topicId), { turnId, sessionId, topicId });
+  activeTurns.set(lockKey(sessionId, topicId), { turnId, sessionId, topicId, origin: "system" });
   let runtime: SessionRuntime;
   try {
     runtime = await ctx.getOrCreateRuntime(session);
@@ -210,17 +213,18 @@ export async function tryAutoTaskVerifyTurn(
     sessionId,
     turnId,
     topicId,
+    origin: "system",
     text: redactSecrets(text.slice(0, 500)),
     queueRemaining: pendingSends.get(sessionId)?.length ?? 0,
   });
-  void runTurn(ctx, hub, approvals, runtime, turnId, text, topic);
+  void runTurn(ctx, hub, approvals, runtime, turnId, text, topic, undefined, "system");
   return true;
 }
 
 /** Per-session FIFO of messages sent while a turn is running (busy no longer rejects). */
 const pendingSends = new Map<
   string,
-  Array<{ text: string; topicId: string | null; images?: ImageContent[] }>
+  Array<{ text: string; topicId: string | null; images?: ImageContent[]; origin: "user" | "system" }>
 >();
 
 function broadcastQueueState(hub: Hub, sessionId: string): void {
@@ -236,6 +240,7 @@ async function startTurn(
   text: string,
   topicIdRaw: string | null,
   images?: ImageContent[],
+  origin: "user" | "system" = "user",
 ): Promise<boolean> {
   let forceTopic: TopicRow | null = null;
   if (topicIdRaw) {
@@ -247,7 +252,7 @@ async function startTurn(
   const sessionId = session.id;
   const key = lockKey(sessionId, forceTopic?.id ?? null);
   const turnId = `t_${++turnCounter}`;
-  activeTurns.set(key, { turnId, sessionId, topicId: forceTopic?.id ?? null });
+  activeTurns.set(key, { turnId, sessionId, topicId: forceTopic?.id ?? null, origin });
   let runtime: SessionRuntime;
   try {
     runtime = await ctx.getOrCreateRuntime(session);
@@ -262,10 +267,11 @@ async function startTurn(
     sessionId,
     turnId,
     topicId: turn.topicId,
+    origin,
     text: redactSecrets(text.slice(0, 500)),
     queueRemaining: pendingSends.get(sessionId)?.length ?? 0,
   });
-  void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic, images);
+  void runTurn(ctx, hub, approvals, runtime, turnId, text, forceTopic, images, origin);
   return true;
 }
 
@@ -314,7 +320,7 @@ async function handleMessageSend(
     // Busy (same topic or an implicit session turn): queue; the queue drains
     // as turns finish. Explicit topics otherwise run in parallel.
     const queue = pendingSends.get(sessionId) ?? [];
-    queue.push({ text: effectiveText, topicId: sendTopicId, ...(images.length > 0 ? { images } : {}) });
+    queue.push({ text: effectiveText, topicId: sendTopicId, origin: "user", ...(images.length > 0 ? { images } : {}) });
     pendingSends.set(sessionId, queue);
     hub.send(ws, { type: "turn.queued", sessionId, position: queue.length });
     broadcastQueueState(hub, sessionId);
@@ -327,7 +333,7 @@ async function handleMessageSend(
       return;
     }
   }
-  const ok = await startTurn(ctx, hub, approvals, session, effectiveText, typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null, images.length > 0 ? images : undefined);
+  const ok = await startTurn(ctx, hub, approvals, session, effectiveText, typeof msg.topicId === "string" && msg.topicId ? msg.topicId : null, images.length > 0 ? images : undefined, "user");
   if (!ok) {
     hub.send(ws, errorEnvelope("failed to start turn", "message.send", sessionId));
   }
@@ -342,6 +348,7 @@ async function runTurn(
   text: string,
   forceTopic: TopicRow | null,
   images?: ImageContent[],
+  origin: "user" | "system" = "user",
 ): Promise<void> {
   const sessionId = runtime.session.id;
   let errorText: string | null = null;
@@ -441,7 +448,7 @@ async function runTurn(
       const topicId = forceTopic?.id ?? runtime.state.currentTopic?.id ?? null;
       const queue = pendingSends.get(sessionId) ?? [];
       for (const leftover of texts) {
-        queue.push({ text: leftover, topicId });
+        queue.push({ text: leftover, topicId, origin: "user" });
       }
       pendingSends.set(sessionId, queue);
       broadcastQueueState(hub, sessionId);
@@ -475,6 +482,7 @@ async function runTurn(
   try {
     await runtime.handleUserMessage(text, events, {
       forceTopic,
+      origin,
       ...(images && images.length > 0 ? { images } : {}),
     });
   } catch (error) {
@@ -495,7 +503,7 @@ async function runTurn(
       const remaining: typeof queue = [];
       for (const item of queue) {
         if (canStartTurn(sessionId, item.topicId)) {
-          void startTurn(ctx, hub, approvals, runtime.session, item.text, item.topicId, item.images);
+          void startTurn(ctx, hub, approvals, runtime.session, item.text, item.topicId, item.images, item.origin);
         } else {
           remaining.push(item);
         }
