@@ -5,6 +5,7 @@ import type { TopicRow, SessionRow } from "../store/db";
 import type { ImageContent } from "../model/port";
 import type { TurnTimingSummary } from "../util/turnTiming";
 import { redactSecrets, redactUnknown } from "../util/redact";
+import { extractFirstJsonObject } from "../util/text";
 import { ToolRegistry } from "../tools";
 import { parseTopicTodos } from "../topics/topics";
 import {
@@ -379,7 +380,10 @@ function computeWsTopicChainStatus(
   if (!chainActive && chain.supervisor_state !== "attention" && chain.supervisor_state !== "error") {
     return null;
   }
-  if (chain.supervisor_state === "error") {
+  // An error state only matters while the chain is still active; a finished
+  // chain must not wear a stale error badge (health-check failures are
+  // transient and the chain's work is done).
+  if (chain.supervisor_state === "error" && chainActive) {
     return "error";
   }
   if (chain.supervisor_state === "attention") {
@@ -554,9 +558,12 @@ function summarizeTurnProgress(
 }
 
 function parseSupervisorHealthOutput(text: string): SupervisorHealthOutput | null {
+  // Tolerate markdown fences / preamble around the JSON (weaker models often
+  // wrap it): extract the first balanced {...} block before giving up.
   let parsed: unknown = null;
+  const candidate = extractFirstJsonObject(text) ?? text;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(candidate);
   } catch {
     return null;
   }
@@ -1136,32 +1143,33 @@ async function runSupervisorHealthCheck(input: {
     });
   }
   const chainRow = ctx.store.getSupervisorChain(topic.id);
+  const previousState = chainRow?.supervisor_state ?? "ok";
+  // A failed health check (invalid JSON / call error) must NOT brand the
+  // chain: the program fallback still drives stall decisions, and the chain
+  // state stays whatever it was. The failure is visible in the logs only.
   const desiredState = supervisorFailed
-    ? "error"
+    ? previousState
     : plan.statusHint === "attention"
       ? "attention"
       : "ok";
-  const previousState = chainRow?.supervisor_state ?? "ok";
   if (chainRow && snapshot.chainActive) {
     ctx.store.patchSupervisorChain(topic.id, {
       supervisorState: desiredState,
-      supervisorError: supervisorFailed ? "fallback in use" : null,
+      supervisorError: null,
     });
     if (previousState !== desiredState) {
       ctx.store.addSupervisorDecision({
         sessionId: session.id,
         topicId: topic.id,
         chainId: chainRow.chain_id,
-        mode: desiredState === "attention" || desiredState === "error" ? "status_set" : "status_clear",
-        status: desiredState === "attention" ? "attention" : desiredState === "error" ? "error" : "normal",
+        mode: desiredState === "attention" ? "status_set" : "status_clear",
+        status: desiredState === "attention" ? "attention" : "normal",
         observations:
           desiredState === "attention"
             ? plan.observationsForMain.length > 0
               ? plan.observationsForMain
               : ["terminated a long-running call"]
-            : desiredState === "error"
-              ? ["fallback in use"]
-              : ["status cleared to normal"],
+            : ["status cleared to normal"],
         signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
         model: modelInfo.name,
         latencyMs: Math.max(0, Date.now() - checkStartedAt),
@@ -1855,6 +1863,30 @@ export function startSupervisorWatchdog(
           continue;
         }
         const chain = autoContinueChains.get(key) ?? null;
+        // Completed-chain reset: once every todo is closed, a lingering
+        // non-ok supervisor state (e.g. a transient health-check failure)
+        // is stale — reset it so the chain doesn't wear it forever.
+        const chainRowForReset = ctx.store.getSupervisorChain(topicId);
+        if (
+          chainRowForReset &&
+          chainRowForReset.supervisor_state !== "ok" &&
+          currentOpenTodos(topic).length === 0
+        ) {
+          ctx.store.patchSupervisorChain(topicId, { supervisorState: "ok", supervisorError: null });
+          ctx.store.addSupervisorDecision({
+            sessionId,
+            topicId,
+            chainId: chainRowForReset.chain_id,
+            mode: "status_clear",
+            status: "normal",
+            observations: ["chain completed; supervisor state reset"],
+            signals: [],
+            model: "system",
+            latencyMs: null,
+            inputTokens: null,
+            outputTokens: null,
+          });
+        }
         const hasActiveTurn = activeTurnSnapshot().some(
           (turn) => turn.sessionId === sessionId && turn.topicId === topicId,
         );
