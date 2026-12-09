@@ -1507,9 +1507,19 @@ function onTurnStart(msg) {
   state.busy[msg.sessionId] = msg.turnId;
   if (state.ephemeral && msg.topicId) delete state.ephemeral[msg.topicId];
   if (typeof msg.queueRemaining === 'number') state.queueCount[msg.sessionId] = msg.queueRemaining;
-  const userText = msg.sessionId === state.currentSessionId ? (pendingUserText ?? msg.text ?? null) : (msg.text ?? null);
-  const userImages = msg.sessionId === state.currentSessionId ? pendingUserImages : null;
-  pendingUserImages = null;
+  // pendingUserText/Images belong to the user's own send: only user-origin
+  // turns may consume them. System turns (supervisor/auto-continue/verify)
+  // must render their real text — otherwise the user's previous message
+  // leaks into the system turn's bubble (stale pendingUserText).
+  const isUserOrigin = (msg.origin || 'user') === 'user';
+  const userText = msg.sessionId === state.currentSessionId && isUserOrigin
+    ? (pendingUserText ?? msg.text ?? null)
+    : (msg.text ?? null);
+  const userImages = msg.sessionId === state.currentSessionId && isUserOrigin ? pendingUserImages : null;
+  if (isUserOrigin) {
+    pendingUserText = null;
+    pendingUserImages = null;
+  }
   const ts = newTurnState(msg.sessionId, msg.turnId, msg.topicId, userText, userImages, msg.origin || 'user');
   state.turns[msg.turnId] = ts;
   if (msg.sessionId === state.currentSessionId) {
