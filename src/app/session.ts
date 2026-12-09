@@ -262,6 +262,7 @@ export class SessionRuntime {
       mcpManager: this.ctx.mcpManager,
       autoApproveAll: () => config.tools.autoApproveAll,
       subagentModels: () => this.ctx.getSubagentModels(),
+      tasksAllowWrite: config.tasks.allowWrite,
       onModelNoteSave: (spec, note) => {
         this.ctx.store.upsertModelNote(spec, note, "research");
         return `model note saved for ${spec}`;
@@ -1196,6 +1197,7 @@ export class SessionRuntime {
               argumentsText: truncateForStorage(event.argumentsText),
               result: truncateForStorage(event.result),
               isError: event.isError,
+              durationMs: event.durationMs,
             });
             await events.onToolEvent?.(event);
           },

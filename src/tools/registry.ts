@@ -80,6 +80,9 @@ export interface ToolRegistryOptions {
   ) => Promise<string>;
   /** Sub-agent model list (spec + label) offered to spawn_task's `model` arg. */
   subagentModels?: () => Array<{ spec: string; label: string }>;
+  /** Whether spawned sub-agents get write tools (tasks.allowWrite) — surfaced
+      in the spawn_task description so the model dispatches realistically. */
+  tasksAllowWrite?: boolean;
   /** Persist a researched capability note for a "provider/model" spec. */
   onModelNoteSave?: (spec: string, note: string) => string;
   onTaskVerify?: (id: number, verdict: "accept" | "revise" | "continue", feedback?: string) => string;
@@ -394,6 +397,7 @@ export class ToolRegistry {
     extra?: { userMessageIds?: number[]; verificationCommands?: string[] },
   ) => Promise<string>;
   private readonly subagentModels?: () => Array<{ spec: string; label: string }>;
+  private readonly tasksAllowWrite: boolean;
   private readonly onModelNoteSave?: (spec: string, note: string) => string;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise" | "continue", feedback?: string) => string;
   private readonly onSendTo?: (input: {
@@ -444,6 +448,7 @@ export class ToolRegistry {
     this.kbService = options.kbService;
     this.onSpawnTask = options.onSpawnTask;
     this.subagentModels = options.subagentModels;
+    this.tasksAllowWrite = options.tasksAllowWrite === true;
     this.onModelNoteSave = options.onModelNoteSave;
     this.onTaskVerify = options.onTaskVerify;
     this.onSendTo = options.onSendTo;
@@ -1457,6 +1462,10 @@ export class ToolRegistry {
             description: `Spawn a background sub-agent to execute a well-specified task in its own isolated topic.
 
 Dispatch ONLY when the task is fully specifiable upfront AND at least one holds: (a) long-running or multi-step, (b) produces bulky intermediate output that should stay out of this conversation, (c) needs fresh full attention because this conversation's context is polluted. Do NOT dispatch: quick lookups solvable in 1-2 tool calls, tasks that depend on this conversation's context, ambiguous work needing user interaction, or file edits unless write access is explicitly granted.
+
+Sub-agent toolset right now: ${this.tasksAllowWrite
+  ? "WRITE-CAPABLE — sub-agents get edit_file/write_file/shell plus MCP tools, with program-enforced file claims (first writer owns a file, others are refused) and pre-write snapshots."
+  : "READ-ONLY — sub-agents CANNOT edit files or run shell commands. Dispatch only audit/research/review work; implementation must stay in this conversation (or the user enables tasks.allowWrite first)."}
 
 The prompt MUST be a self-contained contract (the sub-agent sees nothing else):
 - SYSTEM CONTRACT: what "done" means, in observable behavior, not implementation.
