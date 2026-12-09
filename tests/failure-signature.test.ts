@@ -17,12 +17,15 @@ describe("failure signature normalization", () => {
     expect(normalized).not.toContain("\"");
   });
 
-  test("different shell commands produce different targets", () => {
+  test("different shell subcommands produce different targets", () => {
     const a = normalizeFailureTarget("shell", JSON.stringify({ command: "git status" }));
     const b = normalizeFailureTarget("shell", JSON.stringify({ command: "npm test" }));
-    expect(a).toBe("git");
-    expect(b).toBe("npm");
+    const c = normalizeFailureTarget("shell", JSON.stringify({ command: "npm install" }));
+    expect(a).toBe("git status");
+    expect(b).toBe("npm test");
+    expect(c).toBe("npm install");
     expect(a).not.toBe(b);
+    expect(b).not.toBe(c);
   });
 
   test("same command and error produce same signature", () => {
@@ -36,12 +39,21 @@ describe("failure signature normalization", () => {
       argsText: JSON.stringify({ command: "python run.py --retry" }),
       lastError: "D:\\repo\\run.py line 99 failed with code 404",
     });
-    expect(one.target).toBe("python");
-    expect(two.target).toBe("python");
-    expect(one.signature).toContain("shell|python|");
-    expect(two.signature).toContain("shell|python|");
+    expect(one.target).toBe("python run.py");
+    expect(two.target).toBe("python run.py");
+    expect(one.signature).toContain("shell|python run.py|");
+    expect(two.signature).toContain("shell|python run.py|");
     expect(one.normalizedError).toBe(two.normalizedError);
     expect(one.signature).toBe(two.signature);
+  });
+
+  test("run/exec/x include one more command token", () => {
+    const bunRun = normalizeFailureTarget("shell", JSON.stringify({ command: "bun run build --watch" }));
+    const npmRun = normalizeFailureTarget("shell", JSON.stringify({ command: "npm run test" }));
+    const pnpmExec = normalizeFailureTarget("shell", JSON.stringify({ command: "pnpm exec vitest -u" }));
+    expect(bunRun).toBe("bun run build");
+    expect(npmRun).toBe("npm run test");
+    expect(pnpmExec).toBe("pnpm exec vitest");
   });
 });
 

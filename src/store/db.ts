@@ -594,6 +594,15 @@ function applyMigrations(db: Database): void {
   }
   if (!hasColumn(db, "messages", "origin")) {
     db.exec("ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'");
+    db.exec(
+      `UPDATE messages
+       SET origin = 'system'
+       WHERE role = 'user' AND (
+         content LIKE '[System] Background task%' OR
+         content LIKE '[System] Background tasks%' OR
+         content LIKE '[System] Batch complete:%'
+       )`,
+    );
   }
   if (!hasColumn(db, "tasks", "revision_count")) {
     db.exec("ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0");

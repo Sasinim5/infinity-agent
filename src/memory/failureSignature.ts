@@ -12,17 +12,96 @@ const FILE_PATH_KEYS = [
   "dest",
 ] as const;
 
-function firstToken(command: string): string {
-  const trimmed = command.trim();
-  if (!trimmed) {
+function splitCommandTokens(command: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  const text = command.trim();
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i]!)) {
+      i += 1;
+    }
+    if (i >= text.length) {
+      break;
+    }
+    const ch = text[i]!;
+    if (ch === "'" || ch === "\"") {
+      const quote = ch;
+      i += 1;
+      let token = "";
+      while (i < text.length) {
+        const c = text[i]!;
+        if (c === "\\") {
+          if (i + 1 < text.length) {
+            token += text[i + 1]!;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        token += c;
+        i += 1;
+      }
+      if (token) {
+        out.push(token);
+      }
+      continue;
+    }
+    let token = "";
+    while (i < text.length && !/\s/.test(text[i]!)) {
+      token += text[i]!;
+      i += 1;
+    }
+    if (token) {
+      out.push(token);
+    }
+  }
+  return out;
+}
+
+function isShellOperator(token: string): boolean {
+  return token === "|" || token === "||" || token === "&&" || token === ";" || token === ">" || token === ">>";
+}
+
+function nextNonFlagToken(tokens: string[], start: number): string | null {
+  for (let i = start; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (isShellOperator(token)) {
+      return null;
+    }
+    if (token.startsWith("-") || token.startsWith("/")) {
+      continue;
+    }
+    return token;
+  }
+  return null;
+}
+
+function shellTarget(command: string): string {
+  const tokens = splitCommandTokens(command);
+  if (tokens.length === 0) {
     return "unknown";
   }
-  const match = trimmed.match(/^"([^"]+)"|'([^']+)'|([^\s]+)/);
-  const token = match ? match[1] ?? match[2] ?? match[3] ?? "" : "";
-  if (!token) {
+  const head = basename(tokens[0]!).toLowerCase();
+  if (!head) {
     return "unknown";
   }
-  return basename(token).toLowerCase();
+  const second = nextNonFlagToken(tokens, 1);
+  if (!second) {
+    return head;
+  }
+  const secondLower = second.toLowerCase();
+  if (secondLower === "run" || secondLower === "exec" || secondLower === "x") {
+    const third = nextNonFlagToken(tokens, 2);
+    if (third) {
+      return `${head} ${secondLower} ${third.toLowerCase()}`;
+    }
+  }
+  return `${head} ${secondLower}`;
 }
 
 function parseArgs(argsText: string): Record<string, unknown> {
@@ -59,7 +138,7 @@ export function normalizeFailureTarget(toolName: string, argsText: string): stri
   if (lowerTool === "shell") {
     const args = parseArgs(argsText);
     const command = typeof args.command === "string" ? args.command : "";
-    return firstToken(command);
+    return shellTarget(command);
   }
   if (lowerTool.startsWith("mcp__")) {
     return lowerTool;

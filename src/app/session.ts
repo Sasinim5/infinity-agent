@@ -426,8 +426,8 @@ export class SessionRuntime {
     // normalization, no truncation) with id + content hash for auditability.
     for (const id of ids.slice(0, 6)) {
       const msg = store.db
-        .query("SELECT role, content, created_at FROM messages WHERE id = ?1 AND session_id = ?2")
-        .get(id, sessionId) as { role: string; content: string; created_at: string } | null;
+        .query("SELECT role, origin, content, created_at FROM messages WHERE id = ?1 AND session_id = ?2")
+        .get(id, sessionId) as { role: string; origin: "user" | "system"; content: string; created_at: string } | null;
       if (msg && msg.role === "user" && msg.origin === "user" && !msg.content.startsWith("[System")) {
         const day = msg.created_at.slice(0, 10);
         const hash = createHash("sha256").update(msg.content).digest("hex").slice(0, 12);
