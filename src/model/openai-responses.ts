@@ -19,6 +19,7 @@ import type {
 } from "./port";
 import { fetchWithRetry } from "./retry";
 import { findSSEBoundary, parseSSEChunk, readErrorBody } from "./openai-compat";
+import { extractCachedInputTokens } from "./usageCache";
 
 interface OpenAIResponsesOptions {
   baseURL: string;
@@ -47,9 +48,15 @@ interface ResponsesStreamEvent {
     error?: { code?: string; message?: string } | null;
     usage?: {
       input_tokens?: number;
+      prompt_tokens_details?: {
+        cached_tokens?: number;
+      };
       input_tokens_details?: {
         cached_tokens?: number;
       };
+      prompt_cache_hit_tokens?: number;
+      prompt_cache_miss_tokens?: number;
+      cached_tokens?: number;
       output_tokens?: number;
       total_tokens?: number;
     };
@@ -170,9 +177,15 @@ function mapUsage(
   raw:
     | {
         input_tokens?: number;
+        prompt_tokens_details?: {
+          cached_tokens?: number;
+        };
         input_tokens_details?: {
           cached_tokens?: number;
         };
+        prompt_cache_hit_tokens?: number;
+        prompt_cache_miss_tokens?: number;
+        cached_tokens?: number;
         output_tokens?: number;
         total_tokens?: number;
       }
@@ -183,7 +196,7 @@ function mapUsage(
   }
   return {
     inputTokens: raw.input_tokens,
-    cachedInputTokens: raw.input_tokens_details?.cached_tokens,
+    cachedInputTokens: extractCachedInputTokens(raw),
     outputTokens: raw.output_tokens,
     totalTokens: raw.total_tokens,
   };

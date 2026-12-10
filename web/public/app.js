@@ -1377,6 +1377,47 @@ function buildTimingSummary(timing) {
         );
       }
     }
+    const hasInputFromMeta = typeof model.totalInputTokens === 'number' && Number.isFinite(model.totalInputTokens) && model.totalInputTokens >= 0;
+    const hasCachedFromMeta = typeof model.totalCachedInputTokens === 'number' && Number.isFinite(model.totalCachedInputTokens) && model.totalCachedInputTokens >= 0;
+    const hasInputFromRequests = requests.some((r) => typeof r.inputTokens === 'number' && Number.isFinite(r.inputTokens) && r.inputTokens >= 0);
+    const hasCachedFromRequests = requests.some((r) => typeof r.cachedInputTokens === 'number' && Number.isFinite(r.cachedInputTokens) && r.cachedInputTokens >= 0);
+    const totalInputTokens = hasInputFromMeta
+      ? model.totalInputTokens
+      : requests.reduce(
+          (sum, r) =>
+            typeof r.inputTokens === 'number' && Number.isFinite(r.inputTokens) && r.inputTokens >= 0
+              ? sum + r.inputTokens
+              : sum,
+          0,
+        );
+    const totalCachedInputTokens = hasCachedFromMeta
+      ? model.totalCachedInputTokens
+      : requests.reduce(
+          (sum, r) =>
+            typeof r.cachedInputTokens === 'number' && Number.isFinite(r.cachedInputTokens) && r.cachedInputTokens >= 0
+              ? sum + r.cachedInputTokens
+              : sum,
+          0,
+        );
+    if (hasInputFromMeta || hasInputFromRequests) {
+      const totalInTok = fmtTok(totalInputTokens);
+      if (totalInTok) {
+        const hasCachedData = hasCachedFromMeta || hasCachedFromRequests;
+        if (hasCachedData) {
+          const totalCacheTok = fmtTok(totalCachedInputTokens);
+          if (totalCacheTok) {
+            const pct = totalInputTokens > 0 ? Math.round((totalCachedInputTokens / totalInputTokens) * 100) : null;
+            parts.push(
+              `${t('timing.turn')} ${totalInTok} (${t('timing.cache')} ${totalCacheTok}${typeof pct === 'number' ? ` · ${pct}%` : ''})`,
+            );
+          } else {
+            parts.push(`${t('timing.turn')} ${totalInTok}`);
+          }
+        } else {
+          parts.push(`${t('timing.turn')} ${totalInTok}`);
+        }
+      }
+    }
   }
   const toolSec = fmtSecFromMs(tools.totalMs);
   if (toolSec) parts.push(`${t('timing.tools')} ${toolSec}`);

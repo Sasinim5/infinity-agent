@@ -1227,6 +1227,7 @@ Object.assign(I18N.en, {
   'timing.generation':'gen',
   'timing.tools':'tools',
   'timing.input':'input',
+  'timing.turn':'turn',
   'timing.cache':'cache',
   'timing.total':'total',
 });
@@ -1243,6 +1244,7 @@ Object.assign(I18N.zh, {
   'timing.generation':'生成',
   'timing.tools':'工具',
   'timing.input':'输入',
+  'timing.turn':'整轮',
   'timing.cache':'缓存',
   'timing.total':'共',
 });

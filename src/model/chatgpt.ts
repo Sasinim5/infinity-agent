@@ -26,6 +26,7 @@ import {
   type OAuthFlowConfig,
 } from "./oauth";
 import { iterateSSE, truncateForError } from "./sse";
+import { extractCachedInputTokens } from "./usageCache";
 
 const CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/codex";
 const CHATGPT_TOKEN_URL = "https://auth.openai.com/oauth/token";
@@ -150,9 +151,15 @@ function buildResponsesBody(
 
 interface ResponsesUsage {
   input_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+  };
   input_tokens_details?: {
     cached_tokens?: number;
   };
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
+  cached_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
 }
@@ -163,7 +170,7 @@ function mapUsage(raw: ResponsesUsage | undefined): Usage | undefined {
   }
   return {
     inputTokens: raw.input_tokens,
-    cachedInputTokens: raw.input_tokens_details?.cached_tokens,
+    cachedInputTokens: extractCachedInputTokens(raw),
     outputTokens: raw.output_tokens,
     totalTokens: raw.total_tokens,
   };

@@ -34,6 +34,8 @@ export interface TurnTimingSummary {
   model: {
     steps: number;
     totalMs: number;
+    totalInputTokens?: number;
+    totalCachedInputTokens?: number;
     requests: Array<{
       step: number;
       totalMs: number;
@@ -159,6 +161,38 @@ export class TurnTimingCollector {
       this.prepTotalMs !== undefined
         ? this.prepTotalMs
         : Math.max(0, turnMs - modelMs - toolMs);
+    const hasInputTokens = this.modelRequests.some(
+      (item) =>
+        typeof item.inputTokens === "number" &&
+        Number.isFinite(item.inputTokens) &&
+        item.inputTokens >= 0,
+    );
+    const totalInputTokens = this.modelRequests.reduce((sum, item) => {
+      if (
+        typeof item.inputTokens === "number" &&
+        Number.isFinite(item.inputTokens) &&
+        item.inputTokens >= 0
+      ) {
+        return sum + item.inputTokens;
+      }
+      return sum;
+    }, 0);
+    const hasCachedInputTokens = this.modelRequests.some(
+      (item) =>
+        typeof item.cachedInputTokens === "number" &&
+        Number.isFinite(item.cachedInputTokens) &&
+        item.cachedInputTokens >= 0,
+    );
+    const totalCachedInputTokens = this.modelRequests.reduce((sum, item) => {
+      if (
+        typeof item.cachedInputTokens === "number" &&
+        Number.isFinite(item.cachedInputTokens) &&
+        item.cachedInputTokens >= 0
+      ) {
+        return sum + item.cachedInputTokens;
+      }
+      return sum;
+    }, 0);
     return {
       status: input.status,
       prep: {
@@ -177,6 +211,8 @@ export class TurnTimingCollector {
       model: {
         steps: this.modelRequests.length,
         totalMs: modelMs,
+        ...(hasInputTokens ? { totalInputTokens } : {}),
+        ...(hasCachedInputTokens ? { totalCachedInputTokens } : {}),
         requests: this.modelRequests,
       },
       tools: {
