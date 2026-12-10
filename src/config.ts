@@ -322,7 +322,7 @@ const defaults: AgentConfig = {
   },
   tasks: {
     maxConcurrent: 1,
-    allowWrite: false,
+    allowWrite: true,
     autoVerify: true,
     models: [],
     modelsAuto: false,
