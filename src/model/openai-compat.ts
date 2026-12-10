@@ -7,6 +7,7 @@ import type {
   Usage,
 } from "./port";
 import { fetchWithRetry } from "./retry";
+import { extractCachedInputTokens } from "./usageCache";
 
 interface OpenAICompatOptions {
   baseURL: string;
@@ -43,14 +44,22 @@ interface ChatChoice {
 
 interface ChatChunk {
   choices?: ChatChoice[];
-  usage?: {
-    prompt_tokens?: number;
-    prompt_tokens_details?: {
-      cached_tokens?: number;
-    };
-    completion_tokens?: number;
-    total_tokens?: number;
+  usage?: OpenAICompatUsage;
+}
+
+interface OpenAICompatUsage {
+  prompt_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
   };
+  input_tokens_details?: {
+    cached_tokens?: number;
+  };
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
+  cached_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
 }
 
 interface ToolCallAccumulator {
@@ -66,7 +75,7 @@ function mapUsage(raw: ChatChunk["usage"]): Usage | undefined {
   }
   return {
     inputTokens: raw.prompt_tokens,
-    cachedInputTokens: raw.prompt_tokens_details?.cached_tokens,
+    cachedInputTokens: extractCachedInputTokens(raw),
     outputTokens: raw.completion_tokens,
     totalTokens: raw.total_tokens,
   };
@@ -476,14 +485,7 @@ export class OpenAICompatModel implements ModelPort {
     }
     const payload = (await response.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
-      usage?: {
-        prompt_tokens?: number;
-        prompt_tokens_details?: {
-          cached_tokens?: number;
-        };
-        completion_tokens?: number;
-        total_tokens?: number;
-      };
+      usage?: OpenAICompatUsage;
     };
     return {
       text: payload.choices?.[0]?.message?.content ?? "",
