@@ -974,6 +974,7 @@ function createWindow() {
     width: ws.width,
     height: ws.height,
     title: APP_TITLE,
+    icon: path.join(__dirname, 'icon.png'),
     show: true,
     autoHideMenuBar: true,
     backgroundColor: '#0f1115',

@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Infinity Agent</title>
+    <link rel="icon" type="image/png" href="../icon.png" />
     <style>
       :root { color-scheme: dark; }
       * { box-sizing: border-box; }
@@ -26,10 +27,8 @@
       }
       .head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
       .logo {
-        width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center;
-        font-size: 30px; font-weight: 700; color: #f6f9ff;
-        background: linear-gradient(135deg, #6ea8ff, #8b78ff);
-        box-shadow: inset 0 0 12px rgba(255,255,255,0.18), 0 8px 18px rgba(91,103,255,0.35);
+        width: 52px; height: 52px; border-radius: 12px; display: block; object-fit: cover;
+        box-shadow: 0 8px 18px rgba(91,103,255,0.35);
       }
       .title { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.2; }
       .version { margin: 2px 0 0; color: #9fb3d8; font-size: 12px; }
@@ -97,7 +96,7 @@
   <body>
     <section id="card" class="card">
       <header class="head">
-        <div class="logo">∞</div>
+        <img class="logo" src="../icon.png" alt="" />
         <div>
           <h1 class="title">Infinity Agent</h1>
           <p class="version">v0.1.0</p>
