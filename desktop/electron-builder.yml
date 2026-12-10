@@ -6,6 +6,7 @@ directories:
 files:
   - main.cjs
   - preload.cjs
+  - icon.png
   - ui/**
 extraResources:
   - from: resources/bin
