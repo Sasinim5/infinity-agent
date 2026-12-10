@@ -12,9 +12,9 @@ extraResources:
     to: bin
   - from: ../web/public
     to: web
-icon: app-icon.png
+icon: icon.png
 win:
-  icon: app-icon.png
+  icon: icon.png
   target:
     - target: nsis
       arch:
@@ -23,7 +23,7 @@ nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
 mac:
-  icon: app-icon.png
+  icon: icon.png
   target:
     - dmg
     - zip
