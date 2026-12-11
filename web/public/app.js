@@ -1358,12 +1358,31 @@ function buildTimingSummary(timing) {
     let modelPart = `${t('timing.model')} ${requests.length}${t('timing.steps')}`;
     if (firsts.length > 0) modelPart += `: ${t('timing.first')} ${firsts.join('/')}`;
     parts.push(modelPart);
-    const tpsVals = requests
-      .map((r) => (typeof r.tokensPerSecond === 'number' && Number.isFinite(r.tokensPerSecond) ? r.tokensPerSecond : null))
-      .filter((v) => v !== null);
-    if (tpsVals.length > 0) {
-      const avg = tpsVals.reduce((s, v) => s + v, 0) / tpsVals.length;
-      parts.push(`${t('timing.generation')} ${avg.toFixed(avg >= 100 ? 0 : 1)} tok/s`);
+    const MIN_GEN_MS_FOR_RATE = 500;
+    const generationTotals = requests.reduce(
+      (acc, r) => {
+        if (
+          typeof r.outputTokens === 'number' &&
+          Number.isFinite(r.outputTokens) &&
+          r.outputTokens > 0 &&
+          typeof r.totalMs === 'number' &&
+          Number.isFinite(r.totalMs) &&
+          typeof r.timeToFirstTokenMs === 'number' &&
+          Number.isFinite(r.timeToFirstTokenMs)
+        ) {
+          const genMs = r.totalMs - r.timeToFirstTokenMs;
+          if (genMs >= MIN_GEN_MS_FOR_RATE) {
+            acc.outputTokens += r.outputTokens;
+            acc.genMs += genMs;
+          }
+        }
+        return acc;
+      },
+      { outputTokens: 0, genMs: 0 },
+    );
+    if (generationTotals.outputTokens > 0 && generationTotals.genMs > 0) {
+      const v = generationTotals.outputTokens / (generationTotals.genMs / 1000);
+      parts.push(`${t('timing.generation')} ${v.toFixed(v >= 100 ? 0 : 1)} tok/s`);
     }
     const first = requests[0] || {};
     if (typeof first.inputTokens === 'number') {
