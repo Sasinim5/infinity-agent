@@ -1239,7 +1239,7 @@ function renderHistory(topicId) {
   flushPendingTools();
   html += eph.join('');
   inner.innerHTML = html;
-  $('stream').scrollTop = $('stream').scrollHeight;
+  scrollStream(true);
 }
 /* history toolEvents carry {step, tool, ok} only — same collapsed group
    visual as live turns, but cards are header-only (no output to expand).
@@ -1552,7 +1552,7 @@ function mountLiveTurn() {
     if (!ts.topicId || (tp && ts.topicId !== tp)) continue;
     if (!ts.root.isConnected) {
       $('streamInner').appendChild(ts.root);
-      $('stream').scrollTop = $('stream').scrollHeight;
+      scrollStream(true);
     }
   }
 }
@@ -1609,7 +1609,7 @@ function onTurnSteer(msg) {
     ts.statusSlot = c.querySelector('.status-slot');
     ts.currentTextEl = null;
   }
-  if (ts.root.isConnected) $('stream').scrollTop = $('stream').scrollHeight;
+  if (ts.root.isConnected) scrollStream(true);
 }
 
 function onRouteDecided(msg) {
@@ -1666,10 +1666,31 @@ function onStreamReasoning(msg) {
     ts.reasonEl = ts.reasonSlot.querySelector('.r-body');
   }
   ts.reasonEl.textContent = ts.reasoning;
+  scrollStream();
 }
-function scrollStream() {
+/* Follow-bottom is a sticky STATE set by the user's own scrolling, not a
+   distance check after content was appended: a large chunk (tool card,
+   reasoning, final render) used to push the gap past the threshold and
+   permanently stop auto-follow. */
+let streamStick = true;
+let streamProgrammatic = false;
+function initStreamStick() {
   const s = $('stream');
-  if (s.scrollHeight - s.scrollTop - s.clientHeight < 240) s.scrollTop = s.scrollHeight;
+  if (!s || s._stickBound) return;
+  s._stickBound = true;
+  s.addEventListener('scroll', () => {
+    if (streamProgrammatic) { streamProgrammatic = false; return; }
+    streamStick = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
+  }, { passive: true });
+}
+function scrollStream(force) {
+  const s = $('stream');
+  if (!s) return;
+  initStreamStick();
+  if (force) streamStick = true;
+  if (!streamStick) return;
+  streamProgrammatic = true;
+  s.scrollTop = s.scrollHeight;
 }
 const TOOL_ICON = { read_file: 'R', list_dir: 'L', glob: 'G', grep: 'G', edit_file: 'E', write_file: 'W', shell: '$', memory_search: 'M', memory_save: 'M', memory_forget: 'M', todo_read: 'T', todo_write: 'T', log_for_user: 'U', web_search: 'W', web_fetch: 'W', kb_search: 'K', kb_read: 'K', kb_outline: 'K', kb_ingest: 'K' };
 const TOOL_CLASS = { edit_file: 'edit', write_file: 'edit', shell: 'shell', web_search: 'web', web_fetch: 'web', memory_search: 'mem', memory_save: 'mem', memory_forget: 'mem', kb_ingest: 'edit' };
@@ -2089,6 +2110,7 @@ function sendMessage(mode) {
     pendingImages.push(...imgs); renderAttachChips();
     return;
   }
+  scrollStream(true);
   renderAttachChips();
   input.value = '';
   hidePreview();
