@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { openStore, type AgentStore } from "../src/store/db";
 import { MemoryService } from "../src/memory/service";
 
@@ -15,9 +16,26 @@ afterEach(() => {
       // ignore
     }
   }
+});
+
+// Windows keeps the SQLite files locked until the test process exits, so the
+// in-process removal below can fail. Sweep leftovers from earlier runs first.
+const TMP_PREFIX = "ia_failure_obs_";
+for (const name of readdirSync(tmpdir())) {
+  if (!name.startsWith(TMP_PREFIX)) continue;
+  try {
+    rmSync(join(tmpdir(), name), { recursive: true, force: true });
+  } catch {
+    // still locked by a concurrent run — ignore
+  }
+}
+
+afterAll(async () => {
+  Bun.gc(true);
+  await new Promise((r) => setTimeout(r, 50));
   for (const dir of tempDirs.splice(0)) {
     try {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     } catch {
       // ignore
     }
@@ -25,13 +43,7 @@ afterEach(() => {
 });
 
 async function makeStore(): Promise<AgentStore> {
-  const dir = resolve(
-    process.cwd(),
-    "tests",
-    "__tmp_failure_obs__",
-    `${Date.now()}_${Math.random().toString(16).slice(2)}`,
-  );
-  mkdirSync(dir, { recursive: true });
+  const dir = mkdtempSync(join(tmpdir(), TMP_PREFIX));
   tempDirs.push(dir);
   const store = await openStore(dir);
   stores.push(store);

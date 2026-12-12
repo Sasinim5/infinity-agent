@@ -7,3 +7,5 @@ docs/
 *.db
 *.db-wal
 *.db-shm
+build-desktop.bat
+
