@@ -224,7 +224,7 @@ export class TaskService {
   onTaskEvent?: (event: {
     sessionId: string;
     taskId: number;
-    state: "running" | "done" | "failed" | "canceled";
+    state: "running" | "done" | "failed" | "canceled" | "accepted" | "revised";
     inboxTopicId?: string;
     summary?: string;
   }) => void;
@@ -782,6 +782,8 @@ export class TaskService {
     } catch {
       return `task #${task.id} is no longer pending_review (status changed concurrently)`;
     }
+    // Re-queued: notify the UI so the task list leaves pending_review (frontend reloads on any event).
+    this.onTaskEvent?.({ sessionId: task.session_id, taskId: task.id, state: "revised" });
     void this.runScheduler();
     return `task #${task.id} continued (${continueN}/${MAX_CONTINUES}) with context update (${changed.length} changed file(s))`;
   }
@@ -920,6 +922,7 @@ export class TaskService {
       } catch {
         return `task #${id} is no longer pending_review (status changed concurrently)`;
       }
+      this.onTaskEvent?.({ sessionId: task.session_id, taskId: id, state: "accepted" });
       return `task #${id} accepted`;
     }
     if (verdict === "continue") {
@@ -963,6 +966,7 @@ export class TaskService {
     } catch {
       return `task #${id} is no longer pending_review (status changed concurrently)`;
     }
+    this.onTaskEvent?.({ sessionId: task.session_id, taskId: id, state: "revised" });
     void this.runScheduler();
     return `task #${id} sent back for revision ${revision}/${MAX_REVISIONS}`;
   }
