@@ -808,6 +808,14 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "verify_commands")) {
     db.exec("ALTER TABLE tasks ADD COLUMN verify_commands TEXT NULL");
   }
+  // Supervisor scoping: the chain (user-message cycle) and the in-progress
+  // todo a task was dispatched under. NULL for legacy rows = "not current".
+  if (!hasColumn(db, "tasks", "chain_id")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN chain_id TEXT NULL");
+  }
+  if (!hasColumn(db, "tasks", "todo_ref")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN todo_ref TEXT NULL");
+  }
   if (!hasColumn(db, "kb_domains", "build_state")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
   }

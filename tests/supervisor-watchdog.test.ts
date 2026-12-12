@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  collectChainTaskSignals,
   collectUnsteeredFailureSignals,
   planSupervisorAction,
   type SupervisorHealthOutput,
@@ -666,5 +667,83 @@ describe("C) safe failure", () => {
     );
     expect(capped.stopChain).toBe(true);
     expect(capped.callActions.some((x) => x.id === "model:hard" && x.action === "terminate")).toBe(true);
+  });
+});
+
+const noTodo = {
+  openTodoCount: 0,
+  doneTodoCount: 0,
+  totalTodoCount: 0,
+  hasOpenNonBlockedTodos: false,
+  openTodoItems: [],
+};
+
+describe("chain-scoped task signals", () => {
+  test("old-chain failed tasks are ignored, current-chain ones reported", () => {
+    const sig = collectChainTaskSignals(
+      [
+        { id: 1, status: "failed", chain_id: "c_old" },
+        { id: 2, status: "cancelled", chain_id: null },
+        { id: 3, status: "failed", chain_id: "c_now" },
+        { id: 4, status: "completed", chain_id: "c_now" },
+      ],
+      "c_now",
+    );
+    expect(sig).toEqual(["task #3 is failed and needs handling"]);
+  });
+
+  test("pending_review counts regardless of chain", () => {
+    const sig = collectChainTaskSignals([{ id: 9, status: "pending_review", chain_id: "c_old" }], "c_now");
+    expect(sig).toEqual(["task #9 is pending_review and awaits verification"]);
+  });
+
+  test("no current chain: only pending_review", () => {
+    const sig = collectChainTaskSignals(
+      [
+        { id: 1, status: "failed", chain_id: null },
+        { id: 2, status: "pending_review", chain_id: null },
+      ],
+      null,
+    );
+    expect(sig).toEqual(["task #2 is pending_review and awaits verification"]);
+  });
+});
+
+describe("no-todo turn end", () => {
+  test("task anomaly without todos -> notice, no continuation", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({ ...noTodo, turnJustEnded: true, taskAnomalySignals: ["task #3 is failed and needs handling"] }),
+      cfg,
+      null,
+    );
+    expect(planned.shouldRunCheck).toBe(true);
+    expect(planned.continuationMessage).toBeNull();
+    expect(planned.noticeMessage).toContain("task #3");
+  });
+
+  test("no todos and no signals -> nothing", () => {
+    const planned = planSupervisorAction(baseSnapshot({ ...noTodo, turnJustEnded: true }), cfg, null);
+    expect(planned.continuationMessage).toBeNull();
+    expect(planned.noticeMessage).toBeNull();
+  });
+
+  test("user-stopped chain -> no notice", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({ ...noTodo, turnJustEnded: true, chainStoppedUntilUser: true, taskAnomalySignals: ["task #3 is failed and needs handling"] }),
+      cfg,
+      null,
+    );
+    expect(planned.noticeMessage).toBeNull();
+    expect(planned.continuationMessage).toBeNull();
+  });
+
+  test("with open todos -> continuation, not notice", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({ turnJustEnded: true, taskAnomalySignals: ["task #3 is failed and needs handling"] }),
+      cfg,
+      null,
+    );
+    expect(planned.continuationMessage).not.toBeNull();
+    expect(planned.noticeMessage).toBeNull();
   });
 });

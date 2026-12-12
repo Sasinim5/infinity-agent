@@ -79,6 +79,9 @@ export interface SupervisorPlanResult {
   observationsForMain: string[];
   continuationMessage: string | null;
   steerMessage: string | null;
+  /** Visible reminder for the main conversation when there are no open todos
+   * (nothing to auto-continue into) but the current chain has task anomalies. */
+  noticeMessage: string | null;
   continuationOrigin: SupervisorOrigin | null;
   callActions: Array<{
     id: string;
@@ -91,6 +94,38 @@ export interface SupervisorPlanResult {
   }>;
   nextCheckSeconds: number | null;
   stopChain: boolean;
+}
+
+export interface TaskSignalRow {
+  id: number | string;
+  status: string;
+  chain_id?: string | null;
+}
+
+/**
+ * Task anomaly signals scoped to the current auto-continue chain.
+ * - Finished-bad tasks (failed/interrupted/cancelled) only count when they
+ *   were spawned in the current chain; old chains' leftovers are ignored.
+ * - pending_review tasks always count (regardless of chain) so a verification
+ *   is never silently dropped.
+ */
+export function collectChainTaskSignals(
+  tasks: TaskSignalRow[],
+  currentChainId: string | null,
+): string[] {
+  const out: string[] = [];
+  for (const task of tasks) {
+    if (task.status === "pending_review") {
+      out.push(`task #${task.id} is pending_review and awaits verification`);
+      continue;
+    }
+    if (task.status === "failed" || task.status === "interrupted" || task.status === "cancelled") {
+      if (currentChainId && task.chain_id === currentChainId) {
+        out.push(`task #${task.id} is ${task.status} and needs handling`);
+      }
+    }
+  }
+  return out;
 }
 
 function normalizeSteerSignal(signal: string): string {
@@ -366,6 +401,7 @@ export function planSupervisorAction(
       observationsForMain: [],
       continuationMessage: null,
       steerMessage: null,
+      noticeMessage: null,
       continuationOrigin: null,
       callActions: hardTerminationsNow,
       rejectedTerminations: [],
@@ -471,6 +507,17 @@ export function planSupervisorAction(
     !railStopsSteer(snapshot)
       ? `[Supervisor] Observations: ${[...new Set(snapshot.repeatedFailureSignals)].join(" | ")}`
       : null;
+  // No open todos: never auto-continue (no defined next step), but surface
+  // current-chain task anomalies as a visible reminder at turn end.
+  const noticeMessage =
+    canObserveMain &&
+    !snapshot.turnRunning &&
+    snapshot.turnJustEnded &&
+    !snapshot.hasOpenNonBlockedTodos &&
+    !continuationMessage &&
+    snapshot.taskAnomalySignals.length > 0
+      ? `[巡查员] ${[...new Set(snapshot.taskAnomalySignals)].join(" | ")}`
+      : null;
   const anomaly =
     snapshot.repeatedFailureSignals.length > 0 ||
     snapshot.taskAnomalySignals.length > 0 ||
@@ -492,6 +539,7 @@ export function planSupervisorAction(
     observationsForMain,
     continuationMessage,
     steerMessage,
+    noticeMessage,
     continuationOrigin: continuationMessage ? "system" : null,
     callActions,
     rejectedTerminations,

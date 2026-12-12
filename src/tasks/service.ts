@@ -15,7 +15,7 @@ import type { KbService } from "../kb/service";
 import type { McpManager } from "../mcp/manager";
 import { ToolRegistry } from "../tools";
 import { buildMainContext } from "../context/builder";
-import { topicTitleFromMessage } from "../topics/topics";
+import { parseTopicTodos, topicTitleFromMessage } from "../topics/topics";
 
 interface TaskRow {
   id: number;
@@ -30,6 +30,8 @@ interface TaskRow {
   batch_id: string | null;
   facts_json: string | null;
   verify_commands: string | null;
+  chain_id?: string | null;
+  todo_ref?: string | null;
   model_spec: string | null;
   model_name: string | null;
   /** Explicit execution-round identity (REVIEW IA-004): bumped on every
@@ -439,12 +441,18 @@ export class TaskService {
   createTask(sessionId: string, parentTopicId: string, prompt: string, modelSpec?: string | null, batchId?: string | null, verifyCommands?: string[] | null): number {
     const topic = this.store.createTopic(sessionId, topicTitleFromMessage(prompt));
     const ts = nowIso();
+    // Supervisor scoping: stamp the parent's current chain and in-progress todo.
+    const chainId = this.store.getSupervisorChain(parentTopicId)?.chain_id ?? null;
+    const parentTopic = this.store.getTopic(parentTopicId);
+    const todoRef = parentTopic
+      ? parseTopicTodos(parentTopic).find((todo) => todo.status === "in_progress")?.content.slice(0, 200) ?? null
+      : null;
     this.store.db
       .query(
-        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, batch_id, verify_commands, created_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7, ?8, ?9)`,
+        `INSERT INTO tasks(session_id, parent_topic_id, topic_id, prompt, status, result, model_spec, batch_id, verify_commands, chain_id, todo_ref, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
       )
-      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, batchId ?? null, verifyCommands ? JSON.stringify(verifyCommands) : null, ts, ts);
+      .run(sessionId, parentTopicId, topic.id, prompt, modelSpec ?? null, batchId ?? null, verifyCommands ? JSON.stringify(verifyCommands) : null, chainId, todoRef, ts, ts);
     const row = this.store.db
       .query("SELECT last_insert_rowid() as id")
       .get() as { id: number };

@@ -13,6 +13,7 @@ import {
   type TodoProgressSnapshot,
 } from "./autoContinue";
 import {
+  collectChainTaskSignals,
   collectUnsteeredFailureSignals,
   planSupervisorAction,
   type RunningCallSnapshot,
@@ -447,6 +448,9 @@ function broadcastSupervisorChanged(
 function estimateTokenCount(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
+
+// Dedupe no-todo reminders: identical notice is not re-posted every turn.
+const lastNoticeByTopic = new Map<string, string>();
 
 function appendSupervisorNotice(
   ctx: AppContext,
@@ -1250,6 +1254,10 @@ async function runSupervisorHealthCheck(input: {
       pendingProgressSummaries.delete(key);
     }
   }
+  if (plan.noticeMessage && lastNoticeByTopic.get(key) !== plan.noticeMessage) {
+    lastNoticeByTopic.set(key, plan.noticeMessage);
+    appendSupervisorNotice(ctx, hub, topic, plan.noticeMessage, {});
+  }
   if (plan.steerMessage && turnRunning) {
     const activeTurn = activeTurns.get(lockKey(session.id, topic.id));
     const runtime = ctx.runtimes.get(session.id);
@@ -1298,6 +1306,7 @@ async function runTurn(
   const startedToolCalls: Array<{ callId: string; name: string }> = [];
   const failureCounter = new Map<string, number>();
   const repeatedFailureSignals: string[] = [];
+  let chainOpenedForTopicId: string | null = null;
 
   const events: TurnEvents = {
     onContent: (chunk) => {
@@ -1562,6 +1571,27 @@ async function runTurn(
     },
   };
 
+  // A user message opens a new chain BEFORE the turn runs, so tasks spawned
+  // in this very turn are stamped with this chain's id (not the previous one).
+  if (origin === "user") {
+    const startTopic = forceTopic ?? runtime.state.currentTopic;
+    if (startTopic) {
+      chainOpenedForTopicId = startTopic.id;
+      resetChainOnUserMessage(sessionId, startTopic.id);
+      ctx.store.upsertSupervisorChain({
+        topicId: startTopic.id,
+        sessionId,
+        chainId: `c_${startTopic.id}_${Date.now()}`,
+        goalText: text,
+        amendments: [],
+        startedAt: new Date().toISOString(),
+        stoppedUntilUser: false,
+        continuationTurns: 0,
+        supervisorState: "ok",
+        supervisorError: null,
+      });
+    }
+  }
   try {
     await runtime.handleUserMessage(text, events, {
       forceTopic,
@@ -1661,7 +1691,9 @@ async function runTurn(
     });
     pendingProgressSummaries.set(chainK, noticeText);
   }
-  if (origin === "user") {
+  // Fallback: the topic was only resolved during the turn (new/switched
+  // topic), so no chain was opened up front — open it now.
+  if (origin === "user" && chainOpenedForTopicId !== topic.id && !active?.userStopped) {
     resetChainOnUserMessage(sessionId, topic.id);
     ctx.store.upsertSupervisorChain({
       topicId: topic.id,
@@ -1723,7 +1755,13 @@ async function runTurn(
   if (!ctx.config.agent.autoContinue) {
     return;
   }
-  if (progress.total === 0) {
+  const currentChainId = ctx.store.getSupervisorChain(topic.id)?.chain_id ?? null;
+  const taskSignals = collectChainTaskSignals(
+    ctx.taskService.listTasks(sessionId).filter((task) => task.parent_topic_id === topic.id),
+    currentChainId,
+  );
+  // No todos and nothing from the current chain to report: skip (no model call).
+  if (progress.total === 0 && taskSignals.length === 0 && repeatedFailureSignals.length === 0) {
     return;
   }
   const elapsedMinutes = (Date.now() - chain.startedAt) / 60000;
@@ -1737,15 +1775,6 @@ async function runTurn(
   }
   if (errorText) {
     return;
-  }
-  const taskSignals: string[] = [];
-  const taskRows = ctx.taskService.listTasks(sessionId).filter((task) => task.parent_topic_id === topic.id);
-  for (const task of taskRows) {
-    if (task.status === "failed" || task.status === "interrupted" || task.status === "cancelled") {
-      taskSignals.push(`task #${task.id} is ${task.status} and needs handling`);
-    } else if (task.status === "pending_review") {
-      taskSignals.push(`task #${task.id} is pending_review and awaits verification`);
-    }
   }
   await runSupervisorHealthCheck({
     ctx,
