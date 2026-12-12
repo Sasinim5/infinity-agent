@@ -16,6 +16,19 @@ import type { McpManager } from "../mcp/manager";
 import { ToolRegistry } from "../tools";
 import { buildMainContext } from "../context/builder";
 import { parseTopicTodos, topicTitleFromMessage } from "../topics/topics";
+import { compactTurnSegments, pushTextSegment, type PersistedTurnSegment } from "../app/turnSegments";
+
+/** Compact the process record but keep the final report (text after the last
+ *  tool call) untruncated — it is the result the user must be able to read. */
+export function buildTaskSegments(segments: PersistedTurnSegment[]): PersistedTurnSegment[] {
+  let lastTool = -1;
+  segments.forEach((s, i) => {
+    if (s.type === "tool") lastTool = i;
+  });
+  const process = compactTurnSegments(segments.slice(0, lastTool + 1), { maxSegments: 600, maxChars: 60000 });
+  const tail = segments.slice(lastTool + 1).filter((s) => s.type !== "text" || s.text.trim());
+  return [...process, ...tail];
+}
 
 interface TaskRow {
   id: number;
@@ -1232,6 +1245,9 @@ export class TaskService {
     });
     let resultText = "";
     let finalReasoning = "";
+    // Same process record the main chat persists, so the task topic replays
+    // text + tool calls in order instead of only the final report.
+    const taskSegments: PersistedTurnSegment[] = [];
     const makeTaskToolCallId = (callId: string): string => `task:${task.id}:tool:${callId}`;
     const makeTaskModelCallId = (step: number): string => `task:${task.id}:model:${step}`;
     try {
@@ -1274,6 +1290,7 @@ export class TaskService {
         showReasoning: this.showReasoning,
         onContent: (text) => {
           resultText += text;
+          pushTextSegment(taskSegments, text);
           this.emitLive(task, "content.delta", { text });
         },
         onReasoning: (text) => {
@@ -1342,6 +1359,14 @@ export class TaskService {
             argumentsText: truncate(event.argumentsText, 20000),
             result: truncate(event.result, 20000),
             isError: event.isError,
+            durationMs: event.durationMs,
+          });
+          taskSegments.push({
+            type: "tool",
+            callId: event.callId,
+            tool: event.name,
+            argsSummary: truncate(event.argumentsText.replace(/\s+/g, " ").trim(), 300),
+            ok: !event.isError,
             durationMs: event.durationMs,
           });
           this.emitLive(task, "tool.end", {
@@ -1457,7 +1482,14 @@ export class TaskService {
       tokenEstimate: estimateTokens(resultText),
       // Persist the actual per-task model so the topic view shows it instead of
       // falling back to the current main model label.
-      meta: { model: taskModel.name, mem: 0, conflictCheck: 0 },
+      meta: {
+        model: taskModel.name,
+        mem: 0,
+        conflictCheck: 0,
+        ...(taskSegments.some((s) => s.type === "tool")
+          ? { segments: buildTaskSegments(taskSegments) }
+          : {}),
+      },
     });
     // IA-004: stamp the report with the attempt that produced it — restart
     // recovery trusts this identity, not message timestamps.

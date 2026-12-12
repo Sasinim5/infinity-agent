@@ -244,6 +244,49 @@ export async function tryAutoTaskVerifyTurn(
   return true;
 }
 
+/** Task ids whose turn-end auto-verify fallback already fired (once per task). */
+const autoVerifyFallbackFired = new Set<number>();
+
+function scheduleAutoVerifyFallback(
+  ctx: AppContext,
+  hub: Hub,
+  approvals: ApprovalRegistry,
+  sessionId: string,
+  topicId: string,
+): void {
+  const pending = ctx.taskService
+    .listTasks(sessionId)
+    .filter(
+      (task) =>
+        task.parent_topic_id === topicId &&
+        task.status === "pending_review" &&
+        !autoVerifyFallbackFired.has(task.id),
+    );
+  for (const task of pending) {
+    const verifyText = ctx.taskService.batchVerificationText({ taskId: task.id, sessionId });
+    if (!verifyText) {
+      // batchmates still running — the batch's own completion event verifies it.
+      continue;
+    }
+    autoVerifyFallbackFired.add(task.id);
+    // Defer one tick so this turn's lock/queue drain fully settles first.
+    setTimeout(() => {
+      const fresh = ctx.taskService.getTask(task.id, sessionId);
+      if (fresh?.status !== "pending_review") {
+        return;
+      }
+      void tryAutoTaskVerifyTurn(ctx, hub, approvals, sessionId, topicId, verifyText).then((started) => {
+        if (!started) {
+          // Still busy (e.g. a queued message started) — allow a later turn end to retry.
+          autoVerifyFallbackFired.delete(task.id);
+        }
+      });
+    }, 0);
+    // One verification turn covers the whole batch text; stop after the first.
+    return;
+  }
+}
+
 /** Per-session FIFO of messages sent while a turn is running (busy no longer rejects). */
 const pendingSends = new Map<
   string,
@@ -1675,6 +1718,14 @@ async function runTurn(
   }
   markChainActivity(sessionId, topic.id);
   broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
+  // Auto-verify fallback: a task that finished while this topic was busy had
+  // its auto-verify turn refused (tryAutoTaskVerifyTurn → busy). Its inbox
+  // notice is injected mid-turn when possible; if it is still pending_review
+  // once the turn ends, start the verification turn now. Once per task id so
+  // a verify turn that skips task_verify can never loop. Not after a user Stop.
+  if (!endedByUserStop && ctx.config.tasks.autoVerify) {
+    scheduleAutoVerifyFallback(ctx, hub, approvals, sessionId, topic.id);
+  }
   const chainK = chainKey(sessionId, topic.id);
   const turnUserMessageId = ctx.store.getLastUserMessageId(topic.id);
   const progressSummary = summarizeTurnProgress(ctx, topic.id, turnUserMessageId);

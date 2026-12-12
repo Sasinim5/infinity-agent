@@ -2795,15 +2795,21 @@ function onTaskEvent(msg) {
     loadKbSuggestions(); // build_state transitions (building -> built)
     if (msg.state === 'done' || msg.state === 'failed') {
       // task finished: drop the live buffer and reload persisted history
+      let viewingTaskTopic = false;
       if (state.taskLive) {
         for (const key of Object.keys(state.taskLive)) {
-          if (state.taskLive[key].taskId === msg.taskId) delete state.taskLive[key];
+          if (state.taskLive[key].taskId === msg.taskId) {
+            if (key === curTopicId()) viewingTaskTopic = true;
+            delete state.taskLive[key];
+          }
         }
       }
       loadTopics(msg.sessionId);
       const lf = state.liveFinal && state.liveFinal[msg.sessionId];
       const lfHolds = lf && lf.topicId === curTopicId() && lf.root && lf.root.isConnected;
-      if (!hasActiveTurn(msg.sessionId) && curTopicId() && !lfHolds) loadMessages(curTopicId());
+      // The task topic never hosts the main turn, so it can always reload —
+      // otherwise the live buffer is dropped and the final report never shows.
+      if (curTopicId() && (viewingTaskTopic || (!hasActiveTurn(msg.sessionId) && !lfHolds))) loadMessages(curTopicId());
     }
   }
   if (msg.summary) toast(esc(msg.summary), msg.state === 'failed' ? 'error' : undefined);
