@@ -1598,8 +1598,17 @@ function onTurnSteer(msg) {
   u.className = 'msg user';
   u.innerHTML = `<div class="avatar">Y</div><div class="msg-body"><div class="bubble"><div class="md">${md(msg.text)}</div></div><div class="steer-tag">${t('turn.steerBadge')}</div></div>`;
   ts.root.appendChild(u);
-  /* keep chronology: the assistant stream continues BELOW the interjection */
-  if (ts.assistantEl) ts.root.appendChild(ts.assistantEl);
+  /* keep chronology: output so far stays ABOVE the interjection; further
+     output streams into a continuation block BELOW it */
+  if (ts.assistantEl) {
+    const c = document.createElement('div');
+    c.className = 'msg assistant steer-cont';
+    c.innerHTML = `<div class="avatar">∞</div><div class="msg-body"><div class="blocks"></div><div class="status-slot"></div></div>`;
+    ts.root.appendChild(c);
+    ts.blocksEl = c.querySelector('.blocks');
+    ts.statusSlot = c.querySelector('.status-slot');
+    ts.currentTextEl = null;
+  }
   if (ts.root.isConnected) $('stream').scrollTop = $('stream').scrollHeight;
 }
 

@@ -61,6 +61,8 @@ interface ActiveTurn {
   autoContinue?: {
     before: TodoProgressSnapshot;
   };
+  /** Set by handleMessageAbort: the user pressed Stop on this turn. */
+  userStopped?: boolean;
 }
 
 /**
@@ -1599,8 +1601,11 @@ async function runTurn(
     }
   }
 
+  if (active?.userStopped) {
+    endedByUserStop = true;
+  }
   if (errorText) {
-    endedByUserStop = /aborted/i.test(errorText);
+    endedByUserStop = endedByUserStop || /aborted/i.test(errorText);
     hub.broadcast({ type: "turn.error", sessionId, turnId, error: redactSecrets(errorText) });
   } else {
     const topic = forceTopic ?? runtime.state.currentTopic;
@@ -1670,6 +1675,15 @@ async function runTurn(
       supervisorState: "ok",
       supervisorError: null,
     });
+  }
+  // Manual Stop means stop: the user-origin reset above must not re-arm the
+  // chain, and the supervisor must not auto-continue into the next todo.
+  if (active?.userStopped) {
+    stopChainUntilNextUser(sessionId, topic.id);
+    cancelCountdown(sessionId, topic.id);
+    ctx.store.patchSupervisorChain(topic.id, { stoppedUntilUser: true });
+    broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
+    return;
   }
 
   const chain = getOrCreateChain(sessionId, topic.id);
@@ -1769,6 +1783,7 @@ function handleMessageAbort(
     );
     return;
   }
+  lock.userStopped = true;
   const runtime = ctx.runtimes.get(sessionId);
   runtime?.abortActiveTurn(lock.topicId ?? undefined);
   if (lock.topicId) {

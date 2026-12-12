@@ -1095,6 +1095,10 @@ export class SessionRuntime {
       let reasoning = "";
       let streamedAnswer = "";
       let streamedReasoning = "";
+      // Portion of streamedAnswer / turnSegments already persisted as a
+      // partial assistant message ahead of a user steer interjection.
+      let flushedAnswerLen = 0;
+      let flushedSegmentCount = 0;
       let usage: Usage | undefined;
       let steps = 1;
       let toolCalls = 0;
@@ -1224,6 +1228,28 @@ export class SessionRuntime {
             const steers = this.drainSteer(topic.id);
             const parts: string[] = [];
             if (steers.length > 0) {
+              // Persist the assistant output produced so far as its own message
+              // BEFORE the interjection, so reloaded history keeps the live UI
+              // order (answer-so-far → user interjection → rest of the turn).
+              const userSteerPresent = steers.some((s) => s.origin !== "system");
+              const partialText = streamedAnswer.slice(flushedAnswerLen);
+              const partialSegments = turnSegments.slice(flushedSegmentCount);
+              if (userSteerPresent && (partialText.trim() || partialSegments.length > 0)) {
+                store.addMessage({
+                  sessionId: session.id,
+                  topicId: topic.id,
+                  role: "assistant",
+                  content: partialText.trim() ? partialText : "…",
+                  tokenEstimate: estimateTokens(partialText),
+                  meta: {
+                    model: this.ctx.currentMainModel,
+                    partialBeforeSteer: true,
+                    segments: compactTurnSegments(partialSegments),
+                  },
+                });
+                flushedAnswerLen = streamedAnswer.length;
+                flushedSegmentCount = turnSegments.length;
+              }
               const userInterjections: string[] = [];
               const supervisorSteers: string[] = [];
               for (const item of steers) {
@@ -1331,7 +1357,13 @@ export class SessionRuntime {
       events.onContent("\n");
       const abortReason = this.abortReasons.get(topic.id);
       this.abortReasons.delete(topic.id);
-      const persistedAnswer = streamedAnswer.trim() ? streamedAnswer : answer;
+      const fullAnswer = streamedAnswer.trim() ? streamedAnswer : answer;
+      // When part of the turn was already persisted ahead of a steer, store
+      // only the remainder here (the full text still feeds the exchange chunk).
+      const persistedAnswer =
+        flushedAnswerLen > 0 || flushedSegmentCount > 0
+          ? streamedAnswer.slice(flushedAnswerLen)
+          : fullAnswer;
       const persistedReasoning = reasoning || streamedReasoning || null;
       const persistedTiming =
         timingSummary ??
@@ -1379,7 +1411,7 @@ export class SessionRuntime {
           mem: memoryInjection.injectedCount,
           conflictCheck: memoryInjection.conflictCheckCount,
           timing: persistedTiming,
-          segments: compactTurnSegments(turnSegments),
+          segments: compactTurnSegments(turnSegments.slice(flushedSegmentCount)),
         };
         assistantMessageId = store.addMessage({
           sessionId: session.id,
@@ -1394,14 +1426,14 @@ export class SessionRuntime {
           },
         });
       }
-      if (persistedAnswer.trim()) {
+      if (fullAnswer.trim()) {
         memoryService.insertExchangeChunk({
           sessionId: session.id,
           topicId: topic.id,
           userMessageId,
           assistantMessageId,
           userText: input,
-          assistantText: persistedAnswer,
+          assistantText: fullAnswer,
           cwd: session.cwd,
           speakerLabel: turnOrigin === "system" ? "system" : "user",
           source: turnOrigin === "system" ? "system_turn" : undefined,
