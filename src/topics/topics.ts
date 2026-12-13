@@ -30,6 +30,44 @@ export function buildTopicRepresentationText(
   return lines.join("\n");
 }
 
+export type WorkingStateTurnInput = {
+  answer: string;
+  tools: Array<{ tool: string; argsSummary: string; ok: boolean }>;
+  todos: Array<{ content: string; status: string; blocker?: string }>;
+};
+
+const WRITE_TOOL_PATTERN = /(edit_file|write_file|shell|script_create|script_patch|scene_save|write_text)/;
+
+/** Turn-end working_state refresh is worth an aux call only when the turn
+    left open todos or touched files/commands — chat turns stay free. */
+export function shouldRefreshWorkingState(input: WorkingStateTurnInput): boolean {
+  const open = input.todos.some((t) => t.status === "pending" || t.status === "in_progress" || t.status === "blocked");
+  return open || input.tools.some((t) => WRITE_TOOL_PATTERN.test(t.tool));
+}
+
+export function buildWorkingStatePrompt(
+  previous: string,
+  input: WorkingStateTurnInput,
+  maxToolLines = 60,
+): string {
+  const tools = input.tools.slice(-maxToolLines).map(
+    (t) => `- ${t.ok ? "ok" : "FAILED"} ${t.tool} ${t.argsSummary.slice(0, 240)}`,
+  );
+  const todos = input.todos.map(
+    (t) => `- [${t.status}] ${t.content}${t.blocker ? ` (blocker: ${t.blocker})` : ""}`,
+  );
+  return [
+    "Update the task working_state so the NEXT turn can resume WITHOUT re-verifying from scratch.",
+    "Output plain text only (no JSON, no fences), <= 400 words, in the same language as the previous turn's answer.",
+    "Must cover: current goal; files changed / commands run this turn (concrete paths); verification results (what passed / FAILED); latest commit hash if any; exact next step.",
+    "Drop facts from the previous working_state that this turn superseded (e.g. old commit hashes, finished steps).",
+    `Previous working_state:\n${previous || "(empty)"}`,
+    `Open todos:\n${todos.join("\n") || "(none)"}`,
+    `Tool calls this turn (oldest first${input.tools.length > maxToolLines ? `, last ${maxToolLines} of ${input.tools.length}` : ""}):\n${tools.join("\n") || "(none)"}`,
+    `Final answer this turn:\n${input.answer.slice(0, 4000)}`,
+  ].join("\n\n");
+}
+
 export function parseTopicCard(topic: TopicRow): TopicCard {
   try {
     const parsed = JSON.parse(topic.card_json) as Partial<TopicCard>;
@@ -200,6 +238,47 @@ export class TopicService {
       .finally(() => {
         this.cardRunning.delete(topicId);
       });
+  }
+
+  private readonly workingStateRunning = new Set<string>();
+
+  /** Refresh working_state at turn end (not only at compaction) so a
+      continuation turn reads current progress instead of a stale summary.
+      Failure keeps the old state and only warns. */
+  scheduleWorkingStateUpdate(topicId: string, input: WorkingStateTurnInput): void {
+    if (!shouldRefreshWorkingState(input)) {
+      return;
+    }
+    if (!this.resolveModel()?.available) {
+      return;
+    }
+    // Compaction writes working_state too; let it win rather than race.
+    if (this.workingStateRunning.has(topicId) || this.compactionRunning.has(topicId)) {
+      return;
+    }
+    this.workingStateRunning.add(topicId);
+    void this.generateWorkingState(topicId, input)
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.showWarnings?.(`[warn] working_state update failed: ${message}`);
+      })
+      .finally(() => {
+        this.workingStateRunning.delete(topicId);
+      });
+  }
+
+  private async generateWorkingState(topicId: string, input: WorkingStateTurnInput): Promise<void> {
+    const topic = this.store.getTopic(topicId);
+    if (!topic) {
+      return;
+    }
+    const prompt = buildWorkingStatePrompt(topic.working_state ?? "", input);
+    const result = await this.resolveModel()!.complete([{ role: "user", content: prompt }]);
+    const text = result.text.replace(/^```\w*\n?|```$/g, "").trim();
+    if (!text || this.compactionRunning.has(topicId)) {
+      return;
+    }
+    this.store.updateTopicWorkingState(topicId, redactSecrets(text).slice(0, 4000));
   }
 
   consumeCompactionNotice(topicId: string): number {

@@ -1495,6 +1495,15 @@ export class SessionRuntime {
 
       await topicService.refreshTopicRepresentation(topic.id);
       topicService.scheduleTopicCardUpdate(topic.id);
+      if (fullAnswer.trim()) {
+        topicService.scheduleWorkingStateUpdate(topic.id, {
+          answer: fullAnswer,
+          tools: turnSegments
+            .filter((s): s is Extract<PersistedTurnSegment, { type: "tool" }> => s.type === "tool")
+            .map((s) => ({ tool: s.tool, argsSummary: s.argsSummary, ok: s.ok })),
+          todos: topicService.getTopicTodos(topic.id),
+        });
+      }
       topicService.maybeStartBackgroundCompaction(topic.id);
       const latestTopic = store.getTopic(topic.id);
       if (latestTopic && !parallel) {
