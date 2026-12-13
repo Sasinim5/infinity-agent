@@ -1674,23 +1674,37 @@ export async function handleRest(
         typeof body?.streakBlock === "number" && body.streakBlock >= 3
           ? Math.floor(body.streakBlock)
           : undefined;
-      if (streakWarn === undefined && streakBlock === undefined) {
-        return jsonError("streakWarn (>=2) and/or streakBlock (>=3) required", 400);
+      const maxSteps =
+        typeof body?.maxSteps === "number" &&
+        Number.isFinite(body.maxSteps) &&
+        body.maxSteps >= 5 &&
+        body.maxSteps <= 200
+          ? Math.floor(body.maxSteps)
+          : undefined;
+      if (streakWarn === undefined && streakBlock === undefined && maxSteps === undefined) {
+        return jsonError("streakWarn (>=2) and/or streakBlock (>=3) and/or maxSteps (5-200) required", 400);
       }
       const nextWarn = streakWarn ?? ctx.config.agent.streakWarn;
       const nextBlock = streakBlock ?? ctx.config.agent.streakBlock;
       if (nextBlock <= nextWarn) {
         return jsonError("streakBlock must be greater than streakWarn", 400);
       }
+      const nextMaxSteps = maxSteps ?? ctx.config.agent.maxSteps;
+      // Hot: main turns read ctx.config.agent.maxSteps per turn; TaskService
+      // reads it through a getter per task run.
       ctx.config.agent.streakWarn = nextWarn;
       ctx.config.agent.streakBlock = nextBlock;
+      ctx.config.agent.maxSteps = nextMaxSteps;
       await patchConfigFile(ctx, (raw) => {
         const agent = ensureObject(raw, "agent");
         agent.streakWarn = nextWarn;
         agent.streakBlock = nextBlock;
+        if (maxSteps !== undefined) {
+          agent.maxSteps = nextMaxSteps;
+        }
       });
       hub.broadcast({ type: "config.changed", keys: ["agent"] });
-      return json({ streakWarn: nextWarn, streakBlock: nextBlock });
+      return json({ streakWarn: nextWarn, streakBlock: nextBlock, maxSteps: nextMaxSteps });
     }
     if (path === "/api/config/tools" && method === "PUT") {
       const body = await readJsonBody(req);

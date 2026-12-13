@@ -204,7 +204,11 @@ export class TaskService {
   private readonly config: TasksConfig;
   private readonly memoryService: MemoryService;
   private readonly resolveKbService: (sessionId: string) => KbService;
-  private readonly agentMaxSteps: number;
+  private readonly agentMaxStepsSource: number | (() => number);
+  private get agentMaxSteps(): number {
+    const v = this.agentMaxStepsSource;
+    return typeof v === "function" ? v() : v;
+  }
   private readonly streakWarn: number;
   private readonly streakBlock: number;
   private readonly showReasoning: boolean;
@@ -316,7 +320,7 @@ export class TaskService {
     config: TasksConfig;
     memoryService: MemoryService;
     resolveKbService: (sessionId: string) => KbService;
-    agentMaxSteps: number;
+    agentMaxSteps: number | (() => number);
     streakWarn?: number;
     streakBlock?: number;
     showReasoning: boolean;
@@ -344,7 +348,7 @@ export class TaskService {
     this.config = input.config;
     this.memoryService = input.memoryService;
     this.resolveKbService = input.resolveKbService;
-    this.agentMaxSteps = input.agentMaxSteps;
+    this.agentMaxStepsSource = input.agentMaxSteps;
     this.streakWarn = input.streakWarn ?? 3;
     this.streakBlock = input.streakBlock ?? 5;
     this.showReasoning = input.showReasoning;
