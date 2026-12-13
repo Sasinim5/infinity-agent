@@ -318,9 +318,16 @@ ${result.slice(0, 800)}`;
       return;
     }
     this.compactionRunning.add(topicId);
-    void this.runCompaction(topicId, compactCandidates).finally(() => {
-      this.compactionRunning.delete(topicId);
-    });
+    // Background compaction must never crash the server: a rejected model call
+    // (403/429/network) left unhandled here terminated the Bun process.
+    void this.runCompaction(topicId, compactCandidates)
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        this.showWarnings?.(`[warn] compaction failed: ${message}`);
+      })
+      .finally(() => {
+        this.compactionRunning.delete(topicId);
+      });
   }
 
   setTopicTodos(topicId: string, todos: TopicTodoItem[]): void {

@@ -143,6 +143,13 @@ function isAddrInUse(error: unknown): boolean {
 
 async function main(): Promise<void> {
   const ctx = await createAppContext(resolve(process.cwd()));
+  // Last-resort guard: a background promise rejecting without a handler
+  // (e.g. a 403/429 from an aux model call) must be logged, not kill the server.
+  process.on("unhandledRejection", (reason) => {
+    const message = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+    console.error(`[unhandledRejection] ${message}`);
+    void ctx.logger.log("error", { stage: "unhandledRejection", message }).catch(() => {});
+  });
   const hub = new Hub();
   const approvals = new ApprovalRegistry(hub);
   bindApprovals(approvals);
