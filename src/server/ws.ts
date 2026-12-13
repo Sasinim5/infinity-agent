@@ -1157,7 +1157,9 @@ async function runSupervisorHealthCheck(input: {
   try {
     if (!fallback) {
       const result = await modelInfo.model.complete([{ role: "user", content: prompt }], {
-        maxTokens: 400,
+        // 400 truncated the JSON mid-object (failures all hit exactly 400
+        // output tokens) → "invalid supervisor JSON".
+        maxTokens: 1500,
       });
       inputTokens = result.usage?.inputTokens ?? null;
       outputTokens = result.usage?.outputTokens ?? null;
@@ -1990,7 +1992,11 @@ export function startSupervisorWatchdog(
         const taskCalls = ctx.taskService.listPatrolCalls(sessionId, topicId);
         const mainCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])];
         const hasRegisteredCalls = mainCalls.length > 0 || taskCalls.length > 0;
-        if (!hasActiveTurn && !hasTaskWork && !hasRegisteredCalls) {
+        // An idle chain (no turn, no tasks, no calls) with open todos is
+        // exactly what the idle check exists for — don't skip it here.
+        const idleChainWithTodos =
+          !!chain && !chain.stoppedUntilUser && currentOpenTodos(topic).length > 0;
+        if (!hasActiveTurn && !hasTaskWork && !hasRegisteredCalls && !idleChainWithTodos) {
           continue;
         }
         const lastTaskActivityMs = getTaskLastActivityMs(ctx, sessionId, topicId);

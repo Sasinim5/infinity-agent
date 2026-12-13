@@ -1220,7 +1220,12 @@ function renderHistory(topicId) {
       pendingToolEvents = null;
     }
   };
-  for (const m of cache.messages) {
+  // A system notice (e.g. supervisor continuation) is "handled" once a later
+  // assistant reply exists — its todo snapshot is then history, not current state.
+  let lastAssistantIdx = -1;
+  cache.messages.forEach((m, i) => { if (m.role === 'assistant') lastAssistantIdx = i; });
+  for (const [idx, m] of cache.messages.entries()) {
+    if (m.role === 'user' && m.origin === 'system') m._handled = idx < lastAssistantIdx;
     const day = String(m.createdAt || '').slice(0, 10);
     if (day && day !== lastDay) { lastDay = day; flushPendingTools(); html += `<div class="day">${esc(day)}</div>`; }
     if (m.role === 'user' && m.toolEvents && m.toolEvents.length) {
@@ -1447,8 +1452,8 @@ function buildTimingSummary(timing) {
 function renderMessage(m, toolEventsOverride) {
   if (m.role === 'user') {
     if (m.origin === 'system') {
-      return `<div class="msg system-notice"><div class="avatar">ⓘ</div><div class="msg-body">
-        <div class="bubble"><div class="sys-tag">${esc(t('msg.systemNotice'))}</div><div class="md">${md(m.content)}</div></div>
+      return `<div class="msg system-notice${m._handled ? ' handled' : ''}"><div class="avatar">ⓘ</div><div class="msg-body">
+        <div class="bubble"><div class="sys-tag">${esc(t('msg.systemNotice'))}${m._handled ? ` · ${esc(t('msg.noticeHandled'))}` : ''}</div><div class="md">${md(m.content)}</div></div>
         <div class="msg-head" style="margin-top:5px"><time>${esc(timeOf(m.createdAt))}</time></div>
       </div></div>`;
     }

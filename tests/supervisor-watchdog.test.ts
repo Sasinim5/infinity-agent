@@ -600,10 +600,24 @@ describe("C) safe failure", () => {
     }
   });
 
-  test("coalescing within debounce suppresses duplicate checks", () => {
+  test("turn end within debounce window is not swallowed", () => {
     const planned = planSupervisorAction(
       baseSnapshot({
         turnJustEnded: true,
+        lastCheckAtMs: 1_000_000 - 10_000,
+      }),
+      cfg,
+      null,
+    );
+    expect(planned.coalesced).toBe(false);
+    expect(planned.shouldRunCheck).toBe(true);
+  });
+
+  test("turn end coalesces only into an in-flight check", () => {
+    const planned = planSupervisorAction(
+      baseSnapshot({
+        turnJustEnded: true,
+        checkRunning: true,
         lastCheckAtMs: 1_000_000 - 10_000,
       }),
       cfg,

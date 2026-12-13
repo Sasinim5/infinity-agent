@@ -369,7 +369,11 @@ export function planSupervisorAction(
   const recentCheck =
     snapshot.lastCheckAtMs !== null &&
     snapshot.nowMs - snapshot.lastCheckAtMs < config.debounceSeconds * 1000;
-  const coalesced = snapshot.checkRunning || recentCheck;
+  // A turn end is a one-shot event: if the debounce swallowed it, nothing
+  // would re-trigger the check (a short auto-continued turn ending <30s after
+  // the previous check left the chain stalled). Only an in-flight check
+  // coalesces a turn-end trigger.
+  const coalesced = snapshot.checkRunning || (recentCheck && !snapshot.turnJustEnded);
   const canObserveMain = snapshot.chainActive && !snapshot.chainStoppedUntilUser;
   const patrolSignal = hasPatrolSignal(snapshot, config);
   const signal = canObserveMain ? hasAttentionSignal(snapshot, config) : patrolSignal;
