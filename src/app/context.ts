@@ -1,5 +1,10 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { loadConfig, type AgentConfig } from "../config";
+import {
+  DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+  DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+  loadConfig,
+  type AgentConfig,
+} from "../config";
 import type { ModelOption } from "../cli/commands";
 import type { ContextCompositionEntry } from "../context/builder";
 import { createSimilarityBackend } from "../embed/index";
@@ -700,8 +705,10 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
       return typeof window === "number" && window > 0 ? Math.floor(window) : null;
     },
     loopPruneFallback: {
-      triggerTokens: config.context.loopPruneTriggerTokens ?? 100000,
-      targetTokens: config.context.loopPruneTargetTokens ?? 60000,
+      triggerTokens:
+        config.context.loopPruneTriggerTokens ?? DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+      targetTokens:
+        config.context.loopPruneTargetTokens ?? DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
     },
     programTaskSpec: cheapestFleetSpec,
     refineTaskTitle: (topicId, taskPrompt, result) =>
