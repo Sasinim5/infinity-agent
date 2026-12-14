@@ -1301,7 +1301,7 @@ export class TaskService {
     const transcriptFallbackReason =
       !isRevision
         ? null
-        : task.transcript_json === null
+        : task.transcript_json == null
           ? "missing"
           : storedTranscript === null
             ? "unparseable"

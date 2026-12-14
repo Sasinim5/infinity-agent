@@ -276,6 +276,7 @@ export class TopicService {
       const chain = this.workingStateRefreshChains.get(topicId);
       if (!chain) {
         const status = this.workingStateLastOutcomeByTopic.get(topicId);
+        this.workingStateLastOutcomeByTopic.delete(topicId);
         return status === "failed" || status === "timeout" ? "failed" : "ready";
       }
       const remaining = deadline - Date.now();
