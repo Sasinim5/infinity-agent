@@ -12,6 +12,10 @@ const PRUNED_TOOL_RESULT_PLACEHOLDER =
   "[output omitted to save context - re-run the tool if you need it again]";
 const PRUNED_TOOL_IMAGE_PLACEHOLDER =
   "[image output omitted to save context - re-run the tool if you need it again]";
+export const FINAL_STEP_SYSTEM_PREFIX = "[System] This is your FINAL step:";
+const FINAL_STEP_SYSTEM_MESSAGE =
+  `${FINAL_STEP_SYSTEM_PREFIX} the step budget is exhausted. Do NOT call any more tools. ` +
+  "Write your final answer now, summarizing what you accomplished and what remains unfinished.";
 
 export interface AgentLoopResult {
   finalText: string;
@@ -119,14 +123,6 @@ function estimateMessageTokens(message: ChatMessage): number {
   return total;
 }
 
-function estimateMessagesTokens(messages: ChatMessage[]): number {
-  let total = 0;
-  for (const message of messages) {
-    total += estimateMessageTokens(message);
-  }
-  return total;
-}
-
 function isPrunedToolResult(message: ChatMessage): boolean {
   return message.role === "tool" && message.content === PRUNED_TOOL_RESULT_PLACEHOLDER;
 }
@@ -144,13 +140,18 @@ export function pruneToolResults(
   beforeTokens: number;
   afterTokens: number;
 } {
-  const beforeTokens = estimateMessagesTokens(messages);
+  const tokenByIndex = messages.map((message) => estimateMessageTokens(message));
+  let totalTokens = 0;
+  for (const tokenCount of tokenByIndex) {
+    totalTokens += tokenCount;
+  }
+  const beforeTokens = totalTokens;
   if (beforeTokens <= opts.triggerTokens) {
     return {
       messages,
       prunedCount: 0,
       beforeTokens,
-      afterTokens: beforeTokens,
+      afterTokens: totalTokens,
     };
   }
 
@@ -166,7 +167,7 @@ export function pruneToolResults(
       messages,
       prunedCount: 0,
       beforeTokens,
-      afterTokens: beforeTokens,
+      afterTokens: totalTokens,
     };
   }
 
@@ -184,10 +185,14 @@ export function pruneToolResults(
       continue;
     }
 
-    nextMessages[index] = {
+    const nextToolMessage: ChatMessage = {
       ...message,
       content: PRUNED_TOOL_RESULT_PLACEHOLDER,
     };
+    nextMessages[index] = nextToolMessage;
+    const nextToolTokens = estimateMessageTokens(nextToolMessage);
+    totalTokens += nextToolTokens - tokenByIndex[index];
+    tokenByIndex[index] = nextToolTokens;
     prunedCount += 1;
 
     const imageMessage = nextMessages[index + 1];
@@ -200,19 +205,22 @@ export function pruneToolResults(
       typeof imageMessage.content === "string" &&
       imageMessage.content.startsWith("[Image output from tool ")
     ) {
-      nextMessages[index + 1] = {
+      const nextImageMessage: ChatMessage = {
         role: "user",
         content: PRUNED_TOOL_IMAGE_PLACEHOLDER,
       };
+      nextMessages[index + 1] = nextImageMessage;
+      const nextImageTokens = estimateMessageTokens(nextImageMessage);
+      totalTokens += nextImageTokens - tokenByIndex[index + 1];
+      tokenByIndex[index + 1] = nextImageTokens;
     }
 
-    const currentTokens = estimateMessagesTokens(nextMessages);
-    if (currentTokens <= opts.targetTokens) {
+    if (totalTokens <= opts.targetTokens) {
       return {
         messages: nextMessages,
         prunedCount,
         beforeTokens,
-        afterTokens: currentTokens,
+        afterTokens: totalTokens,
       };
     }
   }
@@ -221,7 +229,7 @@ export function pruneToolResults(
     messages: nextMessages,
     prunedCount,
     beforeTokens,
-    afterTokens: estimateMessagesTokens(nextMessages),
+    afterTokens: totalTokens,
   };
 }
 
@@ -278,8 +286,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     if (step === options.maxSteps) {
       messages.push({
         role: "user",
-        content:
-          "[System] This is your FINAL step: the step budget is exhausted. Do NOT call any more tools. Write your final answer now, summarizing what you accomplished and what remains unfinished.",
+        content: FINAL_STEP_SYSTEM_MESSAGE,
       });
     }
     if (options.pruneContext) {

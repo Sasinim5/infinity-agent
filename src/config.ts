@@ -1042,8 +1042,20 @@ export function resolveLoopPruneConfig(input: {
 }): LoopPruneConfig {
   const keepRecentToolResults = Math.max(0, Math.floor(input.keepRecentToolResults ?? 6));
   if (typeof input.contextWindowTokens === "number" && input.contextWindowTokens > 0) {
-    const triggerTokens = Math.max(1, Math.floor(input.contextWindowTokens * 0.6));
-    const targetTokens = Math.max(1, Math.floor(input.contextWindowTokens * 0.4));
+    const triggerTokens = Math.max(
+      1,
+      Math.min(
+        Math.floor(input.contextWindowTokens * 0.6),
+        Math.floor(input.fallbackTriggerTokens),
+      ),
+    );
+    const targetTokens = Math.max(
+      1,
+      Math.min(
+        Math.floor(input.contextWindowTokens * 0.4),
+        Math.floor(input.fallbackTargetTokens),
+      ),
+    );
     if (targetTokens < triggerTokens) {
       return {
         triggerTokens,

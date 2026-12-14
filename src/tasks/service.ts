@@ -1,5 +1,9 @@
 import { resolveLoopPruneConfig, type SearchConfig, type TasksConfig } from "../config";
-import { pruneToolResults, runAgentLoop } from "../agent/loop";
+import {
+  FINAL_STEP_SYSTEM_PREFIX,
+  pruneToolResults,
+  runAgentLoop,
+} from "../agent/loop";
 import { recordFailureObservation, resolveFailureObservationOnSuccess } from "../memory/failureObservation";
 import { estimateTokens } from "../util/tokens";
 import { canonicalPathForCompare } from "../util/paths";
@@ -31,6 +35,7 @@ export function buildTaskSegments(segments: PersistedTurnSegment[]): PersistedTu
 }
 
 const TASK_TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_LOOP_PRUNE_FALLBACK = { triggerTokens: 100000, targetTokens: 60000 } as const;
 const TASK_TRANSCRIPT_IMAGE_NOTE =
   "[image output omitted in stored transcript - re-run the tool if you need it again]";
 
@@ -38,6 +43,13 @@ function toStoredTaskTranscript(messages: ChatMessage[]): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (const message of messages) {
     if (message.role === "system") {
+      continue;
+    }
+    if (
+      message.role === "user" &&
+      typeof message.content === "string" &&
+      message.content.startsWith(FINAL_STEP_SYSTEM_PREFIX)
+    ) {
       continue;
     }
     if (message.role === "user" && Array.isArray(message.images) && message.images.length > 0) {
@@ -442,7 +454,7 @@ export class TaskService {
       fallbackFrom: string | null;
     };
     resolveModelContextWindow?: (spec: string) => number | null;
-    loopPruneFallback: { triggerTokens: number; targetTokens: number };
+    loopPruneFallback?: { triggerTokens: number; targetTokens: number };
   }) {
     this.store = input.store;
     this.model = input.model;
@@ -462,7 +474,7 @@ export class TaskService {
     this.refineTaskTitle = input.refineTaskTitle;
     this.resolveTaskModel = input.resolveTaskModel;
     this.resolveModelContextWindow = input.resolveModelContextWindow;
-    this.loopPruneFallback = input.loopPruneFallback;
+    this.loopPruneFallback = input.loopPruneFallback ?? DEFAULT_LOOP_PRUNE_FALLBACK;
   }
 
   setModel(model: ModelPort): void {
