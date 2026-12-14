@@ -1,5 +1,5 @@
 import { resolveLoopPruneConfig, type SearchConfig, type TasksConfig } from "../config";
-import { runAgentLoop } from "../agent/loop";
+import { pruneToolResults, runAgentLoop } from "../agent/loop";
 import { recordFailureObservation, resolveFailureObservationOnSuccess } from "../memory/failureObservation";
 import { estimateTokens } from "../util/tokens";
 import { canonicalPathForCompare } from "../util/paths";
@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { killProcessTree } from "../util/processTree";
 import type { AgentStore } from "../store/db";
-import type { ModelPort } from "../model/port";
+import type { ChatMessage, ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
 import type { McpManager } from "../mcp/manager";
@@ -30,6 +30,102 @@ export function buildTaskSegments(segments: PersistedTurnSegment[]): PersistedTu
   return [...process, ...tail];
 }
 
+const TASK_TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024;
+const TASK_TRANSCRIPT_IMAGE_NOTE =
+  "[image output omitted in stored transcript - re-run the tool if you need it again]";
+
+function toStoredTaskTranscript(messages: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const message of messages) {
+    if (message.role === "system") {
+      continue;
+    }
+    if (message.role === "user" && Array.isArray(message.images) && message.images.length > 0) {
+      out.push({
+        role: "user",
+        content: `${message.content}\n${TASK_TRANSCRIPT_IMAGE_NOTE}`,
+      });
+      continue;
+    }
+    out.push(message);
+  }
+  return out;
+}
+
+function parseStoredTaskTranscript(raw: string | null): ChatMessage[] | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    const out: ChatMessage[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") {
+        return null;
+      }
+      const msg = item as Record<string, unknown>;
+      if (msg.role === "system" || msg.role === "user") {
+        if (typeof msg.content !== "string") {
+          return null;
+        }
+        out.push({ role: msg.role, content: msg.content });
+      } else if (msg.role === "assistant") {
+        if (typeof msg.content !== "string") {
+          return null;
+        }
+        const assistant: Extract<ChatMessage, { role: "assistant" }> = {
+          role: "assistant",
+          content: msg.content,
+        };
+        if (typeof msg.reasoning_content === "string") {
+          assistant.reasoning_content = msg.reasoning_content;
+        }
+        if (Array.isArray(msg.tool_calls)) {
+          assistant.tool_calls = msg.tool_calls as Extract<ChatMessage, { role: "assistant" }>["tool_calls"];
+        }
+        if (Array.isArray(msg.anthropic_content)) {
+          assistant.anthropic_content = msg.anthropic_content as Extract<ChatMessage, { role: "assistant" }>["anthropic_content"];
+        }
+        out.push(assistant);
+      } else if (msg.role === "tool") {
+        if (typeof msg.content !== "string" || typeof msg.tool_call_id !== "string") {
+          return null;
+        }
+        out.push({
+          role: "tool",
+          content: msg.content,
+          tool_call_id: msg.tool_call_id,
+        });
+      } else {
+        return null;
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function buildTaskResumeMessages(
+  contextMessages: ChatMessage[],
+  transcriptMessages: ChatMessage[],
+  revisionUserMessage: string,
+): ChatMessage[] {
+  const systemHead = contextMessages.filter((message) => message.role === "system");
+  const transcript = transcriptMessages.filter((message) => message.role !== "system");
+  return [
+    ...systemHead,
+    ...transcript,
+    {
+      role: "user",
+      content: revisionUserMessage,
+    },
+  ];
+}
+
 interface TaskRow {
   id: number;
   session_id: string;
@@ -38,6 +134,7 @@ interface TaskRow {
   prompt: string;
   status: "queued" | "running" | "pending_review" | "accepted" | "done" | "failed" | "cancelled" | "interrupted";
   result: string | null;
+  transcript_json: string | null;
   revision_count: number;
   continue_count: number;
   batch_id: string | null;
@@ -898,6 +995,30 @@ export class TaskService {
     });
   }
 
+  private buildTaskTranscriptPayload(messages: ChatMessage[] | null): string | null {
+    if (!messages || messages.length === 0) {
+      return null;
+    }
+    const stored = toStoredTaskTranscript(messages);
+    if (stored.length === 0) {
+      return null;
+    }
+    let payload = JSON.stringify(stored);
+    if (Buffer.byteLength(payload, "utf8") <= TASK_TRANSCRIPT_MAX_BYTES) {
+      return payload;
+    }
+    const pruned = pruneToolResults(stored, {
+      triggerTokens: 25000,
+      targetTokens: 12000,
+      keepRecentToolResults: 2,
+    });
+    payload = JSON.stringify(pruned.messages);
+    if (Buffer.byteLength(payload, "utf8") <= TASK_TRANSCRIPT_MAX_BYTES) {
+      return payload;
+    }
+    return null;
+  }
+
   /** 2C/TR2: flip a task's report chunks to a new verification state. */
   private setReportVerification(taskId: number, verification: "accepted" | "revised"): void {
     const from =
@@ -920,7 +1041,7 @@ export class TaskService {
       // back together; the guard makes concurrent verdicts idempotent.
       const acceptTx = this.store.db.transaction(() => {
         const transitioned = this.store.db
-          .query("UPDATE tasks SET status = 'accepted', updated_at = ?1 WHERE id = ?2 AND status = 'pending_review'")
+          .query("UPDATE tasks SET status = 'accepted', transcript_json = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'pending_review'")
           .run(nowIso(), id);
         if (transitioned.changes === 0) {
           throw new Error("status-changed");
@@ -1137,6 +1258,7 @@ export class TaskService {
       .query("SELECT COUNT(*) as n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
       .get(topic.id) as { n: number };
     const isRevision = (priorAssistant?.n ?? 0) > 0;
+    const storedTranscript = isRevision ? parseStoredTaskTranscript(task.transcript_json) : null;
     let userMessageId: number;
     let contextUserMessage: string;
     if (isRevision) {
@@ -1263,8 +1385,13 @@ export class TaskService {
       now: new Date(),
       modelId: taskModel.model.modelName,
     });
+    const baseMessages =
+      isRevision && storedTranscript
+        ? buildTaskResumeMessages(context.messages, storedTranscript, contextUserMessage)
+        : context.messages;
     let resultText = "";
     let finalReasoning = "";
+    let loopMessages: ChatMessage[] | null = null;
     // Same process record the main chat persists, so the task topic replays
     // text + tool calls in order instead of only the final report.
     const taskSegments: PersistedTurnSegment[] = [];
@@ -1274,7 +1401,7 @@ export class TaskService {
       const loopResult = await runAgentLoop({
         model: taskModel.model,
         tools,
-        baseMessages: context.messages,
+        baseMessages,
         maxSteps: this.agentMaxSteps,
         pruneContext,
         streakWarn: this.streakWarn,
@@ -1451,6 +1578,7 @@ export class TaskService {
       if (loopResult.finalText.trim()) {
         resultText = loopResult.finalText;
       }
+      loopMessages = loopResult.messages;
       if (loopResult.exhausted) {
         resultText = `${resultText.trim()}\n\n[INCOMPLETE: hit the ${this.agentMaxSteps}-step cap before producing a final report. Work so far is in this topic's history and tool events; consider revising with a narrower scope.]`;
       }
@@ -1475,6 +1603,17 @@ export class TaskService {
         return;
       }
       resultText = `task failed: ${error instanceof Error ? error.message : String(error)}`;
+      const errorMessages =
+        typeof error === "object" &&
+        error !== null &&
+        "agentLoopMessages" in error &&
+        Array.isArray((error as { agentLoopMessages?: unknown }).agentLoopMessages)
+          ? ((error as { agentLoopMessages: ChatMessage[] }).agentLoopMessages)
+          : null;
+      const transcriptPayload = this.buildTaskTranscriptPayload(loopMessages ?? errorMessages);
+      this.store.db
+        .query("UPDATE tasks SET transcript_json = ?1 WHERE id = ?2")
+        .run(transcriptPayload, task.id);
       this.setReportVerification(task.id, "revised");
       const failedTransition = this.store.db
         .query(
@@ -1494,6 +1633,10 @@ export class TaskService {
       });
       return;
     }
+    const transcriptPayload = this.buildTaskTranscriptPayload(loopMessages);
+    this.store.db
+      .query("UPDATE tasks SET transcript_json = ?1 WHERE id = ?2")
+      .run(transcriptPayload, task.id);
     const assistantId = this.store.addMessage({
       sessionId: task.session_id,
       topicId: topic.id,

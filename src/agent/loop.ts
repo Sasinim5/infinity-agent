@@ -19,6 +19,7 @@ export interface AgentLoopResult {
   usage?: Usage;
   steps: number;
   toolCalls: number;
+  messages: ChatMessage[];
   /** True when the loop stopped because maxSteps was exhausted (no natural final answer). */
   exhausted: boolean;
 }
@@ -261,7 +262,8 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   const streakBlock = Math.max(streakWarn + 1, options.streakBlock ?? 5);
   const failStreak = new Map<string, number>();
 
-  for (let step = 1; step <= options.maxSteps; step += 1) {
+  try {
+    for (let step = 1; step <= options.maxSteps; step += 1) {
     throwIfAborted(options.signal);
     finishedSteps = step;
     if (options.consumeNotifications) {
@@ -409,12 +411,19 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     finalReasoning = assistantReasoning;
 
     if (toolCalls.length === 0) {
+      messages.push({
+        role: "assistant",
+        content: assistantText,
+        reasoning_content: assistantReasoning || undefined,
+        anthropic_content: assistantProviderData?.anthropic_content,
+      });
       return {
         finalText,
         finalReasoning,
         usage,
         steps: step,
         toolCalls: toolCallCount,
+        messages: [...messages],
         exhausted: false,
       };
     }
@@ -543,14 +552,21 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         });
       }
     }
-  }
+    }
 
-  return {
-    finalText,
-    finalReasoning,
-    usage,
-    steps: finishedSteps,
-    toolCalls: toolCallCount,
-    exhausted: true,
-  };
+    return {
+      finalText,
+      finalReasoning,
+      usage,
+      steps: finishedSteps,
+      toolCalls: toolCallCount,
+      messages: [...messages],
+      exhausted: true,
+    };
+  } catch (error) {
+    if (error && typeof error === "object") {
+      (error as { agentLoopMessages?: ChatMessage[] }).agentLoopMessages = [...messages];
+    }
+    throw error;
+  }
 }

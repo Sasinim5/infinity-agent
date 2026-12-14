@@ -410,6 +410,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   prompt TEXT NOT NULL,
   status TEXT NOT NULL,
   result TEXT NULL,
+  transcript_json TEXT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY(session_id) REFERENCES sessions(id),
@@ -751,6 +752,9 @@ function applyMigrations(db: Database): void {
   }
   if (!hasColumn(db, "tasks", "facts_json")) {
     db.exec("ALTER TABLE tasks ADD COLUMN facts_json TEXT NULL");
+  }
+  if (!hasColumn(db, "tasks", "transcript_json")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN transcript_json TEXT NULL");
   }
   // 2C/TR2: task-report chunks carry provenance so retrieval can show
   // [子任务 #N 报告 · unreviewed/revised/accepted] and exclude rejected reports.
