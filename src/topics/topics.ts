@@ -35,6 +35,8 @@ export type WorkingStateTurnInput = {
   tools: Array<{ tool: string; argsSummary: string; ok: boolean }>;
   todos: Array<{ content: string; status: string; blocker?: string }>;
 };
+export type WorkingStateRefreshOutcome = "ok" | "failed" | "timeout" | "skipped";
+export type WaitForWorkingStateResult = "ready" | "failed" | "wait_timeout";
 
 const WRITE_TOOL_PATTERN = /(edit_file|write_file|shell|script_create|script_patch|scene_save|write_text)/;
 const WORKING_STATE_TIMEOUT_MS = 60_000;
@@ -245,6 +247,7 @@ export class TopicService {
   private readonly workingStatePendingInput = new Map<string, WorkingStateTurnInput>();
   private readonly workingStateRefreshChains = new Map<string, Promise<void>>();
   private readonly workingStateGenerationByTopic = new Map<string, number>();
+  private readonly workingStateLastOutcomeByTopic = new Map<string, WorkingStateRefreshOutcome>();
 
   /** Refresh working_state at turn end (not only at compaction) so a
       continuation turn reads current progress instead of a stale summary.
@@ -267,16 +270,17 @@ export class TopicService {
     this.startWorkingStateRefreshChain(topicId, input);
   }
 
-  async waitForWorkingState(topicId: string, timeoutMs: number): Promise<boolean> {
+  async waitForWorkingState(topicId: string, timeoutMs: number): Promise<WaitForWorkingStateResult> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
     while (true) {
       const chain = this.workingStateRefreshChains.get(topicId);
       if (!chain) {
-        return true;
+        const status = this.workingStateLastOutcomeByTopic.get(topicId);
+        return status === "failed" || status === "timeout" ? "failed" : "ready";
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        return false;
+        return "wait_timeout";
       }
       const finished = await new Promise<boolean>((resolve) => {
         let settled = false;
@@ -295,7 +299,7 @@ export class TopicService {
         });
       });
       if (!finished) {
-        return false;
+        return "wait_timeout";
       }
     }
   }
@@ -308,15 +312,18 @@ export class TopicService {
     const run = async (): Promise<void> => {
       this.workingStateRunning.add(topicId);
       let nextInput: WorkingStateTurnInput | null = initialInput;
+      let lastOutcome: WorkingStateRefreshOutcome = "skipped";
       try {
         while (nextInput) {
           try {
-            await this.generateWorkingState(topicId, nextInput);
+            lastOutcome = await this.generateWorkingState(topicId, nextInput);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             if (message === "working_state update timed out") {
+              lastOutcome = "timeout";
               this.showWarnings?.("[warn] working_state update timed out");
             } else {
+              lastOutcome = "failed";
               this.showWarnings?.(`[warn] working_state update failed: ${message}`);
             }
           }
@@ -328,6 +335,7 @@ export class TopicService {
           this.workingStatePendingInput.delete(topicId);
         }
       } finally {
+        this.workingStateLastOutcomeByTopic.set(topicId, lastOutcome);
         this.workingStateRunning.delete(topicId);
         this.workingStatePendingInput.delete(topicId);
         this.workingStateRefreshChains.delete(topicId);
@@ -337,10 +345,13 @@ export class TopicService {
     this.workingStateRefreshChains.set(topicId, chain);
   }
 
-  private async generateWorkingState(topicId: string, input: WorkingStateTurnInput): Promise<void> {
+  private async generateWorkingState(
+    topicId: string,
+    input: WorkingStateTurnInput,
+  ): Promise<"ok" | "skipped"> {
     const topic = this.store.getTopic(topicId);
     if (!topic) {
-      return;
+      return "skipped";
     }
     const generation = (this.workingStateGenerationByTopic.get(topicId) ?? 0) + 1;
     this.workingStateGenerationByTopic.set(topicId, generation);
@@ -363,13 +374,14 @@ export class TopicService {
       }
     });
     if (this.workingStateGenerationByTopic.get(topicId) !== generation) {
-      return;
+      return "skipped";
     }
     const text = result.text.replace(/^```\w*\n?|```$/g, "").trim();
     if (!text || this.compactionRunning.has(topicId)) {
-      return;
+      return "skipped";
     }
     this.store.updateTopicWorkingState(topicId, redactSecrets(text).slice(0, 4000));
+    return "ok";
   }
 
   consumeCompactionNotice(topicId: string): number {

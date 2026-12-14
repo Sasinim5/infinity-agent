@@ -857,10 +857,18 @@ function scheduleAutoContinue(input: {
           phase: "working_state",
         });
       }
-      await ctx.topicService.waitForWorkingState(topic.id, 30_000);
+      const workingStateStatus = await ctx.topicService.waitForWorkingState(topic.id, 30_000);
       const stillActive = autoContinueCountdowns.get(key);
       if (!stillActive || stillActive !== countdown || stillActive.cancelled) {
         return;
+      }
+      if (workingStateStatus !== "ready") {
+        void ctx.logger.log("auto_continue", {
+          session_id: session.id,
+          topic_id: topic.id,
+          action: "working_state_not_ready",
+          status: workingStateStatus,
+        });
       }
       autoContinueCountdowns.delete(key);
       const refreshedTopic = ctx.store.getTopic(topic.id);
@@ -877,7 +885,12 @@ function scheduleAutoContinue(input: {
       if (!check.ok) {
         return;
       }
-      const text = input.text ?? buildAutoContinuePrompt(check.progress, check.open);
+      const baseText = input.text ?? buildAutoContinuePrompt(check.progress, check.open);
+      const staleStateNote =
+        workingStateStatus !== "ready"
+          ? `\n\nNote: the working_state may be stale (refresh ${workingStateStatus}); check the tool-call trace in the history before redoing work.`
+          : "";
+      const text = `${baseText}${staleStateNote}`;
       const started = await startTurn(
         ctx,
         hub,
