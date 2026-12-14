@@ -3489,7 +3489,7 @@ async function loadConfig() {
     const streakBlockInput = $('streakBlockInput');
     if (streakBlockInput && document.activeElement !== streakBlockInput) streakBlockInput.value = pick(c, 'agent.streakBlock') ?? 5;
     const maxStepsInput = $('maxStepsInput');
-    if (maxStepsInput && document.activeElement !== maxStepsInput) maxStepsInput.value = pick(c, 'agent.maxSteps') ?? 25;
+    if (maxStepsInput && document.activeElement !== maxStepsInput) maxStepsInput.value = pick(c, 'agent.maxSteps') ?? 200;
     const proxyStatus = $('proxyStatus');
     if (proxyStatus) {
       const effective = pick(c, 'search.proxyURL');
@@ -4133,8 +4133,8 @@ function bind() {
   $('maxStepsInput')?.addEventListener('change', async (e) => {
     const input = e.target;
     let n = parseInt(input.value, 10);
-    if (!Number.isFinite(n)) n = 25;
-    n = Math.max(5, Math.min(200, n));
+    if (!Number.isFinite(n)) n = 200;
+    n = Math.max(5, Math.min(1000, n));
     try {
       const r = await api('/api/config/agent', { method: 'PUT', body: { maxSteps: n } });
       input.value = r.maxSteps;

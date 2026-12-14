@@ -36,7 +36,7 @@ import {
   type AppContext,
   type RuntimeState,
 } from "./context";
-import type { AgentConfig } from "../config";
+import { resolveLoopPruneConfig, type AgentConfig } from "../config";
 import type { openStore } from "../store/db";
 
 export interface RouteDecidedInfo {
@@ -96,6 +96,23 @@ export interface TurnEvents {
     summary: string,
     args: Record<string, unknown>,
   ): Promise<ConfirmDecision>;
+}
+
+function resolveContextWindowForSpec(
+  providerState: ReturnType<AppContext["getProviderState"]>,
+  spec: string,
+): number | null {
+  const slash = spec.indexOf("/");
+  if (slash <= 0 || slash >= spec.length - 1) {
+    return null;
+  }
+  const providerId = spec.slice(0, slash);
+  const modelId = spec.slice(slash + 1);
+  const window = providerState[providerId]?.models?.[modelId]?.contextWindow;
+  if (typeof window === "number" && window > 0) {
+    return Math.floor(window);
+  }
+  return null;
 }
 
 export interface ToolCallStartInfo {
@@ -1104,14 +1121,36 @@ export class SessionRuntime {
       let steps = 1;
       let toolCalls = 0;
       const toolErrorSearchSeen = new Set<string>();
+      const pruneContext = resolveLoopPruneConfig({
+        contextWindowTokens: resolveContextWindowForSpec(
+          this.ctx.getProviderState(),
+          this.ctx.currentMainModel,
+        ),
+        fallbackTriggerTokens: config.context.loopPruneTriggerTokens ?? 100000,
+        fallbackTargetTokens: config.context.loopPruneTargetTokens ?? 60000,
+        keepRecentToolResults: 6,
+      });
       try {
         const loopResult = await runAgentLoop({
           model: this.ctx.getModel(),
           tools: registry,
           baseMessages: context.messages,
           maxSteps: config.agent.maxSteps,
+          pruneContext,
           streakWarn: config.agent.streakWarn,
           streakBlock: config.agent.streakBlock,
+          onContextPruned: (input) => {
+            void logger.log("context_pruned", {
+              topic_id: topic.id,
+              step: input.step,
+              pruned_count: input.prunedCount,
+              before_tokens: input.beforeTokens,
+              after_tokens: input.afterTokens,
+              trigger_tokens: pruneContext.triggerTokens,
+              target_tokens: pruneContext.targetTokens,
+              keep_recent_tool_results: pruneContext.keepRecentToolResults,
+            });
+          },
           onStreakTrip: ({ toolName, lastError, lastArgs }) => {
             try {
               recordFailureObservation({

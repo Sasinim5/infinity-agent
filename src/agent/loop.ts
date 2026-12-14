@@ -6,6 +6,12 @@ import type {
 } from "../model/port";
 import type { ToolRegistry } from "../tools/registry";
 import { performance } from "node:perf_hooks";
+import { estimateTokens } from "../util/tokens";
+
+const PRUNED_TOOL_RESULT_PLACEHOLDER =
+  "[output omitted to save context - re-run the tool if you need it again]";
+const PRUNED_TOOL_IMAGE_PLACEHOLDER =
+  "[image output omitted to save context - re-run the tool if you need it again]";
 
 export interface AgentLoopResult {
   finalText: string;
@@ -28,6 +34,17 @@ export interface AgentLoopOptions {
       turn. Defaults 3 / 5. */
   streakWarn?: number;
   streakBlock?: number;
+  pruneContext?: {
+    triggerTokens: number;
+    targetTokens: number;
+    keepRecentToolResults: number;
+  };
+  onContextPruned?: (input: {
+    step: number;
+    prunedCount: number;
+    beforeTokens: number;
+    afterTokens: number;
+  }) => void;
   /** Fired once per tool per turn when the streak reaches streakBlock — the
       host persists a failure-pattern memory so future turns avoid the loop. */
   onStreakTrip?: (input: {
@@ -74,6 +91,137 @@ export interface AgentLoopOptions {
     result: string;
   }) => Promise<string | null>;
   consumeNotifications?: () => Promise<string>;
+}
+
+function estimateMessageTokens(message: ChatMessage): number {
+  let total = 0;
+  total += estimateTokens(typeof message.content === "string" ? message.content : String(message.content ?? ""));
+  if ("images" in message && Array.isArray(message.images)) {
+    total += message.images.length * 1100;
+  }
+  if ("reasoning_content" in message && typeof message.reasoning_content === "string") {
+    total += estimateTokens(message.reasoning_content);
+  }
+  if ("tool_calls" in message && Array.isArray(message.tool_calls)) {
+    for (const call of message.tool_calls) {
+      total += estimateTokens(call.id);
+      total += estimateTokens(call.function.name);
+      total += estimateTokens(call.function.arguments);
+    }
+  }
+  if ("tool_call_id" in message && typeof message.tool_call_id === "string") {
+    total += estimateTokens(message.tool_call_id);
+  }
+  if ("anthropic_content" in message && Array.isArray(message.anthropic_content)) {
+    total += estimateTokens(JSON.stringify(message.anthropic_content));
+  }
+  return total;
+}
+
+function estimateMessagesTokens(messages: ChatMessage[]): number {
+  let total = 0;
+  for (const message of messages) {
+    total += estimateMessageTokens(message);
+  }
+  return total;
+}
+
+function isPrunedToolResult(message: ChatMessage): boolean {
+  return message.role === "tool" && message.content === PRUNED_TOOL_RESULT_PLACEHOLDER;
+}
+
+export function pruneToolResults(
+  messages: ChatMessage[],
+  opts: {
+    triggerTokens: number;
+    targetTokens: number;
+    keepRecentToolResults: number;
+  },
+): {
+  messages: ChatMessage[];
+  prunedCount: number;
+  beforeTokens: number;
+  afterTokens: number;
+} {
+  const beforeTokens = estimateMessagesTokens(messages);
+  if (beforeTokens <= opts.triggerTokens) {
+    return {
+      messages,
+      prunedCount: 0,
+      beforeTokens,
+      afterTokens: beforeTokens,
+    };
+  }
+
+  const keepRecent = Math.max(0, Math.floor(opts.keepRecentToolResults));
+  const toolIndexes: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === "tool") {
+      toolIndexes.push(i);
+    }
+  }
+  if (toolIndexes.length <= keepRecent) {
+    return {
+      messages,
+      prunedCount: 0,
+      beforeTokens,
+      afterTokens: beforeTokens,
+    };
+  }
+
+  const protectedStart = Math.max(0, toolIndexes.length - keepRecent);
+  const protectedToolIndexes = new Set<number>(toolIndexes.slice(protectedStart));
+  const nextMessages = [...messages];
+  let prunedCount = 0;
+
+  for (const index of toolIndexes) {
+    if (protectedToolIndexes.has(index)) {
+      continue;
+    }
+    const message = nextMessages[index];
+    if (!message || message.role !== "tool" || isPrunedToolResult(message)) {
+      continue;
+    }
+
+    nextMessages[index] = {
+      ...message,
+      content: PRUNED_TOOL_RESULT_PLACEHOLDER,
+    };
+    prunedCount += 1;
+
+    const imageMessage = nextMessages[index + 1];
+    if (
+      imageMessage &&
+      imageMessage.role === "user" &&
+      "images" in imageMessage &&
+      Array.isArray(imageMessage.images) &&
+      imageMessage.images.length > 0 &&
+      typeof imageMessage.content === "string" &&
+      imageMessage.content.startsWith("[Image output from tool ")
+    ) {
+      nextMessages[index + 1] = {
+        role: "user",
+        content: PRUNED_TOOL_IMAGE_PLACEHOLDER,
+      };
+    }
+
+    const currentTokens = estimateMessagesTokens(nextMessages);
+    if (currentTokens <= opts.targetTokens) {
+      return {
+        messages: nextMessages,
+        prunedCount,
+        beforeTokens,
+        afterTokens: currentTokens,
+      };
+    }
+  }
+
+  return {
+    messages: nextMessages,
+    prunedCount,
+    beforeTokens,
+    afterTokens: estimateMessagesTokens(nextMessages),
+  };
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -131,6 +279,19 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         content:
           "[System] This is your FINAL step: the step budget is exhausted. Do NOT call any more tools. Write your final answer now, summarizing what you accomplished and what remains unfinished.",
       });
+    }
+    if (options.pruneContext) {
+      const pruned = pruneToolResults(messages, options.pruneContext);
+      if (pruned.prunedCount > 0) {
+        messages.length = 0;
+        messages.push(...pruned.messages);
+        options.onContextPruned?.({
+          step,
+          prunedCount: pruned.prunedCount,
+          beforeTokens: pruned.beforeTokens,
+          afterTokens: pruned.afterTokens,
+        });
+      }
     }
 
     let assistantText = "";

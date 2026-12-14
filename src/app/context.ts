@@ -689,6 +689,20 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     readOnlyPaths: config.tools.readOnlyPaths,
     mcpManager,
     resolveTaskModel,
+    resolveModelContextWindow: (spec) => {
+      const slash = spec.indexOf("/");
+      if (slash <= 0 || slash >= spec.length - 1) {
+        return null;
+      }
+      const providerId = spec.slice(0, slash);
+      const modelId = spec.slice(slash + 1);
+      const window = providerState[providerId]?.models?.[modelId]?.contextWindow;
+      return typeof window === "number" && window > 0 ? Math.floor(window) : null;
+    },
+    loopPruneFallback: {
+      triggerTokens: config.context.loopPruneTriggerTokens ?? 100000,
+      targetTokens: config.context.loopPruneTargetTokens ?? 60000,
+    },
     programTaskSpec: cheapestFleetSpec,
     refineTaskTitle: (topicId, taskPrompt, result) =>
       topicService.refineTaskTitle(topicId, taskPrompt, result),

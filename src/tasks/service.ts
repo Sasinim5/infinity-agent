@@ -1,4 +1,4 @@
-import type { SearchConfig, TasksConfig } from "../config";
+import { resolveLoopPruneConfig, type SearchConfig, type TasksConfig } from "../config";
 import { runAgentLoop } from "../agent/loop";
 import { recordFailureObservation, resolveFailureObservationOnSuccess } from "../memory/failureObservation";
 import { estimateTokens } from "../util/tokens";
@@ -224,6 +224,8 @@ export class TaskService {
     name: string;
     fallbackFrom: string | null;
   };
+  private readonly resolveModelContextWindow?: (spec: string) => number | null;
+  private readonly loopPruneFallback: { triggerTokens: number; targetTokens: number };
   /** Optional host hook (Web): notified on task state transitions. */
   onTaskEvent?: (event: {
     sessionId: string;
@@ -342,6 +344,8 @@ export class TaskService {
       name: string;
       fallbackFrom: string | null;
     };
+    resolveModelContextWindow?: (spec: string) => number | null;
+    loopPruneFallback: { triggerTokens: number; targetTokens: number };
   }) {
     this.store = input.store;
     this.model = input.model;
@@ -360,6 +364,8 @@ export class TaskService {
     this.programTaskSpec = input.programTaskSpec;
     this.refineTaskTitle = input.refineTaskTitle;
     this.resolveTaskModel = input.resolveTaskModel;
+    this.resolveModelContextWindow = input.resolveModelContextWindow;
+    this.loopPruneFallback = input.loopPruneFallback;
   }
 
   setModel(model: ModelPort): void {
@@ -1121,6 +1127,12 @@ export class TaskService {
         `[task #${task.id}] requested model "${taskModel.fallbackFrom}" unavailable — running on ${taskModel.name}`,
       );
     }
+    const pruneContext = resolveLoopPruneConfig({
+      contextWindowTokens: this.resolveModelContextWindow?.(taskModel.name) ?? null,
+      fallbackTriggerTokens: this.loopPruneFallback.triggerTokens,
+      fallbackTargetTokens: this.loopPruneFallback.targetTokens,
+      keepRecentToolResults: 6,
+    });
     const priorAssistant = this.store.db
       .query("SELECT COUNT(*) as n FROM messages WHERE topic_id = ?1 AND role = 'assistant'")
       .get(topic.id) as { n: number };
@@ -1264,6 +1276,7 @@ export class TaskService {
         tools,
         baseMessages: context.messages,
         maxSteps: this.agentMaxSteps,
+        pruneContext,
         streakWarn: this.streakWarn,
         streakBlock: this.streakBlock,
         onStreakTrip: ({ toolName, lastError, lastArgs }) => {

@@ -1865,10 +1865,10 @@ details.args-fold>summary:hover{color:var(--t-1)}
 
         <div class="st-label" data-i18n="settings.maxSteps">Max steps per turn</div>
         <div style="display:flex;gap:8px;align-items:center;font-size:12px">
-          <input type="number" id="maxStepsInput" min="5" max="200" step="5" style="width:80px;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:4px 6px">
+          <input type="number" id="maxStepsInput" min="5" max="1000" step="5" style="width:80px;background:var(--bg-inset);border:1px solid var(--line);border-radius:6px;color:var(--t-1);font-size:12px;padding:4px 6px">
           <span data-i18n="settings.steps">steps</span>
         </div>
-        <p class="st-note" data-i18n="settings.maxStepsNote">Model requests allowed per turn for the main agent and sub-agents (default 25, 5-200). On the last step the agent must write a summary and stop. Higher = fewer forced stops/continuations, but more tokens per turn. Applies from the next turn. Persists to config.json.</p>
+        <p class="st-note" data-i18n="settings.maxStepsNote">Safety cap for model requests per turn for the main agent and sub-agents (default 200, 5-1000). It only stops runaway loops; normal work should finish earlier. On the last step the agent must write a summary and stop. Applies from the next turn. Persists to config.json.</p>
 
         <div class="st-label" data-i18n="settings.autoApprove">Tool approvals</div>
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">

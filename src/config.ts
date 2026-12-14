@@ -41,6 +41,14 @@ export interface ContextConfig {
   historyTokenBudget: number;
   globalTail: boolean;
   globalTailExchanges: number;
+  loopPruneTriggerTokens?: number;
+  loopPruneTargetTokens?: number;
+}
+
+export interface LoopPruneConfig {
+  triggerTokens: number;
+  targetTokens: number;
+  keepRecentToolResults: number;
 }
 
 export interface AgentRuntimeConfig {
@@ -285,9 +293,11 @@ const defaults: AgentConfig = {
     historyTokenBudget: 24000,
     globalTail: false,
     globalTailExchanges: 2,
+    loopPruneTriggerTokens: 100000,
+    loopPruneTargetTokens: 60000,
   },
   agent: {
-    maxSteps: 25,
+    maxSteps: 200,
     streakWarn: 3,
     streakBlock: 5,
     autoContinue: true,
@@ -647,6 +657,16 @@ function mergeConfig(partial: unknown): AgentConfig {
         contextInput.globalTailExchanges > 0
           ? Math.floor(contextInput.globalTailExchanges)
           : defaults.context.globalTailExchanges,
+      loopPruneTriggerTokens:
+        typeof contextInput.loopPruneTriggerTokens === "number" &&
+        contextInput.loopPruneTriggerTokens > 0
+          ? Math.floor(contextInput.loopPruneTriggerTokens)
+          : defaults.context.loopPruneTriggerTokens,
+      loopPruneTargetTokens:
+        typeof contextInput.loopPruneTargetTokens === "number" &&
+        contextInput.loopPruneTargetTokens > 0
+          ? Math.floor(contextInput.loopPruneTargetTokens)
+          : defaults.context.loopPruneTargetTokens,
     },
     agent: {
       maxSteps:
@@ -1003,8 +1023,40 @@ function mergeConfig(partial: unknown): AgentConfig {
       cap,
     );
   }
+  if (
+    (config.context.loopPruneTargetTokens ?? defaults.context.loopPruneTargetTokens) >=
+      (config.context.loopPruneTriggerTokens ?? defaults.context.loopPruneTriggerTokens)
+  ) {
+    config.context.loopPruneTriggerTokens = defaults.context.loopPruneTriggerTokens;
+    config.context.loopPruneTargetTokens = defaults.context.loopPruneTargetTokens;
+  }
 
   return config;
+}
+
+export function resolveLoopPruneConfig(input: {
+  contextWindowTokens?: number | null;
+  fallbackTriggerTokens: number;
+  fallbackTargetTokens: number;
+  keepRecentToolResults?: number;
+}): LoopPruneConfig {
+  const keepRecentToolResults = Math.max(0, Math.floor(input.keepRecentToolResults ?? 6));
+  if (typeof input.contextWindowTokens === "number" && input.contextWindowTokens > 0) {
+    const triggerTokens = Math.max(1, Math.floor(input.contextWindowTokens * 0.6));
+    const targetTokens = Math.max(1, Math.floor(input.contextWindowTokens * 0.4));
+    if (targetTokens < triggerTokens) {
+      return {
+        triggerTokens,
+        targetTokens,
+        keepRecentToolResults,
+      };
+    }
+  }
+  return {
+    triggerTokens: input.fallbackTriggerTokens,
+    targetTokens: input.fallbackTargetTokens,
+    keepRecentToolResults,
+  };
 }
 
 export interface LoadedConfig {

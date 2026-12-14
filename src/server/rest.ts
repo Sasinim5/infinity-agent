@@ -1678,11 +1678,11 @@ export async function handleRest(
         typeof body?.maxSteps === "number" &&
         Number.isFinite(body.maxSteps) &&
         body.maxSteps >= 5 &&
-        body.maxSteps <= 200
+        body.maxSteps <= 1000
           ? Math.floor(body.maxSteps)
           : undefined;
       if (streakWarn === undefined && streakBlock === undefined && maxSteps === undefined) {
-        return jsonError("streakWarn (>=2) and/or streakBlock (>=3) and/or maxSteps (5-200) required", 400);
+        return jsonError("streakWarn (>=2) and/or streakBlock (>=3) and/or maxSteps (5-1000) required", 400);
       }
       const nextWarn = streakWarn ?? ctx.config.agent.streakWarn;
       const nextBlock = streakBlock ?? ctx.config.agent.streakBlock;
