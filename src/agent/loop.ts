@@ -12,6 +12,8 @@ const PRUNED_TOOL_RESULT_PLACEHOLDER =
   "[output omitted to save context - re-run the tool if you need it again]";
 const PRUNED_TOOL_IMAGE_PLACEHOLDER =
   "[image output omitted to save context - re-run the tool if you need it again]";
+const HARD_BUDGET_TOOL_RESULT_MAX_CHARS = 20000;
+const HARD_BUDGET_TOOL_RESULT_NOTICE = "\n[truncated to fit the model context window]";
 export const FINAL_STEP_SYSTEM_PREFIX = "[System] This is your FINAL step:";
 const FINAL_STEP_SYSTEM_MESSAGE =
   `${FINAL_STEP_SYSTEM_PREFIX} the step budget is exhausted. Do NOT call any more tools. ` +
@@ -43,12 +45,19 @@ export interface AgentLoopOptions {
     triggerTokens: number;
     targetTokens: number;
     keepRecentToolResults: number;
+    hardLimitTokens?: number;
   };
   onContextPruned?: (input: {
     step: number;
     prunedCount: number;
     beforeTokens: number;
     afterTokens: number;
+  }) => void;
+  onContextBudget?: (input: {
+    step: number;
+    estimateTokens: number;
+    hardLimitTokens: number;
+    ok: boolean;
   }) => void;
   /** Fired once per tool per turn when the streak reaches streakBlock — the
       host persists a failure-pattern memory so future turns avoid the loop. */
@@ -256,9 +265,73 @@ function stringifyToolResult(ok: boolean, output: string): string {
   return ok ? output : `error: ${output}`;
 }
 
+function estimateBudgetTokens(messages: ChatMessage[], toolDefTokens: number): number {
+  let total = Math.max(0, Math.floor(toolDefTokens));
+  for (const message of messages) {
+    total += estimateMessageTokens(message);
+  }
+  return total;
+}
+
+function truncateToolResultsForBudget(messages: ChatMessage[]): ChatMessage[] {
+  let changed = false;
+  const nextMessages = messages.map((message) => {
+    if (
+      message.role !== "tool" ||
+      typeof message.content !== "string" ||
+      message.content.length <= HARD_BUDGET_TOOL_RESULT_MAX_CHARS
+    ) {
+      return message;
+    }
+    changed = true;
+    return {
+      ...message,
+      content:
+        message.content.slice(0, HARD_BUDGET_TOOL_RESULT_MAX_CHARS) +
+        HARD_BUDGET_TOOL_RESULT_NOTICE,
+    };
+  });
+  return changed ? nextMessages : messages;
+}
+
+export function enforceHardBudget(
+  messages: ChatMessage[],
+  toolDefTokens: number,
+  hardLimitTokens: number,
+): {
+  messages: ChatMessage[];
+  ok: boolean;
+  estimate: number;
+} {
+  const hardLimit = Math.max(1, Math.floor(hardLimitTokens));
+  const defs = Math.max(0, Math.floor(toolDefTokens));
+  let nextMessages = messages;
+  let estimate = estimateBudgetTokens(nextMessages, defs);
+  if (estimate <= hardLimit) {
+    return { messages: nextMessages, ok: true, estimate };
+  }
+
+  const stage2Target = Math.max(1, hardLimit - defs);
+  const stage2 = pruneToolResults(nextMessages, {
+    triggerTokens: stage2Target,
+    targetTokens: stage2Target,
+    keepRecentToolResults: 1,
+  });
+  nextMessages = stage2.messages;
+  estimate = estimateBudgetTokens(nextMessages, defs);
+  if (estimate <= hardLimit) {
+    return { messages: nextMessages, ok: true, estimate };
+  }
+
+  nextMessages = truncateToolResultsForBudget(nextMessages);
+  estimate = estimateBudgetTokens(nextMessages, defs);
+  return { messages: nextMessages, ok: estimate <= hardLimit, estimate };
+}
+
 export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoopResult> {
   const messages: ChatMessage[] = [...options.baseMessages];
   const toolSchemas = options.tools.getSchemas();
+  const toolDefinitionTokens = estimateTokens(JSON.stringify(toolSchemas));
   let finalText = "";
   let finalReasoning = "";
   let usage: Usage | undefined;
@@ -300,6 +373,33 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           beforeTokens: pruned.beforeTokens,
           afterTokens: pruned.afterTokens,
         });
+      }
+      if (
+        typeof options.pruneContext.hardLimitTokens === "number" &&
+        options.pruneContext.hardLimitTokens > 0
+      ) {
+        const budget = enforceHardBudget(
+          messages,
+          toolDefinitionTokens,
+          options.pruneContext.hardLimitTokens,
+        );
+        if (budget.messages !== messages) {
+          messages.length = 0;
+          messages.push(...budget.messages);
+        }
+        options.onContextBudget?.({
+          step,
+          estimateTokens: budget.estimate,
+          hardLimitTokens: options.pruneContext.hardLimitTokens,
+          ok: budget.ok,
+        });
+        if (!budget.ok) {
+          const error = new Error(
+            `Context budget exceeded: estimated ${budget.estimate} tokens exceeds hard limit ${options.pruneContext.hardLimitTokens}.`,
+          );
+          (error as { name?: string }).name = "ContextBudgetExceededError";
+          throw error;
+        }
       }
     }
 

@@ -49,7 +49,12 @@ export interface LoopPruneConfig {
   triggerTokens: number;
   targetTokens: number;
   keepRecentToolResults: number;
+  hardLimitTokens?: number;
 }
+
+export const DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS = 100000;
+export const DEFAULT_LOOP_PRUNE_TARGET_TOKENS = 60000;
+export const DEFAULT_LOOP_PRUNE_OUTPUT_RESERVE_TOKENS = 8192;
 
 export interface AgentRuntimeConfig {
   maxSteps: number;
@@ -293,8 +298,8 @@ const defaults: AgentConfig = {
     historyTokenBudget: 24000,
     globalTail: false,
     globalTailExchanges: 2,
-    loopPruneTriggerTokens: 100000,
-    loopPruneTargetTokens: 60000,
+    loopPruneTriggerTokens: DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+    loopPruneTargetTokens: DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
   },
   agent: {
     maxSteps: 200,
@@ -661,12 +666,12 @@ function mergeConfig(partial: unknown): AgentConfig {
         typeof contextInput.loopPruneTriggerTokens === "number" &&
         contextInput.loopPruneTriggerTokens > 0
           ? Math.floor(contextInput.loopPruneTriggerTokens)
-          : defaults.context.loopPruneTriggerTokens,
+          : DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
       loopPruneTargetTokens:
         typeof contextInput.loopPruneTargetTokens === "number" &&
         contextInput.loopPruneTargetTokens > 0
           ? Math.floor(contextInput.loopPruneTargetTokens)
-          : defaults.context.loopPruneTargetTokens,
+          : DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
     },
     agent: {
       maxSteps:
@@ -1024,11 +1029,11 @@ function mergeConfig(partial: unknown): AgentConfig {
     );
   }
   if (
-    (config.context.loopPruneTargetTokens ?? defaults.context.loopPruneTargetTokens) >=
-      (config.context.loopPruneTriggerTokens ?? defaults.context.loopPruneTriggerTokens)
+    (config.context.loopPruneTargetTokens ?? DEFAULT_LOOP_PRUNE_TARGET_TOKENS) >=
+      (config.context.loopPruneTriggerTokens ?? DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS)
   ) {
-    config.context.loopPruneTriggerTokens = defaults.context.loopPruneTriggerTokens;
-    config.context.loopPruneTargetTokens = defaults.context.loopPruneTargetTokens;
+    config.context.loopPruneTriggerTokens = DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS;
+    config.context.loopPruneTargetTokens = DEFAULT_LOOP_PRUNE_TARGET_TOKENS;
   }
 
   return config;
@@ -1041,26 +1046,33 @@ export function resolveLoopPruneConfig(input: {
   keepRecentToolResults?: number;
 }): LoopPruneConfig {
   const keepRecentToolResults = Math.max(0, Math.floor(input.keepRecentToolResults ?? 6));
+  let hardLimitTokens: number | undefined;
   if (typeof input.contextWindowTokens === "number" && input.contextWindowTokens > 0) {
+    const windowTokens = Math.floor(input.contextWindowTokens);
     const triggerTokens = Math.max(
       1,
       Math.min(
-        Math.floor(input.contextWindowTokens * 0.6),
+        Math.floor(windowTokens * 0.6),
         Math.floor(input.fallbackTriggerTokens),
       ),
     );
     const targetTokens = Math.max(
       1,
       Math.min(
-        Math.floor(input.contextWindowTokens * 0.4),
+        Math.floor(windowTokens * 0.4),
         Math.floor(input.fallbackTargetTokens),
       ),
+    );
+    hardLimitTokens = Math.max(
+      1,
+      Math.floor(windowTokens * 0.9) - DEFAULT_LOOP_PRUNE_OUTPUT_RESERVE_TOKENS,
     );
     if (targetTokens < triggerTokens) {
       return {
         triggerTokens,
         targetTokens,
         keepRecentToolResults,
+        hardLimitTokens,
       };
     }
   }
@@ -1068,6 +1080,7 @@ export function resolveLoopPruneConfig(input: {
     triggerTokens: input.fallbackTriggerTokens,
     targetTokens: input.fallbackTargetTokens,
     keepRecentToolResults,
+    ...(hardLimitTokens !== undefined ? { hardLimitTokens } : {}),
   };
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { pruneToolResults } from "../src/agent/loop";
+import { enforceHardBudget, pruneToolResults } from "../src/agent/loop";
 import type { ChatMessage } from "../src/model/port";
 
 const OMITTED = "[output omitted to save context - re-run the tool if you need it again]";
@@ -16,6 +16,42 @@ describe("pruneToolResults", () => {
       triggerTokens: 1000,
       targetTokens: 700,
       keepRecentToolResults: 1,
+    });
+
+    describe("enforceHardBudget", () => {
+      test("reduces six huge tool results below the hard limit via stage 2/3", () => {
+        const messages: ChatMessage[] = Array.from({ length: 6 }, (_, idx) => ({
+          role: "tool",
+          tool_call_id: `c${idx + 1}`,
+          content: "x".repeat(30000),
+        }));
+        const out = enforceHardBudget(messages, 100, 5500);
+        expect(out.ok).toBe(true);
+        expect(out.estimate).toBeLessThanOrEqual(5500);
+        const tools = out.messages.filter((m): m is Extract<ChatMessage, { role: "tool" }> => m.role === "tool");
+        expect(tools.slice(0, 5).every((m) => m.content === OMITTED)).toBe(true);
+        expect(tools[5]?.content.endsWith("[truncated to fit the model context window]")).toBe(true);
+      });
+
+      test("fails when mostly non-tool history alone exceeds the hard limit", () => {
+        const messages: ChatMessage[] = [
+          { role: "user", content: "a".repeat(100000) },
+          { role: "assistant", content: "b".repeat(100000) },
+        ];
+        const out = enforceHardBudget(messages, 0, 1000);
+        expect(out.ok).toBe(false);
+        expect(out.estimate).toBeGreaterThan(1000);
+      });
+
+      test("leaves messages untouched when already under hard limit", () => {
+        const messages: ChatMessage[] = [
+          { role: "tool", tool_call_id: "c1", content: "x".repeat(3000) },
+          { role: "assistant", content: "done" },
+        ];
+        const out = enforceHardBudget(messages, 100, 12000);
+        expect(out.ok).toBe(true);
+        expect(out.messages).toBe(messages);
+      });
     });
     expect(out.prunedCount).toBe(0);
     expect(out.messages).toBe(messages);
