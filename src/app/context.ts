@@ -709,6 +709,9 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     onTaskDoneNotice: (_sessionId, line) => {
       process.stdout.write(`\n${line}\n`);
     },
+    onTaskLog: (event, data) => {
+      void logger.log(event, data);
+    },
   });
   taskService.start();
 

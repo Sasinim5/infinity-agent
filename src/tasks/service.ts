@@ -1,4 +1,10 @@
-import { resolveLoopPruneConfig, type SearchConfig, type TasksConfig } from "../config";
+import {
+  DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+  DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+  resolveLoopPruneConfig,
+  type SearchConfig,
+  type TasksConfig,
+} from "../config";
 import {
   FINAL_STEP_SYSTEM_PREFIX,
   pruneToolResults,
@@ -35,9 +41,14 @@ export function buildTaskSegments(segments: PersistedTurnSegment[]): PersistedTu
 }
 
 const TASK_TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024;
-const DEFAULT_LOOP_PRUNE_FALLBACK = { triggerTokens: 100000, targetTokens: 60000 } as const;
+const DEFAULT_LOOP_PRUNE_FALLBACK = {
+  triggerTokens: DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+  targetTokens: DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+} as const;
 const TASK_TRANSCRIPT_IMAGE_NOTE =
   "[image output omitted in stored transcript - re-run the tool if you need it again]";
+const TASK_RESUME_FALLBACK_NOTE =
+  "[Note: the full transcript of your previous run is unavailable; the context below is partial. Re-check the relevant files and your earlier report before changing anything.]";
 
 function toStoredTaskTranscript(messages: ChatMessage[]): ChatMessage[] {
   const out: ChatMessage[] = [];
@@ -325,6 +336,7 @@ export class TaskService {
   private readonly searchConfig: SearchConfig;
   private readonly readOnlyPaths: string[];
   private readonly onTaskDoneNotice: (sessionId: string, line: string) => void;
+  private readonly onTaskLog?: (event: string, data: Record<string, unknown>) => void | Promise<void>;
   private readonly mcpManager?: McpManager;
   private readonly programTaskSpec?: () => string | null;
   private readonly refineTaskTitle?: (topicId: string, taskPrompt: string, result: string) => void;
@@ -425,6 +437,13 @@ export class TaskService {
     }
   }
 
+  private logTaskEvent(event: string, data: Record<string, unknown>): void {
+    if (!this.onTaskLog) {
+      return;
+    }
+    void Promise.resolve(this.onTaskLog(event, data)).catch(() => undefined);
+  }
+
   constructor(input: {
     store: AgentStore;
     model: ModelPort;
@@ -439,6 +458,7 @@ export class TaskService {
     searchConfig: SearchConfig;
     readOnlyPaths?: string[];
     onTaskDoneNotice: (sessionId: string, line: string) => void;
+    onTaskLog?: (event: string, data: Record<string, unknown>) => void | Promise<void>;
     /** MCP tools join write-capable task registries (with enforcement gates). */
     mcpManager?: McpManager;
     /** Static cheap-tier spec for PROGRAM-created tasks (KB builds, model
@@ -469,6 +489,7 @@ export class TaskService {
     this.searchConfig = input.searchConfig;
     this.readOnlyPaths = input.readOnlyPaths ?? [];
     this.onTaskDoneNotice = input.onTaskDoneNotice;
+    this.onTaskLog = input.onTaskLog;
     this.mcpManager = input.mcpManager;
     this.programTaskSpec = input.programTaskSpec;
     this.refineTaskTitle = input.refineTaskTitle;
@@ -1007,7 +1028,7 @@ export class TaskService {
     });
   }
 
-  private buildTaskTranscriptPayload(messages: ChatMessage[] | null): string | null {
+  private buildTaskTranscriptPayload(taskId: number, messages: ChatMessage[] | null): string | null {
     if (!messages || messages.length === 0) {
       return null;
     }
@@ -1025,9 +1046,15 @@ export class TaskService {
       keepRecentToolResults: 2,
     });
     payload = JSON.stringify(pruned.messages);
-    if (Buffer.byteLength(payload, "utf8") <= TASK_TRANSCRIPT_MAX_BYTES) {
+    const bytes = Buffer.byteLength(payload, "utf8");
+    if (bytes <= TASK_TRANSCRIPT_MAX_BYTES) {
       return payload;
     }
+    this.logTaskEvent("task_transcript_not_saved", {
+      task_id: taskId,
+      reason: "too_large",
+      bytes,
+    });
     return null;
   }
 
@@ -1271,6 +1298,22 @@ export class TaskService {
       .get(topic.id) as { n: number };
     const isRevision = (priorAssistant?.n ?? 0) > 0;
     const storedTranscript = isRevision ? parseStoredTaskTranscript(task.transcript_json) : null;
+    const transcriptFallbackReason =
+      !isRevision
+        ? null
+        : task.transcript_json === null
+          ? "missing"
+          : storedTranscript === null
+            ? "unparseable"
+            : null;
+    const isRevisionFallback = isRevision && transcriptFallbackReason !== null;
+    if (isRevision) {
+      this.logTaskEvent("task_resume_mode", {
+        task_id: task.id,
+        mode: isRevisionFallback ? "fallback" : "full",
+        ...(transcriptFallbackReason ? { reason: transcriptFallbackReason } : {}),
+      });
+    }
     let userMessageId: number;
     let contextUserMessage: string;
     if (isRevision) {
@@ -1278,7 +1321,9 @@ export class TaskService {
         .query("SELECT id, content FROM messages WHERE topic_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1")
         .get(topic.id) as { id: number; content: string };
       userMessageId = lastUser.id;
-      contextUserMessage = lastUser.content;
+      contextUserMessage = isRevisionFallback
+        ? `${TASK_RESUME_FALLBACK_NOTE}\n${lastUser.content}`
+        : lastUser.content;
     } else {
       const taskPrompt = EXECUTOR_CONTRACT + task.prompt;
       userMessageId = this.store.addMessage({
@@ -1387,7 +1432,7 @@ export class TaskService {
       userMessage: contextUserMessage,
       excludeMessageIds: [userMessageId],
       config: {
-        historyTokenBudget: 8000,
+        historyTokenBudget: isRevisionFallback ? 24000 : 8000,
         globalTail: false,
         globalTailExchanges: 1,
       },
@@ -1622,7 +1667,7 @@ export class TaskService {
         Array.isArray((error as { agentLoopMessages?: unknown }).agentLoopMessages)
           ? ((error as { agentLoopMessages: ChatMessage[] }).agentLoopMessages)
           : null;
-      const transcriptPayload = this.buildTaskTranscriptPayload(loopMessages ?? errorMessages);
+      const transcriptPayload = this.buildTaskTranscriptPayload(task.id, loopMessages ?? errorMessages);
       this.store.db
         .query("UPDATE tasks SET transcript_json = ?1 WHERE id = ?2")
         .run(transcriptPayload, task.id);
@@ -1645,7 +1690,7 @@ export class TaskService {
       });
       return;
     }
-    const transcriptPayload = this.buildTaskTranscriptPayload(loopMessages);
+    const transcriptPayload = this.buildTaskTranscriptPayload(task.id, loopMessages);
     this.store.db
       .query("UPDATE tasks SET transcript_json = ?1 WHERE id = ?2")
       .run(transcriptPayload, task.id);
