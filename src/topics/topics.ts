@@ -300,6 +300,10 @@ export class TopicService {
     }
   }
 
+  hasPendingWorkingState(topicId: string): boolean {
+    return this.workingStateRefreshChains.has(topicId);
+  }
+
   private startWorkingStateRefreshChain(topicId: string, initialInput: WorkingStateTurnInput): void {
     const run = async (): Promise<void> => {
       this.workingStateRunning.add(topicId);

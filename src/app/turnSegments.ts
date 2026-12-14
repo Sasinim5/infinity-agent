@@ -175,7 +175,7 @@ export function compactTurnSegments(
 }
 
 const READ_ONLY_TOOL_PATTERN =
-  /^(read_file|grep|glob|list|list_dir|search|view|kb_search|kb_read|kb_outline|kb_expand|web_search|web_fetch|memory_search)$/;
+  /^(read_file|grep|glob|list_dir|kb_search|kb_read|kb_outline|kb_expand|web_search|web_fetch|memory_search|todo_read|browser_snapshot|browser_tabs|browser_console|browser_screenshot)$/;
 
 function singleLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -236,7 +236,12 @@ export function renderToolTrace(segments: PersistedTurnSegment[]): string {
   if (lines.length > 40) {
     const kept = lines.slice(-39);
     const omitted = lines.length - kept.length;
-    return ["[Tool calls this turn]", `... ${omitted} earlier calls omitted`, ...kept].join("\n");
+    return [
+      "[Auto-recorded tool calls of this turn - system log, not part of the reply; do not imitate]",
+      `... ${omitted} earlier calls omitted`,
+      ...kept,
+    ].join("\n");
   }
-  return ["[Tool calls this turn]", ...lines].join("\n");
+  return ["[Auto-recorded tool calls of this turn - system log, not part of the reply; do not imitate]", ...lines]
+    .join("\n");
 }

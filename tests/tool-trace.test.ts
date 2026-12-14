@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { renderToolTrace, type PersistedTurnSegment } from "../src/app/turnSegments";
 
 describe("renderToolTrace", () => {
+  const header = "[Auto-recorded tool calls of this turn - system log, not part of the reply; do not imitate]";
+
   test("returns empty when no tool segments", () => {
     expect(renderToolTrace([{ type: "text", text: "hello" }])).toBe("");
   });
@@ -18,7 +20,7 @@ describe("renderToolTrace", () => {
         errorHead: "line1\nline2",
       },
     ]);
-    expect(trace).toContain("[Tool calls this turn]");
+    expect(trace).toContain(header);
     expect(trace).toContain("FAIL shell command=build");
     expect(trace).toContain("error: line1 line2");
   });
@@ -69,7 +71,7 @@ describe("renderToolTrace", () => {
     }));
     const trace = renderToolTrace(segments);
     const lines = trace.split("\n");
-    expect(lines[0]).toBe("[Tool calls this turn]");
+    expect(lines[0]).toBe(header);
     expect(lines.slice(1).length).toBeLessThanOrEqual(40);
     expect(trace).toContain("earlier calls omitted");
   });

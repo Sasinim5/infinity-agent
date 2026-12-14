@@ -20,6 +20,7 @@ import {
   compactTurnSegments,
   parsePendingItemSegment,
   pushTextSegment,
+  renderToolTrace,
   type PersistedTurnSegment,
 } from "./turnSegments";
 import {
@@ -1238,16 +1239,18 @@ export class SessionRuntime {
               const partialText = streamedAnswer.slice(flushedAnswerLen);
               const partialSegments = turnSegments.slice(flushedSegmentCount);
               if (userSteerPresent && (partialText.trim() || partialSegments.length > 0)) {
+                const compactedSegments = compactTurnSegments(partialSegments);
+                const partialContent = partialText.trim() ? partialText : "…";
                 store.addMessage({
                   sessionId: session.id,
                   topicId: topic.id,
                   role: "assistant",
-                  content: partialText.trim() ? partialText : "…",
-                  tokenEstimate: estimateTokens(partialText),
+                  content: partialContent,
+                  tokenEstimate: estimateTokens(partialContent) + estimateTokens(renderToolTrace(compactedSegments)),
                   meta: {
                     model: this.ctx.currentMainModel,
                     partialBeforeSteer: true,
-                    segments: compactTurnSegments(partialSegments),
+                    segments: compactedSegments,
                   },
                 });
                 flushedAnswerLen = streamedAnswer.length;
@@ -1416,13 +1419,14 @@ export class SessionRuntime {
           timing: persistedTiming,
           segments: compactTurnSegments(turnSegments.slice(flushedSegmentCount)),
         };
+        const trace = renderToolTrace(assistantMeta.segments);
         assistantMessageId = store.addMessage({
           sessionId: session.id,
           topicId: topic.id,
           role: "assistant",
           content: persistedAnswer,
           reasoning: persistedReasoning,
-          tokenEstimate: estimateTokens(persistedAnswer),
+          tokenEstimate: estimateTokens(persistedAnswer) + estimateTokens(trace),
           meta: {
             ...assistantMeta,
             ...(abortReason ? { watchdogEnded: abortReason === "watchdog_model_stall" } : {}),

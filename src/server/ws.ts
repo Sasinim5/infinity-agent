@@ -845,16 +845,18 @@ function scheduleAutoContinue(input: {
       if (!active || active !== countdown || active.cancelled) {
         return;
       }
-      countdown.phase = "working_state";
-      hub.broadcast({
-        type: "autocontinue.pending",
-        sessionId: session.id,
-        topicId: topic.id,
-        done: progress.completed,
-        total: progress.total,
-        delayMs: 2000,
-        phase: "working_state",
-      });
+      if (ctx.topicService.hasPendingWorkingState(topic.id)) {
+        countdown.phase = "working_state";
+        hub.broadcast({
+          type: "autocontinue.pending",
+          sessionId: session.id,
+          topicId: topic.id,
+          done: progress.completed,
+          total: progress.total,
+          delayMs: 2000,
+          phase: "working_state",
+        });
+      }
       await ctx.topicService.waitForWorkingState(topic.id, 30_000);
       const stillActive = autoContinueCountdowns.get(key);
       if (!stillActive || stillActive !== countdown || stillActive.cancelled) {
