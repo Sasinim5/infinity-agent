@@ -35,7 +35,7 @@ export type WorkingStateTurnInput = {
   tools: Array<{ tool: string; argsSummary: string; ok: boolean }>;
   todos: Array<{ content: string; status: string; blocker?: string }>;
 };
-export type WorkingStateRefreshOutcome = "ok" | "failed" | "timeout" | "skipped";
+export type WorkingStateRefreshOutcome = "ok" | "failed" | "timeout" | "skipped" | "empty";
 export type WaitForWorkingStateResult = "ready" | "failed" | "wait_timeout";
 
 const WRITE_TOOL_PATTERN = /(edit_file|write_file|shell|script_create|script_patch|scene_save|write_text)/;
@@ -277,7 +277,9 @@ export class TopicService {
       if (!chain) {
         const status = this.workingStateLastOutcomeByTopic.get(topicId);
         this.workingStateLastOutcomeByTopic.delete(topicId);
-        return status === "failed" || status === "timeout" ? "failed" : "ready";
+        return status === "failed" || status === "timeout" || status === "empty"
+          ? "failed"
+          : "ready";
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -349,7 +351,7 @@ export class TopicService {
   private async generateWorkingState(
     topicId: string,
     input: WorkingStateTurnInput,
-  ): Promise<"ok" | "skipped"> {
+  ): Promise<"ok" | "skipped" | "empty"> {
     const topic = this.store.getTopic(topicId);
     if (!topic) {
       return "skipped";
@@ -378,7 +380,10 @@ export class TopicService {
       return "skipped";
     }
     const text = result.text.replace(/^```\w*\n?|```$/g, "").trim();
-    if (!text || this.compactionRunning.has(topicId)) {
+    if (!text) {
+      return "empty";
+    }
+    if (this.compactionRunning.has(topicId)) {
       return "skipped";
     }
     this.store.updateTopicWorkingState(topicId, redactSecrets(text).slice(0, 4000));
