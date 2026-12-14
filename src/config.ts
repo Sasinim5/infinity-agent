@@ -1063,10 +1063,11 @@ export function resolveLoopPruneConfig(input: {
         Math.floor(input.fallbackTargetTokens),
       ),
     );
-    hardLimitTokens = Math.max(
-      1,
-      Math.floor(windowTokens * 0.9) - DEFAULT_LOOP_PRUNE_OUTPUT_RESERVE_TOKENS,
+    const outputReserve = Math.min(
+      DEFAULT_LOOP_PRUNE_OUTPUT_RESERVE_TOKENS,
+      Math.floor(windowTokens * 0.25),
     );
+    hardLimitTokens = Math.max(1, Math.floor(windowTokens * 0.9) - outputReserve);
     if (targetTokens < triggerTokens) {
       return {
         triggerTokens,
