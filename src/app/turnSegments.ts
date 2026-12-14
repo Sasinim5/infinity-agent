@@ -7,6 +7,7 @@ export type PersistedTurnSegment =
       argsSummary: string;
       ok: boolean;
       durationMs: number;
+      errorHead?: string;
     }
   | {
       type: "pending_item";
@@ -81,7 +82,7 @@ function segmentCharWeight(segment: PersistedTurnSegment): number {
     return segment.text.length;
   }
   if (segment.type === "tool") {
-    return segment.tool.length + segment.argsSummary.length + segment.callId.length + 20;
+    return segment.tool.length + segment.argsSummary.length + segment.callId.length + (segment.errorHead?.length ?? 0) + 20;
   }
   if (segment.type === "notice") {
     return segment.text.length;
@@ -109,6 +110,7 @@ function normalizeSegment(segment: PersistedTurnSegment): PersistedTurnSegment {
       argsSummary: truncate(segment.argsSummary, 320),
       ok: segment.ok,
       durationMs: Math.max(0, Math.floor(segment.durationMs || 0)),
+      ...(segment.errorHead ? { errorHead: truncate(segment.errorHead, 300) } : {}),
     };
   }
   return {
@@ -143,9 +145,20 @@ export function compactTurnSegments(
         }
       } else if (seg.type === "tool") {
         const remain = maxChars - used;
-        const argsBudget = remain - (seg.tool.length + seg.callId.length + 20);
-        if (argsBudget > 0) {
-          out.push({ ...seg, argsSummary: truncate(seg.argsSummary, argsBudget) });
+        const fixed = seg.tool.length + seg.callId.length + 20;
+        const err = seg.errorHead ? truncate(seg.errorHead, 300) : "";
+        let budget = remain - fixed;
+        if (budget > 0) {
+          const argsTarget = Math.min(seg.argsSummary.length, budget);
+          const argsSummary = truncate(seg.argsSummary, argsTarget);
+          budget -= argsSummary.length;
+          let errorHead: string | undefined;
+          if (err) {
+            if (budget > 0) {
+              errorHead = truncate(err, budget);
+            }
+          }
+          out.push({ ...seg, argsSummary, ...(errorHead ? { errorHead } : {}) });
         }
       } else if (seg.type === "notice") {
         const remain = maxChars - used;
@@ -159,4 +172,71 @@ export function compactTurnSegments(
     used += w;
   }
   return out;
+}
+
+const READ_ONLY_TOOL_PATTERN =
+  /^(read_file|grep|glob|list|list_dir|search|view|kb_search|kb_read|kb_outline|kb_expand|web_search|web_fetch|memory_search)$/;
+
+function singleLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function truncatePlain(text: string, max: number): string {
+  if (text.length <= max) {
+    return text;
+  }
+  return `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
+export function renderToolTrace(segments: PersistedTurnSegment[]): string {
+  const toolSegments = segments.filter((segment): segment is Extract<PersistedTurnSegment, { type: "tool" }> =>
+    segment.type === "tool"
+  );
+  if (toolSegments.length === 0) {
+    return "";
+  }
+  const readOnlySuccessIndices = toolSegments
+    .map((segment, idx) => ({ segment, idx }))
+    .filter(({ segment }) => segment.ok && READ_ONLY_TOOL_PATTERN.test(segment.tool))
+    .map(({ idx }) => idx);
+  const keepReadOnly = new Set(readOnlySuccessIndices.slice(-5));
+  const omittedCounts = new Map<string, number>();
+  for (const idx of readOnlySuccessIndices) {
+    if (!keepReadOnly.has(idx)) {
+      const name = toolSegments[idx]!.tool;
+      omittedCounts.set(name, (omittedCounts.get(name) ?? 0) + 1);
+    }
+  }
+
+  const lines: string[] = [];
+  let omittedSummaryAdded = false;
+  for (let i = 0; i < toolSegments.length; i += 1) {
+    const segment = toolSegments[i]!;
+    const isReadOnlySuccess = segment.ok && READ_ONLY_TOOL_PATTERN.test(segment.tool);
+    if (isReadOnlySuccess && !keepReadOnly.has(i)) {
+      if (!omittedSummaryAdded && omittedCounts.size > 0) {
+        const omittedTotal = [...omittedCounts.values()].reduce((sum, count) => sum + count, 0);
+        const detail = [...omittedCounts.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .map(([tool, count]) => `${tool} x${count}`)
+          .join(", ");
+        lines.push(`... ${omittedTotal} more read-only calls omitted (${detail})`);
+        omittedSummaryAdded = true;
+      }
+      continue;
+    }
+
+    const status = segment.ok ? "ok  " : "FAIL";
+    lines.push(`${status} ${truncatePlain(segment.tool, 60)} ${truncatePlain(singleLine(segment.argsSummary), 160)}`.trimEnd());
+    if (segment.errorHead) {
+      lines.push(`     error: ${truncatePlain(singleLine(segment.errorHead), 300)}`);
+    }
+  }
+
+  if (lines.length > 40) {
+    const kept = lines.slice(-39);
+    const omitted = lines.length - kept.length;
+    return ["[Tool calls this turn]", `... ${omitted} earlier calls omitted`, ...kept].join("\n");
+  }
+  return ["[Tool calls this turn]", ...lines].join("\n");
 }

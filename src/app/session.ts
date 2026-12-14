@@ -1190,6 +1190,9 @@ export class SessionRuntime {
               argsSummary: event.argumentsText,
               ok: !event.isError,
               durationMs: event.durationMs,
+              ...(event.isError
+                ? { errorHead: redactSecrets(event.result).slice(0, 300) }
+                : {}),
             });
             if (event.name === "log_for_user") {
               const pendingSegment = parsePendingItemSegment(event.result);

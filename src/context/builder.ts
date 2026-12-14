@@ -3,6 +3,7 @@ import type { ChatMessage, ChatToolDefinition, ImageContent } from "../model/por
 import type { AgentStore, TopicRow, UserPendingItemRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { parseTopicCard, type TopicTodoItem } from "../topics/topics";
+import { renderToolTrace, type PersistedTurnSegment } from "../app/turnSegments";
 
 /** Images persisted in a message's meta JSON (user uploads), if any. */
 export function imagesFromMetaJson(metaJson: string | null): ImageContent[] {
@@ -21,6 +22,18 @@ export function imagesFromMetaJson(metaJson: string | null): ImageContent[] {
         typeof (img as ImageContent).data === "string" &&
         typeof (img as ImageContent).mimeType === "string",
     );
+  } catch {
+    return [];
+  }
+}
+
+function segmentsFromMetaJson(metaJson: string | null): PersistedTurnSegment[] {
+  if (!metaJson) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(metaJson) as { segments?: unknown };
+    return Array.isArray(parsed.segments) ? (parsed.segments as PersistedTurnSegment[]) : [];
   } catch {
     return [];
   }
@@ -244,9 +257,13 @@ export function buildMainContext(input: {
     // Images persisted in meta (user uploads) ride along again; adapters strip
     // them with a text note when the active model has no vision support.
     const images = msg.role === "user" ? imagesFromMetaJson(msg.meta_json) : [];
+    const trace = msg.role === "assistant" ? renderToolTrace(segmentsFromMetaJson(msg.meta_json)) : "";
+    const content = trace
+      ? (msg.content ? `${msg.content}\n\n${trace}` : trace)
+      : msg.content;
     messages.push({
       role: msg.role === "assistant" ? "assistant" : "user",
-      content: msg.content,
+      content,
       ...(images.length > 0 ? { images } : {}),
     });
     const tok = msg.token_estimate;
@@ -256,6 +273,15 @@ export function buildMainContext(input: {
       source: `message:${msg.id}`,
       tokens: tok,
     });
+    if (trace) {
+      const traceTokens = estimateTokens(trace);
+      tokenEstimate += traceTokens;
+      composition.push({
+        block: "topic-history-tool-trace",
+        source: `message:${msg.id}`,
+        tokens: traceTokens,
+      });
+    }
   }
 
   /* Program-injected context (topic card / working state / memory / KB / web /
