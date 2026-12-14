@@ -12,8 +12,8 @@ const PRUNED_TOOL_RESULT_PLACEHOLDER =
   "[output omitted to save context - re-run the tool if you need it again]";
 const PRUNED_TOOL_IMAGE_PLACEHOLDER =
   "[image output omitted to save context - re-run the tool if you need it again]";
-const HARD_BUDGET_TOOL_RESULT_MAX_CHARS = 20000;
-const HARD_BUDGET_TOOL_RESULT_NOTICE = "\n[truncated to fit the model context window]";
+const HARD_BUDGET_TOOL_RESULT_NOTICE =
+  "\n[... truncated to fit the model context window ...]\n";
 export const FINAL_STEP_SYSTEM_PREFIX = "[System] This is your FINAL step:";
 const FINAL_STEP_SYSTEM_MESSAGE =
   `${FINAL_STEP_SYSTEM_PREFIX} the step budget is exhausted. Do NOT call any more tools. ` +
@@ -273,25 +273,60 @@ function estimateBudgetTokens(messages: ChatMessage[], toolDefTokens: number): n
   return total;
 }
 
-function truncateToolResultsForBudget(messages: ChatMessage[]): ChatMessage[] {
-  let changed = false;
-  const nextMessages = messages.map((message) => {
-    if (
-      message.role !== "tool" ||
-      typeof message.content !== "string" ||
-      message.content.length <= HARD_BUDGET_TOOL_RESULT_MAX_CHARS
-    ) {
-      return message;
+type LiveToolResult = {
+  index: number;
+  content: string;
+  contentTokens: number;
+  toolCallId: string;
+  toolCallIdTokens: number;
+};
+
+function collectLiveToolResults(messages: ChatMessage[]): LiveToolResult[] {
+  const live: LiveToolResult[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i];
+    if (!message || message.role !== "tool" || isPrunedToolResult(message)) {
+      continue;
     }
-    changed = true;
-    return {
-      ...message,
-      content:
-        message.content.slice(0, HARD_BUDGET_TOOL_RESULT_MAX_CHARS) +
-        HARD_BUDGET_TOOL_RESULT_NOTICE,
-    };
-  });
-  return changed ? nextMessages : messages;
+    live.push({
+      index: i,
+      content: message.content,
+      contentTokens: estimateTokens(message.content),
+      toolCallId: message.tool_call_id,
+      toolCallIdTokens: estimateTokens(message.tool_call_id),
+    });
+  }
+  return live;
+}
+
+function distributeTokenBudget(
+  needs: Array<{ index: number; tokens: number }>,
+  totalTokens: number,
+): Map<number, number> {
+  const budgetByIndex = new Map<number, number>();
+  const sorted = [...needs].sort((a, b) => a.tokens - b.tokens);
+  let remaining = Math.max(0, Math.floor(totalTokens));
+  for (let i = 0; i < sorted.length; i += 1) {
+    const item = sorted[i]!;
+    const left = sorted.length - i;
+    const share = left > 0 ? Math.floor(remaining / left) : 0;
+    const granted = Math.max(0, Math.min(item.tokens, share));
+    budgetByIndex.set(item.index, granted);
+    remaining -= granted;
+  }
+  return budgetByIndex;
+}
+
+function truncateToolContentToBudget(content: string, contentBudgetChars: number): string {
+  if (content.length <= contentBudgetChars) {
+    return content;
+  }
+  const safeBudgetChars = Math.max(0, Math.floor(contentBudgetChars));
+  const headChars = Math.floor(safeBudgetChars * 0.7);
+  const tailChars = Math.max(0, safeBudgetChars - headChars);
+  const head = headChars > 0 ? content.slice(0, headChars) : "";
+  const tail = tailChars > 0 ? content.slice(content.length - tailChars) : "";
+  return `${head}${HARD_BUDGET_TOOL_RESULT_NOTICE}${tail}`;
 }
 
 export function enforceHardBudget(
@@ -323,7 +358,51 @@ export function enforceHardBudget(
     return { messages: nextMessages, ok: true, estimate };
   }
 
-  nextMessages = truncateToolResultsForBudget(nextMessages);
+  const liveToolResults = collectLiveToolResults(nextMessages);
+  if (liveToolResults.length === 0) {
+    return { messages: nextMessages, ok: false, estimate };
+  }
+  const liveByIndex = new Map<number, LiveToolResult>(
+    liveToolResults.map((item) => [item.index, item]),
+  );
+  let fixedTokens = defs;
+  const truncationNoticeTokens = estimateTokens(HARD_BUDGET_TOOL_RESULT_NOTICE);
+  for (let i = 0; i < nextMessages.length; i += 1) {
+    const message = nextMessages[i];
+    if (!message) {
+      continue;
+    }
+    const live = liveByIndex.get(i);
+    if (live) {
+      fixedTokens += live.toolCallIdTokens + truncationNoticeTokens;
+      continue;
+    }
+    fixedTokens += estimateMessageTokens(message);
+  }
+  const available = hardLimit - fixedTokens;
+  if (available <= 0) {
+    return { messages: nextMessages, ok: false, estimate };
+  }
+  const contentBudgetByIndex = distributeTokenBudget(
+    liveToolResults.map((item) => ({ index: item.index, tokens: item.contentTokens })),
+    available,
+  );
+  let changed = false;
+  const stage3Messages = [...nextMessages];
+  for (const live of liveToolResults) {
+    const tokenBudget = contentBudgetByIndex.get(live.index) ?? 0;
+    const charBudget = Math.max(0, tokenBudget * 3);
+    if (live.content.length <= charBudget) {
+      continue;
+    }
+    changed = true;
+    stage3Messages[live.index] = {
+      role: "tool",
+      tool_call_id: live.toolCallId,
+      content: truncateToolContentToBudget(live.content, charBudget),
+    };
+  }
+  nextMessages = changed ? stage3Messages : nextMessages;
   estimate = estimateBudgetTokens(nextMessages, defs);
   return { messages: nextMessages, ok: estimate <= hardLimit, estimate };
 }
