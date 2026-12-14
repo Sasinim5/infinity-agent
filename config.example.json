@@ -51,7 +51,7 @@
     "globalTailExchanges": 2
   },
   "agent": {
-    "maxSteps": 25,
+    "maxSteps": 200,
     "autoContinue": true,
     "autoContinueMaxMinutes": 360,
     "autoContinueHardMaxTurns": 100
