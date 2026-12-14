@@ -1135,6 +1135,7 @@ export class SessionRuntime {
           config.context.loopPruneTriggerTokens ?? DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
         fallbackTargetTokens:
           config.context.loopPruneTargetTokens ?? DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+        fallbackHardLimitTokens: config.context.loopHardLimitTokens,
         keepRecentToolResults: 6,
       });
       try {
@@ -1156,6 +1157,22 @@ export class SessionRuntime {
               trigger_tokens: pruneContext.triggerTokens,
               target_tokens: pruneContext.targetTokens,
               keep_recent_tool_results: pruneContext.keepRecentToolResults,
+            });
+          },
+          onContextBudget: (input) => {
+            void logger.log("context_budget", {
+              topic_id: topic.id,
+              step: input.step,
+              estimate_tokens: input.estimateTokens,
+              hard_limit_tokens: input.hardLimitTokens,
+              ok: input.ok,
+            });
+          },
+          onHardLimitDisabled: () => {
+            void logger.log("context_budget", {
+              topic_id: topic.id,
+              action: "hard_limit_disabled",
+              reason: "unknown_context_window",
             });
           },
           onStreakTrip: ({ toolName, lastError, lastArgs }) => {

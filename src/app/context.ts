@@ -709,6 +709,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
         config.context.loopPruneTriggerTokens ?? DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
       targetTokens:
         config.context.loopPruneTargetTokens ?? DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+      hardLimitTokens: config.context.loopHardLimitTokens,
     },
     programTaskSpec: cheapestFleetSpec,
     refineTaskTitle: (topicId, taskPrompt, result) =>

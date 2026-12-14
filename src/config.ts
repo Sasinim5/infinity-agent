@@ -43,6 +43,7 @@ export interface ContextConfig {
   globalTailExchanges: number;
   loopPruneTriggerTokens?: number;
   loopPruneTargetTokens?: number;
+  loopHardLimitTokens?: number;
 }
 
 export interface LoopPruneConfig {
@@ -672,6 +673,11 @@ function mergeConfig(partial: unknown): AgentConfig {
         contextInput.loopPruneTargetTokens > 0
           ? Math.floor(contextInput.loopPruneTargetTokens)
           : DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+      loopHardLimitTokens:
+        typeof contextInput.loopHardLimitTokens === "number" &&
+        contextInput.loopHardLimitTokens > 0
+          ? Math.floor(contextInput.loopHardLimitTokens)
+          : undefined,
     },
     agent: {
       maxSteps:
@@ -1043,6 +1049,7 @@ export function resolveLoopPruneConfig(input: {
   contextWindowTokens?: number | null;
   fallbackTriggerTokens: number;
   fallbackTargetTokens: number;
+  fallbackHardLimitTokens?: number;
   keepRecentToolResults?: number;
 }): LoopPruneConfig {
   const keepRecentToolResults = Math.max(0, Math.floor(input.keepRecentToolResults ?? 6));
@@ -1076,6 +1083,11 @@ export function resolveLoopPruneConfig(input: {
         hardLimitTokens,
       };
     }
+  } else if (
+    typeof input.fallbackHardLimitTokens === "number" &&
+    input.fallbackHardLimitTokens > 0
+  ) {
+    hardLimitTokens = Math.floor(input.fallbackHardLimitTokens);
   }
   return {
     triggerTokens: input.fallbackTriggerTokens,

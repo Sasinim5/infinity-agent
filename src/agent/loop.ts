@@ -59,6 +59,7 @@ export interface AgentLoopOptions {
     hardLimitTokens: number;
     ok: boolean;
   }) => void;
+  onHardLimitDisabled?: () => void;
   /** Fired once per tool per turn when the streak reaches streakBlock — the
       host persists a failure-pattern memory so future turns avoid the loop. */
   onStreakTrip?: (input: {
@@ -423,6 +424,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   const failStreak = new Map<string, number>();
 
   try {
+    let hardLimitDisabledNotified = false;
     for (let step = 1; step <= options.maxSteps; step += 1) {
     throwIfAborted(options.signal);
     finishedSteps = step;
@@ -479,6 +481,9 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           (error as { name?: string }).name = "ContextBudgetExceededError";
           throw error;
         }
+      } else if (!hardLimitDisabledNotified) {
+        hardLimitDisabledNotified = true;
+        options.onHardLimitDisabled?.();
       }
     }
 

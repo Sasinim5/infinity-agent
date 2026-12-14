@@ -346,7 +346,11 @@ export class TaskService {
     fallbackFrom: string | null;
   };
   private readonly resolveModelContextWindow?: (spec: string) => number | null;
-  private readonly loopPruneFallback: { triggerTokens: number; targetTokens: number };
+  private readonly loopPruneFallback: {
+    triggerTokens: number;
+    targetTokens: number;
+    hardLimitTokens?: number;
+  };
   /** Optional host hook (Web): notified on task state transitions. */
   onTaskEvent?: (event: {
     sessionId: string;
@@ -474,7 +478,11 @@ export class TaskService {
       fallbackFrom: string | null;
     };
     resolveModelContextWindow?: (spec: string) => number | null;
-    loopPruneFallback?: { triggerTokens: number; targetTokens: number };
+    loopPruneFallback?: {
+      triggerTokens: number;
+      targetTokens: number;
+      hardLimitTokens?: number;
+    };
   }) {
     this.store = input.store;
     this.model = input.model;
@@ -1291,6 +1299,7 @@ export class TaskService {
       contextWindowTokens: this.resolveModelContextWindow?.(taskModel.name) ?? null,
       fallbackTriggerTokens: this.loopPruneFallback.triggerTokens,
       fallbackTargetTokens: this.loopPruneFallback.targetTokens,
+      fallbackHardLimitTokens: this.loopPruneFallback.hardLimitTokens,
       keepRecentToolResults: 6,
     });
     const priorAssistant = this.store.db
@@ -1489,6 +1498,14 @@ export class TaskService {
           } catch {
             // observation resolution failures never break the task
           }
+        },
+        onHardLimitDisabled: () => {
+          this.logTaskEvent("context_budget", {
+            task_id: task.id,
+            topic_id: topic.id,
+            action: "hard_limit_disabled",
+            reason: "unknown_context_window",
+          });
         },
         signal: controller.signal,
         continueOnRequestAbort: true,
