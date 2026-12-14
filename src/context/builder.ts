@@ -27,15 +27,24 @@ export function imagesFromMetaJson(metaJson: string | null): ImageContent[] {
   }
 }
 
-function segmentsFromMetaJson(metaJson: string | null): PersistedTurnSegment[] {
+function segmentsFromMetaJson(metaJson: string | null): {
+  segments: PersistedTurnSegment[];
+  tokenEstimateIncludesTrace: boolean;
+} {
   if (!metaJson) {
-    return [];
+    return { segments: [], tokenEstimateIncludesTrace: false };
   }
   try {
-    const parsed = JSON.parse(metaJson) as { segments?: unknown };
-    return Array.isArray(parsed.segments) ? (parsed.segments as PersistedTurnSegment[]) : [];
+    const parsed = JSON.parse(metaJson) as {
+      segments?: unknown;
+      tokenEstimateIncludesTrace?: unknown;
+    };
+    return {
+      segments: Array.isArray(parsed.segments) ? (parsed.segments as PersistedTurnSegment[]) : [],
+      tokenEstimateIncludesTrace: parsed.tokenEstimateIncludesTrace === true,
+    };
   } catch {
-    return [];
+    return { segments: [], tokenEstimateIncludesTrace: false };
   }
 }
 
@@ -257,7 +266,8 @@ export function buildMainContext(input: {
     // Images persisted in meta (user uploads) ride along again; adapters strip
     // them with a text note when the active model has no vision support.
     const images = msg.role === "user" ? imagesFromMetaJson(msg.meta_json) : [];
-    const trace = msg.role === "assistant" ? renderToolTrace(segmentsFromMetaJson(msg.meta_json)) : "";
+    const messageMeta = segmentsFromMetaJson(msg.meta_json);
+    const trace = msg.role === "assistant" ? renderToolTrace(messageMeta.segments) : "";
     const content = trace
       ? (msg.content ? `${msg.content}\n\n${trace}` : trace)
       : msg.content;
@@ -266,16 +276,17 @@ export function buildMainContext(input: {
       content,
       ...(images.length > 0 ? { images } : {}),
     });
-    const tok = msg.token_estimate;
-    tokenEstimate += tok;
+    const traceTokens = trace ? estimateTokens(trace) : 0;
+    const textTokens = messageMeta.tokenEstimateIncludesTrace
+      ? Math.max(0, msg.token_estimate - traceTokens)
+      : msg.token_estimate;
+    tokenEstimate += textTokens + traceTokens;
     composition.push({
       block: "topic-history",
       source: `message:${msg.id}`,
-      tokens: tok,
+      tokens: textTokens,
     });
-    if (trace) {
-      const traceTokens = estimateTokens(trace);
-      tokenEstimate += traceTokens;
+    if (traceTokens > 0) {
       composition.push({
         block: "topic-history-tool-trace",
         source: `message:${msg.id}`,

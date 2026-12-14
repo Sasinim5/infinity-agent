@@ -36,7 +36,12 @@ import {
   type AppContext,
   type RuntimeState,
 } from "./context";
-import { resolveLoopPruneConfig, type AgentConfig } from "../config";
+import {
+  DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
+  DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+  resolveLoopPruneConfig,
+  type AgentConfig,
+} from "../config";
 import type { openStore } from "../store/db";
 
 export interface RouteDecidedInfo {
@@ -1126,8 +1131,10 @@ export class SessionRuntime {
           this.ctx.getProviderState(),
           this.ctx.currentMainModel,
         ),
-        fallbackTriggerTokens: config.context.loopPruneTriggerTokens ?? 100000,
-        fallbackTargetTokens: config.context.loopPruneTargetTokens ?? 60000,
+        fallbackTriggerTokens:
+          config.context.loopPruneTriggerTokens ?? DEFAULT_LOOP_PRUNE_TRIGGER_TOKENS,
+        fallbackTargetTokens:
+          config.context.loopPruneTargetTokens ?? DEFAULT_LOOP_PRUNE_TARGET_TOKENS,
         keepRecentToolResults: 6,
       });
       try {
@@ -1289,6 +1296,7 @@ export class SessionRuntime {
                   meta: {
                     model: this.ctx.currentMainModel,
                     partialBeforeSteer: true,
+                    tokenEstimateIncludesTrace: true,
                     segments: compactedSegments,
                   },
                 });
@@ -1468,6 +1476,7 @@ export class SessionRuntime {
           tokenEstimate: estimateTokens(persistedAnswer) + estimateTokens(trace),
           meta: {
             ...assistantMeta,
+            tokenEstimateIncludesTrace: true,
             ...(abortReason ? { watchdogEnded: abortReason === "watchdog_model_stall" } : {}),
           },
         });
