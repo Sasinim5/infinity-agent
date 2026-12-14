@@ -1495,7 +1495,8 @@ export class SessionRuntime {
 
       await topicService.refreshTopicRepresentation(topic.id);
       topicService.scheduleTopicCardUpdate(topic.id);
-      if (fullAnswer.trim()) {
+      const hasToolSegments = turnSegments.some((s) => s.type === "tool");
+      if (fullAnswer.trim() || hasToolSegments) {
         topicService.scheduleWorkingStateUpdate(topic.id, {
           answer: fullAnswer,
           tools: turnSegments

@@ -37,6 +37,7 @@ export type WorkingStateTurnInput = {
 };
 
 const WRITE_TOOL_PATTERN = /(edit_file|write_file|shell|script_create|script_patch|scene_save|write_text)/;
+const WORKING_STATE_TIMEOUT_MS = 60_000;
 
 /** Turn-end working_state refresh is worth an aux call only when the turn
     left open todos or touched files/commands — chat turns stay free. */
@@ -64,7 +65,7 @@ export function buildWorkingStatePrompt(
     `Previous working_state:\n${previous || "(empty)"}`,
     `Open todos:\n${todos.join("\n") || "(none)"}`,
     `Tool calls this turn (oldest first${input.tools.length > maxToolLines ? `, last ${maxToolLines} of ${input.tools.length}` : ""}):\n${tools.join("\n") || "(none)"}`,
-    `Final answer this turn:\n${input.answer.slice(0, 4000)}`,
+    `Final answer this turn:\n${input.answer.slice(0, 4000) || "(no final answer this turn)"}`,
   ].join("\n\n");
 }
 
@@ -241,6 +242,9 @@ export class TopicService {
   }
 
   private readonly workingStateRunning = new Set<string>();
+  private readonly workingStatePendingInput = new Map<string, WorkingStateTurnInput>();
+  private readonly workingStateRefreshChains = new Map<string, Promise<void>>();
+  private readonly workingStateGenerationByTopic = new Map<string, number>();
 
   /** Refresh working_state at turn end (not only at compaction) so a
       continuation turn reads current progress instead of a stale summary.
@@ -253,18 +257,80 @@ export class TopicService {
       return;
     }
     // Compaction writes working_state too; let it win rather than race.
-    if (this.workingStateRunning.has(topicId) || this.compactionRunning.has(topicId)) {
+    if (this.compactionRunning.has(topicId)) {
       return;
     }
-    this.workingStateRunning.add(topicId);
-    void this.generateWorkingState(topicId, input)
-      .catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        this.showWarnings?.(`[warn] working_state update failed: ${message}`);
-      })
-      .finally(() => {
-        this.workingStateRunning.delete(topicId);
+    if (this.workingStateRunning.has(topicId)) {
+      this.workingStatePendingInput.set(topicId, input);
+      return;
+    }
+    this.startWorkingStateRefreshChain(topicId, input);
+  }
+
+  async waitForWorkingState(topicId: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (true) {
+      const chain = this.workingStateRefreshChains.get(topicId);
+      if (!chain) {
+        return true;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return false;
+      }
+      const finished = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        }, remaining);
+        void chain.finally(() => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(true);
+          }
+        });
       });
+      if (!finished) {
+        return false;
+      }
+    }
+  }
+
+  private startWorkingStateRefreshChain(topicId: string, initialInput: WorkingStateTurnInput): void {
+    const run = async (): Promise<void> => {
+      this.workingStateRunning.add(topicId);
+      let nextInput: WorkingStateTurnInput | null = initialInput;
+      try {
+        while (nextInput) {
+          try {
+            await this.generateWorkingState(topicId, nextInput);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message === "working_state update timed out") {
+              this.showWarnings?.("[warn] working_state update timed out");
+            } else {
+              this.showWarnings?.(`[warn] working_state update failed: ${message}`);
+            }
+          }
+          if (this.compactionRunning.has(topicId)) {
+            this.workingStatePendingInput.delete(topicId);
+            break;
+          }
+          nextInput = this.workingStatePendingInput.get(topicId) ?? null;
+          this.workingStatePendingInput.delete(topicId);
+        }
+      } finally {
+        this.workingStateRunning.delete(topicId);
+        this.workingStatePendingInput.delete(topicId);
+        this.workingStateRefreshChains.delete(topicId);
+      }
+    };
+    const chain = run();
+    this.workingStateRefreshChains.set(topicId, chain);
   }
 
   private async generateWorkingState(topicId: string, input: WorkingStateTurnInput): Promise<void> {
@@ -272,8 +338,29 @@ export class TopicService {
     if (!topic) {
       return;
     }
+    const generation = (this.workingStateGenerationByTopic.get(topicId) ?? 0) + 1;
+    this.workingStateGenerationByTopic.set(topicId, generation);
     const prompt = buildWorkingStatePrompt(topic.working_state ?? "", input);
-    const result = await this.resolveModel()!.complete([{ role: "user", content: prompt }]);
+    const model = this.resolveModel()!;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        reject(new Error("working_state update timed out"));
+      }, WORKING_STATE_TIMEOUT_MS);
+    });
+    const result = await Promise.race([
+      model.complete([{ role: "user", content: prompt }], controller ? { signal: controller.signal } : undefined),
+      timeout,
+    ]).finally(() => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    });
+    if (this.workingStateGenerationByTopic.get(topicId) !== generation) {
+      return;
+    }
     const text = result.text.replace(/^```\w*\n?|```$/g, "").trim();
     if (!text || this.compactionRunning.has(topicId)) {
       return;

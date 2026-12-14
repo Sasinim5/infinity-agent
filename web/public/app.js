@@ -654,8 +654,11 @@ function dispatch(msg) {
     }
     case 'autocontinue.pending': {
       if (msg.sessionId !== state.currentSessionId || msg.topicId !== curTopicId()) return;
+      const label = msg.phase === 'working_state'
+        ? t('autocontinue.workingState')
+        : t('autocontinue.pending', { done: msg.done, total: msg.total });
       toastAction(
-        t('autocontinue.pending', { done: msg.done, total: msg.total }),
+        label,
         t('autocontinue.cancel'),
         () => wsSend({ type: 'autocontinue.cancel', sessionId: state.currentSessionId, topicId: msg.topicId }),
       );

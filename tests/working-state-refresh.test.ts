@@ -33,4 +33,9 @@ describe("turn-end working_state refresh", () => {
     expect(prompt).not.toContain("cmd9\n");
     expect(prompt).toContain("last 60 of 70");
   });
+
+  test("prompt shows placeholder when final answer is empty", () => {
+    const prompt = buildWorkingStatePrompt("old", { answer: "", tools: [], todos: [] });
+    expect(prompt).toContain("Final answer this turn:\n(no final answer this turn)");
+  });
 });

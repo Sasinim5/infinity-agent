@@ -305,6 +305,8 @@ interface AutoContinueCountdown {
   topicId: string;
   done: number;
   total: number;
+  cancelled: boolean;
+  phase?: "working_state";
 }
 
 const autoContinueChains = new Map<string, AutoContinueChainState>();
@@ -363,6 +365,7 @@ function cancelCountdown(sessionId: string, topicId: string): void {
   if (!item) {
     return;
   }
+  item.cancelled = true;
   clearTimeout(item.timer);
   autoContinueCountdowns.delete(key);
 }
@@ -818,6 +821,7 @@ function scheduleAutoContinue(input: {
   text?: string;
 }): void {
   const { ctx, hub, approvals, session, topic, chain, open, progress } = input;
+  const key = chainKey(session.id, topic.id);
   cancelCountdown(session.id, topic.id);
   hub.broadcast({
     type: "autocontinue.pending",
@@ -827,53 +831,80 @@ function scheduleAutoContinue(input: {
     total: progress.total,
     delayMs: 2000,
   });
-  const timer = setTimeout(async () => {
-    autoContinueCountdowns.delete(chainKey(session.id, topic.id));
-    const refreshedTopic = ctx.store.getTopic(topic.id);
-    if (!refreshedTopic) {
-      return;
-    }
-    const check = shouldAutoContinueNow({
-      ctx,
-      approvals,
-      sessionId: session.id,
-      topic: refreshedTopic,
-      chain,
-    });
-    if (!check.ok) {
-      return;
-    }
-    const text = input.text ?? buildAutoContinuePrompt(check.progress, check.open);
-    const started = await startTurn(
-      ctx,
-      hub,
-      approvals,
-      session,
-      text,
-      refreshedTopic.id,
-      undefined,
-      "system",
-      { before: check.progress },
-    );
-    if (started) {
-      chain.continuationTurns += 1;
-      markChainActivity(session.id, refreshedTopic.id);
-      void ctx.logger.log("auto_continue", {
-        session_id: session.id,
-        topic_id: refreshedTopic.id,
-        action: "started",
-        done: check.progress.completed,
-        total: check.progress.total,
-      });
-    }
-  }, 2000);
-  autoContinueCountdowns.set(chainKey(session.id, topic.id), {
-    timer,
+  const countdown: AutoContinueCountdown = {
+    timer: null as unknown as ReturnType<typeof setTimeout>,
     sessionId: session.id,
     topicId: topic.id,
     done: progress.completed,
     total: progress.total,
-  });
+    cancelled: false,
+  };
+  countdown.timer = setTimeout(async () => {
+    try {
+      const active = autoContinueCountdowns.get(key);
+      if (!active || active !== countdown || active.cancelled) {
+        return;
+      }
+      countdown.phase = "working_state";
+      hub.broadcast({
+        type: "autocontinue.pending",
+        sessionId: session.id,
+        topicId: topic.id,
+        done: progress.completed,
+        total: progress.total,
+        delayMs: 2000,
+        phase: "working_state",
+      });
+      await ctx.topicService.waitForWorkingState(topic.id, 30_000);
+      const stillActive = autoContinueCountdowns.get(key);
+      if (!stillActive || stillActive !== countdown || stillActive.cancelled) {
+        return;
+      }
+      autoContinueCountdowns.delete(key);
+      const refreshedTopic = ctx.store.getTopic(topic.id);
+      if (!refreshedTopic) {
+        return;
+      }
+      const check = shouldAutoContinueNow({
+        ctx,
+        approvals,
+        sessionId: session.id,
+        topic: refreshedTopic,
+        chain,
+      });
+      if (!check.ok) {
+        return;
+      }
+      const text = input.text ?? buildAutoContinuePrompt(check.progress, check.open);
+      const started = await startTurn(
+        ctx,
+        hub,
+        approvals,
+        session,
+        text,
+        refreshedTopic.id,
+        undefined,
+        "system",
+        { before: check.progress },
+      );
+      if (started) {
+        chain.continuationTurns += 1;
+        markChainActivity(session.id, refreshedTopic.id);
+        void ctx.logger.log("auto_continue", {
+          session_id: session.id,
+          topic_id: refreshedTopic.id,
+          action: "started",
+          done: check.progress.completed,
+          total: check.progress.total,
+        });
+      }
+    } finally {
+      if (autoContinueCountdowns.get(key) === countdown) {
+        autoContinueCountdowns.delete(key);
+      }
+    }
+  }, 2000);
+  autoContinueCountdowns.set(key, countdown);
 }
 
 async function handleMessageSend(
