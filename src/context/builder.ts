@@ -268,12 +268,15 @@ export function buildMainContext(input: {
     const images = msg.role === "user" ? imagesFromMetaJson(msg.meta_json) : [];
     const messageMeta = segmentsFromMetaJson(msg.meta_json);
     const trace = msg.role === "assistant" ? renderToolTrace(messageMeta.segments) : "";
-    const content = trace
-      ? (msg.content ? `${msg.content}\n\n${trace}` : trace)
-      : msg.content;
+    // Clean-attribution (same principle as the injection block below): the
+    // auto-recorded tool trace must NOT be concatenated into the assistant
+    // message — models pattern-match on assistant turns and start imitating
+    // the trace block into their own replies (observed in production with
+    // kimi). Deliver it as its own SEPARATE user-role message right after the
+    // assistant turn it belongs to.
     messages.push({
       role: msg.role === "assistant" ? "assistant" : "user",
-      content,
+      content: msg.content,
       ...(images.length > 0 ? { images } : {}),
     });
     const traceTokens = trace ? estimateTokens(trace) : 0;
@@ -286,7 +289,11 @@ export function buildMainContext(input: {
       source: `message:${msg.id}`,
       tokens: textTokens,
     });
-    if (traceTokens > 0) {
+    if (trace) {
+      messages.push({
+        role: "user",
+        content: trace,
+      });
       composition.push({
         block: "topic-history-tool-trace",
         source: `message:${msg.id}`,

@@ -188,6 +188,22 @@ function truncatePlain(text: string, max: number): string {
   return `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+const AUTO_TRACE_MARKER = "[Auto-recorded tool calls of this turn";
+
+/**
+ * Safety net: strip an imitated auto-tool-trace block from model output.
+ * Models occasionally repeat the trace block into their own reply (the
+ * structural injection fix prevents this; this cleans any residual case so
+ * the persisted reply never contains system-log text).
+ */
+export function stripAutoToolTrace(text: string): string {
+  const idx = text.indexOf(AUTO_TRACE_MARKER);
+  if (idx < 0) {
+    return text;
+  }
+  return text.slice(0, idx).trimEnd();
+}
+
 export function renderToolTrace(segments: PersistedTurnSegment[]): string {
   const toolSegments = segments.filter((segment): segment is Extract<PersistedTurnSegment, { type: "tool" }> =>
     segment.type === "tool"
@@ -237,11 +253,11 @@ export function renderToolTrace(segments: PersistedTurnSegment[]): string {
     const kept = lines.slice(-39);
     const omitted = lines.length - kept.length;
     return [
-      "[Auto-recorded tool calls of this turn - system log, not part of the reply; do not imitate]",
+      `${AUTO_TRACE_MARKER} - system log, not part of the reply; do not imitate]`,
       `... ${omitted} earlier calls omitted`,
       ...kept,
     ].join("\n");
   }
-  return ["[Auto-recorded tool calls of this turn - system log, not part of the reply; do not imitate]", ...lines]
+  return [`${AUTO_TRACE_MARKER} - system log, not part of the reply; do not imitate]`, ...lines]
     .join("\n");
 }

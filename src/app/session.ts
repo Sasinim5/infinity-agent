@@ -21,6 +21,7 @@ import {
   parsePendingItemSegment,
   pushTextSegment,
   renderToolTrace,
+  stripAutoToolTrace,
   type PersistedTurnSegment,
 } from "./turnSegments";
 import {
@@ -1427,7 +1428,10 @@ export class SessionRuntime {
       events.onContent("\n");
       const abortReason = this.abortReasons.get(topic.id);
       this.abortReasons.delete(topic.id);
-      const fullAnswer = streamedAnswer.trim() ? streamedAnswer : answer;
+      const fullAnswerRaw = streamedAnswer.trim() ? streamedAnswer : answer;
+      // Safety net: some models imitate the auto-recorded tool-trace block
+      // into their reply; strip any such block before persisting/chunking.
+      const fullAnswer = stripAutoToolTrace(fullAnswerRaw);
       // When part of the turn was already persisted ahead of a steer, store
       // only the remainder here (the full text still feeds the exchange chunk).
       const persistedAnswer =
