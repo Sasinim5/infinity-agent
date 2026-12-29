@@ -1333,50 +1333,40 @@ async function handleMessageSend(
 
 function terminateSupervisorCallIfCurrent(input: {
   ctx: AppContext;
-  hub: Hub;
   session: SessionRow;
   topic: TopicRow;
   key: string;
   action: { id: string; reason: string };
-}): boolean {
-  const { ctx, hub, session, topic, key, action } = input;
+}): { attempted: boolean; issued: boolean; reason?: string } {
+  const { ctx, session, topic, key, action } = input;
   const activeCalls = supervisorLongCalls.get(key);
   if (action.id.startsWith("tool:")) {
     if (!activeCalls?.has(action.id)) {
-      return false;
+      return { attempted: false, issued: false };
     }
-    ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
-    appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
-      supervisorTermination: true,
-      terminatedCallId: action.id,
-    });
-    return true;
+    const issued = ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
+    return { attempted: true, issued, ...(issued ? {} : { reason: "tool_call_not_found" }) };
   }
   if (isTaskPatrolCallId(action.id)) {
     const taskCallsNow = ctx.taskService.listPatrolCalls(session.id, topic.id);
     if (!taskCallsNow.some((call) => call.id === action.id)) {
-      return false;
+      return { attempted: false, issued: false };
     }
-    ctx.taskService.terminatePatrolCall(action.id);
-    appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
-      supervisorTermination: true,
-      terminatedCallId: action.id,
-    });
-    return true;
+    const issued = ctx.taskService.terminatePatrolCall(action.id);
+    return { attempted: true, issued, ...(issued ? {} : { reason: "task_call_not_found" }) };
   }
   if (action.id.startsWith("model:")) {
     if (!activeCalls?.has(action.id)) {
-      return false;
+      return { attempted: false, issued: false };
     }
     const runtime = ctx.runtimes.get(session.id);
-    runtime?.abortModelRequest(topic.id);
-    appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
-      supervisorTermination: true,
-      terminatedCallId: action.id,
-    });
-    return true;
+    if (!runtime) {
+      return { attempted: true, issued: false, reason: "runtime_missing" };
+    }
+    const issued = runtime.abortModelRequest(topic.id);
+    return { attempted: true, issued, ...(issued ? {} : { reason: "model_abort_not_found" }) };
   }
-  return false;
+  return { attempted: false, issued: false };
 }
 
 export function applyCompletedChainReset(
@@ -1447,17 +1437,29 @@ function runSupervisorLocalPhase(input: {
     if (action.action !== "terminate" || handledCallIds.has(action.id)) {
       continue;
     }
-    if (
-      terminateSupervisorCallIfCurrent({
-        ctx,
-        hub,
-        session,
-        topic,
-        key,
-        action: { id: action.id, reason: action.reason },
-      })
-    ) {
-      handledCallIds.add(action.id);
+    const termination = terminateSupervisorCallIfCurrent({
+      ctx,
+      session,
+      topic,
+      key,
+      action: { id: action.id, reason: action.reason },
+    });
+    if (!termination.attempted) {
+      continue;
+    }
+    handledCallIds.add(action.id);
+    if (termination.issued) {
+      appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已发出终止请求 ${action.id}: ${action.reason}`, {
+        supervisorTermination: true,
+        terminatedCallId: action.id,
+      });
+    } else {
+      void ctx.logger.log("supervisor_terminate_not_issued", {
+        session_id: session.id,
+        topic_id: topic.id,
+        call_id: action.id,
+        reason: termination.reason ?? "unknown",
+      });
     }
   }
 
@@ -1477,7 +1479,7 @@ function runSupervisorLocalPhase(input: {
     trigger !== "turn_end" &&
     chain &&
     shouldParkChain({
-      idleMs: Math.max(0, Date.now() - lastActivityMs),
+      idleMs: Math.max(0, snapshot.nowMs - lastActivityMs),
       thresholdMs: Math.max(0, ctx.config.watchdog.chainAbandonMinutes) * 60_000,
       hasOpenTodos: openTodoCount > 0,
       busy:
@@ -1948,17 +1950,29 @@ async function runSupervisorHealthCheck(input: {
       if (localPhase.handledCallIds.has(action.id)) {
         continue;
       }
-      if (
-        terminateSupervisorCallIfCurrent({
-          ctx,
-          hub,
-          session,
-          topic,
-          key,
-          action: { id: action.id, reason: action.reason },
-        })
-      ) {
-        localPhase.handledCallIds.add(action.id);
+      const termination = terminateSupervisorCallIfCurrent({
+        ctx,
+        session,
+        topic,
+        key,
+        action: { id: action.id, reason: action.reason },
+      });
+      if (!termination.attempted) {
+        continue;
+      }
+      localPhase.handledCallIds.add(action.id);
+      if (termination.issued) {
+        appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已发出终止请求 ${action.id}: ${action.reason}`, {
+          supervisorTermination: true,
+          terminatedCallId: action.id,
+        });
+      } else {
+        void ctx.logger.log("supervisor_terminate_not_issued", {
+          session_id: session.id,
+          topic_id: topic.id,
+          call_id: action.id,
+          reason: termination.reason ?? "unknown",
+        });
       }
     }
     if (plan.nextCheckSeconds) {
