@@ -1202,14 +1202,32 @@ async function runSupervisorHealthCheck(input: {
   ].join("\n\n");
   try {
     if (!fallback) {
-      const result = await modelInfo.model.complete([{ role: "user", content: prompt }], {
-        // 400 truncated the JSON mid-object (failures all hit exactly 400
-        // output tokens) → "invalid supervisor JSON".
-        maxTokens: 1500,
-      });
-      inputTokens = result.usage?.inputTokens ?? null;
-      outputTokens = result.usage?.outputTokens ?? null;
-      modelResult = parseSupervisorHealthOutput(result.text);
+      const controller = new AbortController();
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            controller.abort();
+            reject(new Error("timeout"));
+          }, 60_000);
+        });
+        const result = await Promise.race([
+          modelInfo.model.complete([{ role: "user", content: prompt }], {
+            // 400 truncated the JSON mid-object (failures all hit exactly 400
+            // output tokens) → "invalid supervisor JSON".
+            maxTokens: 1500,
+            signal: controller.signal,
+          }),
+          timeoutPromise,
+        ]);
+        inputTokens = result.usage?.inputTokens ?? null;
+        outputTokens = result.usage?.outputTokens ?? null;
+        modelResult = parseSupervisorHealthOutput(result.text);
+      } finally {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
+      }
       if (!modelResult) {
         fallback = true;
         supervisorFailed = true;
@@ -1226,7 +1244,11 @@ async function runSupervisorHealthCheck(input: {
     await ctx.logger.log("supervisor_error", {
       session_id: session.id,
       topic_id: topic.id,
-      message: error instanceof Error ? error.message : String(error),
+      message: error instanceof Error && error.message === "timeout"
+        ? "timeout"
+        : error instanceof Error
+          ? error.message
+          : String(error),
     });
   } finally {
     supervisorChecksRunning.delete(key);
@@ -1965,6 +1987,7 @@ export function bindApprovals(approvals: ApprovalRegistry): void {
 }
 
 let supervisorWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+let supervisorWatchdogTickRunning = false;
 export function startSupervisorWatchdog(
   ctx: AppContext,
   hub: Hub,
@@ -1974,136 +1997,150 @@ export function startSupervisorWatchdog(
     return;
   }
   supervisorWatchdogTimer = setInterval(() => {
+    if (supervisorWatchdogTickRunning) {
+      return;
+    }
+    supervisorWatchdogTickRunning = true;
     void (async () => {
-      const candidateKeys = new Set<string>();
-      for (const key of autoContinueChains.keys()) {
-        candidateKeys.add(key);
-      }
-      for (const key of supervisorLongCalls.keys()) {
-        candidateKeys.add(key);
-      }
-      for (const turn of activeTurnSnapshot()) {
-        if (turn.topicId) {
-          candidateKeys.add(chainKey(turn.sessionId, turn.topicId));
+      try {
+        const candidateKeys = new Set<string>();
+        for (const key of autoContinueChains.keys()) {
+          candidateKeys.add(key);
         }
-      }
-      const taskRows = ctx.store.db
-        .query(
-          "SELECT DISTINCT session_id, parent_topic_id FROM tasks WHERE status IN ('queued','running')",
-        )
-        .all() as Array<{ session_id: string; parent_topic_id: string }>;
-      for (const row of taskRows) {
-        if (row.session_id && row.parent_topic_id) {
-          candidateKeys.add(chainKey(row.session_id, row.parent_topic_id));
+        for (const key of supervisorLongCalls.keys()) {
+          candidateKeys.add(key);
         }
-      }
-      for (const key of candidateKeys) {
-        const [sessionId, topicId] = key.split(":");
-        if (!sessionId || !topicId) {
-          continue;
-        }
-        const session = ctx.store.getSession(sessionId);
-        const topic = ctx.store.getTopic(topicId);
-        if (!session || !topic) {
-          continue;
-        }
-        const chain = autoContinueChains.get(key) ?? null;
-        // Completed-chain reset: once every todo is closed, a lingering
-        // non-ok supervisor state (e.g. a transient health-check failure)
-        // is stale — reset it so the chain doesn't wear it forever.
-        const chainRowForReset = ctx.store.getSupervisorChain(topicId);
-        if (
-          chainRowForReset &&
-          chainRowForReset.supervisor_state !== "ok" &&
-          currentOpenTodos(topic).length === 0
-        ) {
-          ctx.store.patchSupervisorChain(topicId, { supervisorState: "ok", supervisorError: null });
-          ctx.store.addSupervisorDecision({
-            sessionId,
-            topicId,
-            chainId: chainRowForReset.chain_id,
-            mode: "status_clear",
-            status: "normal",
-            observations: ["chain completed; supervisor state reset"],
-            signals: [],
-            model: "system",
-            latencyMs: null,
-            inputTokens: null,
-            outputTokens: null,
-          });
-        }
-        const hasActiveTurn = activeTurnSnapshot().some(
-          (turn) => turn.sessionId === sessionId && turn.topicId === topicId,
-        );
-        const hasTaskWork = hasQueuedOrRunningTaskForTopic(ctx, sessionId, topicId);
-        const taskCalls = ctx.taskService.listPatrolCalls(sessionId, topicId);
-        const mainCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])];
-        const hasRegisteredCalls = mainCalls.length > 0 || taskCalls.length > 0;
-        // An idle chain (no turn, no tasks, no calls) with open todos is
-        // exactly what the idle check exists for — don't skip it here.
-        const idleChainWithTodos =
-          !!chain && !chain.stoppedUntilUser && currentOpenTodos(topic).length > 0;
-        if (!hasActiveTurn && !hasTaskWork && !hasRegisteredCalls && !idleChainWithTodos) {
-          continue;
-        }
-        const lastTaskActivityMs = getTaskLastActivityMs(ctx, sessionId, topicId);
-        const lastActivityMs = Math.max(
-          chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
-          lastTaskActivityMs ?? 0,
-        );
-        const allowChainIdle = !!chain && !chain.stoppedUntilUser;
-        const idleCandidate =
-          allowChainIdle &&
-          !hasActiveTurn &&
-          !hasQueuedUserSend(sessionId) &&
-          !hasPendingApprovalForSession(approvals, sessionId) &&
-          !hasTaskWork &&
-          currentOpenTodos(topic).length > 0 &&
-          (Date.now() - lastActivityMs) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
-        const mergedCalls = [...mainCalls, ...taskCalls];
-        const hasPatrolCandidate = mergedCalls.some((call) => {
-          const elapsedSeconds =
-            typeof call.startedAtMs === "number"
-              ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
-              : call.elapsedSeconds;
-          if (elapsedSeconds < ctx.config.watchdog.patrolStartSeconds) {
-            return false;
+        const activeTurns = activeTurnSnapshot();
+        for (const turn of activeTurns) {
+          if (turn.topicId) {
+            candidateKeys.add(chainKey(turn.sessionId, turn.topicId));
           }
-          const nextAt = supervisorNextCheckAt.get(key) ?? call.nextPatrolAt ?? null;
-          return nextAt === null || Math.floor(Date.now() / 1000) >= nextAt;
-        });
-        const hasHardCeilingCandidate = mergedCalls.some((call) => {
-          const elapsedSeconds =
-            typeof call.startedAtMs === "number"
-              ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
-              : call.elapsedSeconds;
-          if (call.kind === "model") {
-            return (
-              ctx.config.watchdog.modelHardMaxMinutes > 0 &&
-              elapsedSeconds >= ctx.config.watchdog.modelHardMaxMinutes * 60
+        }
+        const taskRows = ctx.store.db
+          .query(
+            "SELECT DISTINCT session_id, parent_topic_id FROM tasks WHERE status IN ('queued','running')",
+          )
+          .all() as Array<{ session_id: string; parent_topic_id: string }>;
+        for (const row of taskRows) {
+          if (row.session_id && row.parent_topic_id) {
+            candidateKeys.add(chainKey(row.session_id, row.parent_topic_id));
+          }
+        }
+
+        const checks: Promise<void>[] = [];
+        for (const key of candidateKeys) {
+          checks.push((async () => {
+            const [sessionId, topicId] = key.split(":");
+            if (!sessionId || !topicId) {
+              return;
+            }
+            const session = ctx.store.getSession(sessionId);
+            const topic = ctx.store.getTopic(topicId);
+            if (!session || !topic) {
+              return;
+            }
+            const chain = autoContinueChains.get(key) ?? null;
+            // Completed-chain reset: once every todo is closed, a lingering
+            // non-ok supervisor state (e.g. a transient health-check failure)
+            // is stale — reset it so the chain doesn't wear it forever.
+            const chainRowForReset = ctx.store.getSupervisorChain(topicId);
+            if (
+              chainRowForReset &&
+              chainRowForReset.supervisor_state !== "ok" &&
+              currentOpenTodos(topic).length === 0
+            ) {
+              ctx.store.patchSupervisorChain(topicId, { supervisorState: "ok", supervisorError: null });
+              ctx.store.addSupervisorDecision({
+                sessionId,
+                topicId,
+                chainId: chainRowForReset.chain_id,
+                mode: "status_clear",
+                status: "normal",
+                observations: ["chain completed; supervisor state reset"],
+                signals: [],
+                model: "system",
+                latencyMs: null,
+                inputTokens: null,
+                outputTokens: null,
+              });
+            }
+            const hasActiveTurn = activeTurns.some(
+              (turn) => turn.sessionId === sessionId && turn.topicId === topicId,
             );
-          }
-          return (
-            typeof call.ownTimeoutSeconds === "number" &&
-            call.ownTimeoutSeconds > 0 &&
-            elapsedSeconds >= call.ownTimeoutSeconds
-          );
-        });
-        if (!idleCandidate && !hasPatrolCandidate && !hasHardCeilingCandidate) {
-          continue;
+            const hasTaskWork = hasQueuedOrRunningTaskForTopic(ctx, sessionId, topicId);
+            const taskCalls = ctx.taskService.listPatrolCalls(sessionId, topicId);
+            const mainCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])];
+            const hasRegisteredCalls = mainCalls.length > 0 || taskCalls.length > 0;
+            // An idle chain (no turn, no tasks, no calls) with open todos is
+            // exactly what the idle check exists for — don't skip it here.
+            const idleChainWithTodos =
+              !!chain && !chain.stoppedUntilUser && currentOpenTodos(topic).length > 0;
+            if (!hasActiveTurn && !hasTaskWork && !hasRegisteredCalls && !idleChainWithTodos) {
+              return;
+            }
+            const lastTaskActivityMs = getTaskLastActivityMs(ctx, sessionId, topicId);
+            const lastActivityMs = Math.max(
+              chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
+              lastTaskActivityMs ?? 0,
+            );
+            const allowChainIdle = !!chain && !chain.stoppedUntilUser;
+            const idleCandidate =
+              allowChainIdle &&
+              !hasActiveTurn &&
+              !hasQueuedUserSend(sessionId) &&
+              !hasPendingApprovalForSession(approvals, sessionId) &&
+              !hasTaskWork &&
+              currentOpenTodos(topic).length > 0 &&
+              (Date.now() - lastActivityMs) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
+            const mergedCalls = [...mainCalls, ...taskCalls];
+            const hasPatrolCandidate = mergedCalls.some((call) => {
+              const elapsedSeconds =
+                typeof call.startedAtMs === "number"
+                  ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
+                  : call.elapsedSeconds;
+              if (elapsedSeconds < ctx.config.watchdog.patrolStartSeconds) {
+                return false;
+              }
+              const nextAt = supervisorNextCheckAt.get(key) ?? call.nextPatrolAt ?? null;
+              return nextAt === null || Math.floor(Date.now() / 1000) >= nextAt;
+            });
+            const hasHardCeilingCandidate = mergedCalls.some((call) => {
+              const elapsedSeconds =
+                typeof call.startedAtMs === "number"
+                  ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
+                  : call.elapsedSeconds;
+              if (call.kind === "model") {
+                return (
+                  ctx.config.watchdog.modelHardMaxMinutes > 0 &&
+                  elapsedSeconds >= ctx.config.watchdog.modelHardMaxMinutes * 60
+                );
+              }
+              return (
+                typeof call.ownTimeoutSeconds === "number" &&
+                call.ownTimeoutSeconds > 0 &&
+                elapsedSeconds >= call.ownTimeoutSeconds
+              );
+            });
+            if (!idleCandidate && !hasPatrolCandidate && !hasHardCeilingCandidate) {
+              return;
+            }
+            await runSupervisorHealthCheck({
+              ctx,
+              hub,
+              approvals,
+              session,
+              topic,
+              chain,
+              trigger: idleCandidate ? "watchdog_idle" : "patrol",
+              turnJustEnded: false,
+              repeatedFailureSignals: [],
+              taskAnomalySignals: [],
+            });
+          })());
         }
-        await runSupervisorHealthCheck({
-          ctx,
-          hub,
-          approvals,
-          session,
-          topic,
-          chain,
-          trigger: idleCandidate ? "watchdog_idle" : "patrol",
-          turnJustEnded: false,
-          repeatedFailureSignals: [],
-          taskAnomalySignals: [],
-        });
+        await Promise.allSettled(checks);
+      } finally {
+        supervisorWatchdogTickRunning = false;
       }
     })();
   }, 60_000);
