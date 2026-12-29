@@ -833,7 +833,7 @@ describe("chain parking threshold helper", () => {
 });
 
 describe("supervisor watchdog helpers", () => {
-  test("staleness validator rejects generation/chain/topic/parked mismatch", () => {
+  test("staleness validator rejects generation/chain/topic mismatch", () => {
     expect(
       isSupervisorResultCurrent({
         capturedGeneration: 2,
@@ -841,7 +841,6 @@ describe("supervisor watchdog helpers", () => {
         capturedChainId: "c1",
         currentChainId: "c1",
         topicExists: true,
-        stoppedUntilUser: false,
       }),
     ).toBe(true);
     expect(
@@ -851,7 +850,6 @@ describe("supervisor watchdog helpers", () => {
         capturedChainId: "c1",
         currentChainId: "c1",
         topicExists: true,
-        stoppedUntilUser: false,
       }),
     ).toBe(false);
     expect(
@@ -861,7 +859,6 @@ describe("supervisor watchdog helpers", () => {
         capturedChainId: "c1",
         currentChainId: "c2",
         topicExists: true,
-        stoppedUntilUser: false,
       }),
     ).toBe(false);
     expect(
@@ -871,17 +868,6 @@ describe("supervisor watchdog helpers", () => {
         capturedChainId: "c1",
         currentChainId: "c1",
         topicExists: false,
-        stoppedUntilUser: false,
-      }),
-    ).toBe(false);
-    expect(
-      isSupervisorResultCurrent({
-        capturedGeneration: 2,
-        currentGeneration: 2,
-        capturedChainId: "c1",
-        currentChainId: "c1",
-        topicExists: true,
-        stoppedUntilUser: true,
       }),
     ).toBe(false);
   });

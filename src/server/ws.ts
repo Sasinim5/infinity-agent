@@ -383,13 +383,11 @@ export function isSupervisorResultCurrent(input: {
   capturedChainId: string | null;
   currentChainId: string | null;
   topicExists: boolean;
-  stoppedUntilUser: boolean;
 }): boolean {
   return (
     input.topicExists &&
     input.capturedGeneration === input.currentGeneration &&
-    input.capturedChainId === input.currentChainId &&
-    !input.stoppedUntilUser
+    input.capturedChainId === input.currentChainId
   );
 }
 
@@ -857,7 +855,10 @@ function getTaskLastActivityMs(ctx: AppContext, sessionId: string, topicId: stri
 }
 
 function isTopicTurnRunning(sessionId: string, topicId: string): boolean {
-  return activeTurns.has(lockKey(sessionId, topicId));
+  return (
+    activeTurns.has(lockKey(sessionId, topicId)) ||
+    [...activeTurns.values()].some((turn) => turn.sessionId === sessionId && turn.topicId === topicId)
+  );
 }
 
 function sampleProcessTreeCpuMs(pid: number): number | null {
@@ -919,21 +920,11 @@ function openSupervisorChainForTopic(
 }
 
 function remapActiveTurnTopic(sessionId: string, turnId: string, topicId: string): void {
-  const desiredKey = lockKey(sessionId, topicId);
-  for (const [key, turn] of activeTurns) {
+  for (const turn of activeTurns.values()) {
     if (turn.turnId !== turnId || turn.sessionId !== sessionId) {
       continue;
     }
-    if (key === desiredKey) {
-      turn.topicId = topicId;
-      return;
-    }
-    if (activeTurns.has(desiredKey)) {
-      return;
-    }
-    activeTurns.delete(key);
     turn.topicId = topicId;
-    activeTurns.set(desiredKey, turn);
     return;
   }
 }
@@ -1508,14 +1499,12 @@ async function runSupervisorHealthCheck(input: {
     const topicExists = !!topicNow && topicNow.session_id === session.id;
     const currentGeneration = supervisorGeneration.get(key) ?? 0;
     const currentChainId = chainNow?.chain_id ?? null;
-    const stoppedUntilUser = chainNow?.stopped_until_user === 1;
     const current = isSupervisorResultCurrent({
       capturedGeneration,
       currentGeneration,
       capturedChainId,
       currentChainId,
       topicExists,
-      stoppedUntilUser,
     });
     if (current) {
       return null;
@@ -1528,9 +1517,6 @@ async function runSupervisorHealthCheck(input: {
     }
     if (currentChainId !== capturedChainId) {
       return "chain_changed";
-    }
-    if (stoppedUntilUser) {
-      return "stopped_until_user";
     }
     return "stale";
   })();
