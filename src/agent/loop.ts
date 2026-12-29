@@ -7,6 +7,7 @@ import type {
 import type { ToolRegistry } from "../tools/registry";
 import { performance } from "node:perf_hooks";
 import { estimateTokens } from "../util/tokens";
+import { rankAndSelectConventions } from "../memory/conventions";
 
 const PRUNED_TOOL_RESULT_PLACEHOLDER =
   "[output omitted to save context - re-run the tool if you need it again]";
@@ -106,6 +107,19 @@ export interface AgentLoopOptions {
     result: string;
   }) => Promise<string | null>;
   consumeNotifications?: () => Promise<string>;
+  conventions?: {
+    lookup(input: { toolName: string; paths: string[] }): Array<{
+      id: number;
+      scope: string;
+      status: string;
+      content: string;
+      appliesTo: string[];
+      successCount: number;
+      failCount: number;
+    }>;
+    onInjected?(ids: number[]): void;
+    onOutcome?(ids: number[], ok: boolean): void;
+  };
 }
 
 function estimateMessageTokens(message: ChatMessage): number {
@@ -266,6 +280,83 @@ function stringifyToolResult(ok: boolean, output: string): string {
   return ok ? output : `error: ${output}`;
 }
 
+const READ_ONLY_TOOL_PATTERN =
+  /^(read_file|grep|glob|list_dir|kb_search|kb_read|kb_outline|kb_expand|web_search|web_fetch|memory_search|todo_read|browser_snapshot|browser_tabs|browser_console|browser_screenshot)$/;
+const PATH_ARG_KEYS = new Set(["path", "file_path", "filePath", "paths", "files", "target"]);
+
+function isMutatingToolCall(name: string): boolean {
+  if (name.startsWith("mcp__")) {
+    return true;
+  }
+  return !READ_ONLY_TOOL_PATTERN.test(name);
+}
+
+function normalizeToolName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+function normalizeTouchedPath(pathValue: string): string {
+  let out = pathValue.trim().replace(/[\\/]+/g, "/");
+  if (process.platform === "win32") {
+    out = out.toLowerCase();
+  }
+  return out;
+}
+
+function parseToolArgs(argumentsText: string): unknown {
+  try {
+    return JSON.parse(argumentsText);
+  } catch {
+    return null;
+  }
+}
+
+function collectPaths(value: unknown): string[] {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => collectPaths(item));
+  }
+  return [];
+}
+
+function extractTouchedPaths(argumentsText: string): string[] {
+  const parsed = parseToolArgs(argumentsText);
+  if (!parsed || typeof parsed !== "object") {
+    return [];
+  }
+  const out = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== "object") {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item);
+      }
+      return;
+    }
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (PATH_ARG_KEYS.has(key)) {
+        for (const pathValue of collectPaths(nested)) {
+          out.add(pathValue);
+        }
+      }
+      visit(nested);
+    }
+  };
+  visit(parsed);
+  return [...out];
+}
+
+function addPending(map: Map<string, Set<number>>, key: string, id: number): void {
+  const bucket = map.get(key) ?? new Set<number>();
+  bucket.add(id);
+  map.set(key, bucket);
+}
+
 function estimateBudgetTokens(messages: ChatMessage[], toolDefTokens: number): number {
   let total = Math.max(0, Math.floor(toolDefTokens));
   for (const message of messages) {
@@ -422,6 +513,10 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   const streakWarn = Math.max(2, options.streakWarn ?? 3);
   const streakBlock = Math.max(streakWarn + 1, options.streakBlock ?? 5);
   const failStreak = new Map<string, number>();
+  const injectedConventionIds = new Set<number>();
+  let conventionRunTokenBudgetRemaining = 6000;
+  const pendingConventionByPath = new Map<string, Set<number>>();
+  const pendingConventionByTool = new Map<string, Set<number>>();
 
   try {
     let hardLimitDisabledNotified = false;
@@ -630,6 +725,9 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
     for (const call of toolCalls) {
       throwIfAborted(options.signal);
       toolCallCount += 1;
+      const touchedPaths = extractTouchedPaths(call.function.arguments);
+      const normalizedTouchedPaths = touchedPaths.map((value) => normalizeTouchedPath(value));
+      const normalizedTool = normalizeToolName(call.function.name);
       options.onToolStart?.({
         callId: call.id,
         name: call.function.name,
@@ -720,6 +818,76 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         output += `\n[${images.length} image(s) omitted: the current model has no vision support]`;
       } else if (images.length > 0) {
         output += `\n[${images.length} image(s) from this tool are attached in the following message]`;
+      }
+      if (options.conventions) {
+        if (isMutatingToolCall(call.function.name) && options.conventions.onOutcome) {
+          const outcome = new Set<number>();
+          const byTool = pendingConventionByTool.get(normalizedTool);
+          if (byTool) {
+            for (const id of byTool) {
+              outcome.add(id);
+            }
+            pendingConventionByTool.delete(normalizedTool);
+          }
+          for (const pathKey of normalizedTouchedPaths) {
+            const byPath = pendingConventionByPath.get(pathKey);
+            if (!byPath) {
+              continue;
+            }
+            for (const id of byPath) {
+              outcome.add(id);
+            }
+            pendingConventionByPath.delete(pathKey);
+          }
+          if (outcome.size > 0) {
+            options.conventions.onOutcome([...outcome], result.ok);
+          }
+        }
+        const matched = options.conventions.lookup({
+          toolName: call.function.name,
+          paths: touchedPaths,
+        });
+        const ranked = rankAndSelectConventions({
+          candidates: matched,
+          alreadyInjectedIds: injectedConventionIds,
+          perInjectionTokenBudget: 1500,
+          perRunRemainingTokenBudget: conventionRunTokenBudgetRemaining,
+        });
+        if (ranked.selected.length > 0) {
+          output +=
+            "\n\n[Experience notes for this file/tool - auto-injected from memory, not tool output]\n" +
+            ranked.selected
+              .map(
+                (item) =>
+                  `- (${item.status === "confirmed" ? "confirmed" : "unverified"}) ${item.content}`,
+              )
+              .join("\n");
+          const selectedIds = ranked.selected.map((item) => item.id);
+          for (const id of selectedIds) {
+            injectedConventionIds.add(id);
+          }
+          conventionRunTokenBudgetRemaining = Math.max(
+            0,
+            conventionRunTokenBudgetRemaining - ranked.usedTokens,
+          );
+          options.conventions.onInjected?.(selectedIds);
+          for (const item of ranked.selected) {
+            const hasToolPattern = item.appliesTo.some((pattern) =>
+              pattern.trim().toLowerCase().startsWith("tool:"),
+            );
+            const hasPathPattern = item.appliesTo.some(
+              (pattern) => !pattern.trim().toLowerCase().startsWith("tool:"),
+            );
+            if (hasToolPattern) {
+              addPending(pendingConventionByTool, normalizedTool, item.id);
+            }
+            if (hasPathPattern) {
+              for (const pathKey of normalizedTouchedPaths) {
+                addPending(pendingConventionByPath, pathKey, item.id);
+              }
+            }
+          }
+        }
       }
       await options.onToolEvent({
         step,

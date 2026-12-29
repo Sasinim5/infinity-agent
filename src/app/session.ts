@@ -1203,6 +1203,20 @@ export class SessionRuntime {
               // observation resolution failure never breaks the turn
             }
           },
+          conventions: {
+            lookup: ({ toolName, paths }) =>
+              memoryService.lookupConventions({
+                sessionCwd: session.cwd,
+                toolName,
+                paths,
+              }),
+            onInjected: (ids) => {
+              memoryService.markConventionsInjected(ids);
+            },
+            onOutcome: (ids, ok) => {
+              memoryService.recordConventionOutcome(ids, ok);
+            },
+          },
           signal: streamingAbort.signal,
           showReasoning: config.showReasoning,
           onContent: (text) => {

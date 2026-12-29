@@ -1499,6 +1499,20 @@ export class TaskService {
             // observation resolution failures never break the task
           }
         },
+        conventions: {
+          lookup: ({ toolName, paths }) =>
+            this.memoryService.lookupConventions({
+              sessionCwd: taskCwd,
+              toolName,
+              paths,
+            }),
+          onInjected: (ids) => {
+            this.memoryService.markConventionsInjected(ids);
+          },
+          onOutcome: (ids, ok) => {
+            this.memoryService.recordConventionOutcome(ids, ok);
+          },
+        },
         onHardLimitDisabled: () => {
           this.logTaskEvent("context_budget", {
             task_id: task.id,
