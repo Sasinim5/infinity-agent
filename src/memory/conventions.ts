@@ -5,6 +5,7 @@ export interface ConventionMatchInput {
   toolName: string;
   paths: string[];
   cwd: string;
+  scope?: "user" | "project";
 }
 
 export interface ConventionCandidate {
@@ -106,21 +107,58 @@ function globToRegex(glob: string): RegExp {
   return new RegExp(out, isWindows() ? "i" : "");
 }
 
+type ParsedAppliesToPattern =
+  | { kind: "tool"; name: string }
+  | { kind: "ext"; ext: string }
+  | { kind: "glob"; glob: string };
+
+function isAbsolutePattern(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("/") || value.startsWith("\\");
+}
+
+function hasDotDotSegment(value: string): boolean {
+  return value.split("/").some((segment) => segment === "..");
+}
+
+export function parseAppliesToPattern(raw: string): ParsedAppliesToPattern | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith(TOOL_PREFIX)) {
+    const name = trimmed.slice(TOOL_PREFIX.length).trim().toLowerCase();
+    if (!name || !/^[A-Za-z0-9_.:-]+$/.test(name)) {
+      return null;
+    }
+    return { kind: "tool", name };
+  }
+  if (lower.startsWith(EXT_PREFIX)) {
+    const ext = trimmed.slice(EXT_PREFIX.length).trim().toLowerCase();
+    if (!ext || !ext.startsWith(".") || ext.includes("*") || !/^\.[A-Za-z0-9._-]+$/.test(ext)) {
+      return null;
+    }
+    return { kind: "ext", ext };
+  }
+  const glob = normalizeSlashes(trimmed);
+  if (isAbsolutePattern(glob) || hasDotDotSegment(glob)) {
+    return null;
+  }
+  return { kind: "glob", glob };
+}
+
+export function formatAppliesToPattern(pattern: ParsedAppliesToPattern): string {
+  if (pattern.kind === "tool") {
+    return `${TOOL_PREFIX}${pattern.name}`;
+  }
+  if (pattern.kind === "ext") {
+    return `${EXT_PREFIX}${pattern.ext}`;
+  }
+  return pattern.glob;
+}
+
 export function isValidAppliesToPattern(pattern: string): boolean {
-  const value = pattern.trim();
-  if (!value) {
-    return false;
-  }
-  if (value.startsWith(TOOL_PREFIX)) {
-    return /^[A-Za-z0-9_.:-]+$/.test(value.slice(TOOL_PREFIX.length));
-  }
-  if (value.startsWith(EXT_PREFIX)) {
-    return /^\.[A-Za-z0-9._-]+$/.test(value.slice(EXT_PREFIX.length));
-  }
-  if (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith("/") || value.startsWith("\\")) {
-    return false;
-  }
-  return true;
+  return parseAppliesToPattern(pattern) !== null;
 }
 
 export function matchesAppliesTo(patterns: string[], input: ConventionMatchInput): boolean {
@@ -136,14 +174,27 @@ export function matchAppliesTo(
   }
   const normalizedTool = normalizeCase(input.toolName.trim());
   const pathKeys = [...new Set(input.paths.map((pathValue) => normalizeConventionPathKey(pathValue, input.cwd)))];
+  const insideWorkspacePathKeys = pathKeys.filter((pathKey) => {
+    if (!pathKey) {
+      return true;
+    }
+    return !(
+      pathKey === ".." ||
+      pathKey.startsWith("../") ||
+      pathKey.startsWith("/") ||
+      /^[a-z]:\//i.test(pathKey)
+    );
+  });
+  const scope = input.scope ?? "project";
   const hits: ConventionMatchHit[] = [];
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim();
-    if (!pattern) {
+    const parsed = parseAppliesToPattern(rawPattern);
+    if (!parsed) {
       continue;
     }
-    if (pattern.startsWith(TOOL_PREFIX)) {
-      if (normalizeCase(pattern.slice(TOOL_PREFIX.length)) === normalizedTool) {
+    const pattern = formatAppliesToPattern(parsed);
+    if (parsed.kind === "tool") {
+      if (normalizeCase(parsed.name) === normalizedTool) {
         hits.push({
           pattern,
           kind: "tool",
@@ -152,9 +203,10 @@ export function matchAppliesTo(
       }
       continue;
     }
-    if (pattern.startsWith(EXT_PREFIX)) {
-      const ext = normalizeCase(pattern.slice(EXT_PREFIX.length));
-      for (const pathKey of pathKeys) {
+    if (parsed.kind === "ext") {
+      const ext = normalizeCase(parsed.ext);
+      const extCandidates = scope === "user" ? pathKeys : insideWorkspacePathKeys;
+      for (const pathKey of extCandidates) {
         const normalized = normalizeCase(pathKey);
         if (normalized.endsWith(ext)) {
           hits.push({
@@ -166,8 +218,8 @@ export function matchAppliesTo(
       }
       continue;
     }
-    const matcher = globToRegex(pattern);
-    for (const pathKey of pathKeys) {
+    const matcher = globToRegex(parsed.glob);
+    for (const pathKey of insideWorkspacePathKeys) {
       if (matcher.test(pathKey)) {
         hits.push({
           pattern,
@@ -180,26 +232,37 @@ export function matchAppliesTo(
   return { hits };
 }
 
-function normalizeAppliesToPattern(pattern: string): string | null {
-  const trimmed = pattern.trim();
-  if (!trimmed) {
+function canonicalPatternForSet(pattern: string): string | null {
+  const parsed = parseAppliesToPattern(pattern);
+  if (!parsed) {
     return null;
   }
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith(TOOL_PREFIX) || lower.startsWith(EXT_PREFIX)) {
-    return lower;
+  if (parsed.kind === "tool") {
+    return `${TOOL_PREFIX}${parsed.name}`;
   }
-  const normalized = normalizeSlashes(trimmed);
-  return isWindows() ? normalized.toLowerCase() : normalized;
+  if (parsed.kind === "ext") {
+    return `${EXT_PREFIX}${parsed.ext}`;
+  }
+  return isWindows() ? parsed.glob.toLowerCase() : parsed.glob;
 }
 
 export function sameAppliesToSet(left: string[], right: string[]): boolean {
-  const leftSet = new Set(
-    left.map((item) => normalizeAppliesToPattern(item)).filter((item): item is string => Boolean(item)),
-  );
-  const rightSet = new Set(
-    right.map((item) => normalizeAppliesToPattern(item)).filter((item): item is string => Boolean(item)),
-  );
+  const toSet = (patterns: string[]): Set<string> | null => {
+    const values: string[] = [];
+    for (const pattern of patterns) {
+      const canonical = canonicalPatternForSet(pattern);
+      if (!canonical) {
+        return null;
+      }
+      values.push(canonical);
+    }
+    return new Set(values);
+  };
+  const leftSet = toSet(left);
+  const rightSet = toSet(right);
+  if (!leftSet || !rightSet) {
+    return false;
+  }
   if (leftSet.size !== rightSet.size) {
     return false;
   }

@@ -6,8 +6,10 @@ import { estimateTokens } from "../util/tokens";
 import { redactSecrets } from "../util/redact";
 import { tokenizeHybrid, toFtsOrQuery, toHybridSearchText, toLikePatterns } from "../util/text";
 import {
+  formatAppliesToPattern,
   isValidAppliesToPattern,
   matchAppliesTo,
+  parseAppliesToPattern,
   sameAppliesToSet,
 } from "./conventions";
 
@@ -473,6 +475,10 @@ export class MemoryService {
       input.sessionCwd,
     );
     const appliesToRaw = (input.appliesTo ?? []).map((item) => item.trim()).filter(Boolean);
+    const canonicalAppliesTo = appliesToRaw.map((pattern) => {
+      const parsed = parseAppliesToPattern(pattern);
+      return parsed ? formatAppliesToPattern(parsed) : null;
+    });
     if (input.type === "convention") {
       if (appliesToRaw.length === 0) {
         throw new Error("convention requires non-empty applies_to");
@@ -558,7 +564,7 @@ export class MemoryService {
         evidence,
         input.topicId,
         JSON.stringify(relatedFiles),
-        JSON.stringify(appliesToRaw),
+        JSON.stringify(canonicalAppliesTo.filter((value): value is string => value !== null)),
         createdAt,
         input.supersedesId ?? null,
         createdAt,
@@ -1369,6 +1375,7 @@ export class MemoryService {
         toolName: input.toolName,
         paths: input.paths,
         cwd: input.sessionCwd,
+        scope: row.scope === "user" ? "user" : "project",
       });
       if (hits.length > 0) {
         const suspended =
