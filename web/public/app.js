@@ -2370,17 +2370,23 @@ function renderMemory(facts, chunks = []) {
     if (type === 'convention') return t('mem.type.convention');
     return type;
   };
-  const factHtml = (f) => `<div class="fact" id="fact-${f.id}">
+  const factHtml = (f) => {
+    const suspended = f.type === 'convention'
+      && f.status === 'proposed'
+      && Number(f.failCount || 0) >= 5
+      && Number(f.failCount || 0) > 2 * Number(f.successCount || 0);
+    return `<div class="fact" id="fact-${f.id}">
     <div class="f-top"><div class="f-text">${esc(f.content)} <span class="mono">· f_${f.id}</span></div></div>
     <div class="f-meta">
       <span class="st ${f.status === 'proposed' ? 'proposed' : 'confirmed'}">${esc(f.status)}</span>
       <span>${esc(typeLabel(f.type))}</span><span>·</span><span class="scope ${esc(f.scope)}">${esc(f.scope)}</span><span>·</span><span>${esc(dayOf(f.createdAt))}</span>
-      ${f.type === 'convention' ? `<span>·</span><span>${esc((f.appliesTo || []).join(', ') || '-')}</span><span>·</span><span>ok ${Number(f.successCount || 0)} / fail ${Number(f.failCount || 0)}</span>` : ''}
+      ${f.type === 'convention' ? `<span>·</span><span>${esc((f.appliesTo || []).join(', ') || '-')}</span><span>·</span><span>ok ${Number(f.successCount || 0)} / fail ${Number(f.failCount || 0)}</span>${suspended ? `<span>·</span><span>${esc(t('mem.convention.suspended'))}</span>` : ''}` : ''}
       <span class="f-acts">
         ${f.status === 'proposed' ? `<button class="confirm" onclick="memConfirm(${f.id})">${t('mem.confirm')}</button>` : ''}
         <button class="forget" onclick="memForget(${f.id})">${t('mem.forget')}</button>
       </span>
     </div></div>`;
+  };
   $('memProposed').innerHTML = proposed.map(factHtml).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
   $('memConfirmed').innerHTML = confirmed.map(factHtml).join('') || `<div class="empty" style="padding:10px">${t('empty.memory')}</div>`;
   const chunkEl = $('memChunks');
