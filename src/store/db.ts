@@ -293,10 +293,13 @@ CREATE TABLE IF NOT EXISTS facts (
   evidence TEXT NOT NULL,
   topic_id TEXT NULL,
   related_files TEXT NOT NULL,
+  applies_to TEXT NOT NULL DEFAULT '',
   valid_from TEXT NOT NULL,
   valid_to TEXT NULL,
   supersedes_id INTEGER NULL,
   use_count INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  fail_count INTEGER NOT NULL DEFAULT 0,
   last_used_at TEXT NULL,
   created_at TEXT NOT NULL,
   FOREIGN KEY(topic_id) REFERENCES topics(id),
@@ -755,6 +758,15 @@ function applyMigrations(db: Database): void {
   }
   if (!hasColumn(db, "tasks", "transcript_json")) {
     db.exec("ALTER TABLE tasks ADD COLUMN transcript_json TEXT NULL");
+  }
+  if (!hasColumn(db, "facts", "applies_to")) {
+    db.exec("ALTER TABLE facts ADD COLUMN applies_to TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn(db, "facts", "success_count")) {
+    db.exec("ALTER TABLE facts ADD COLUMN success_count INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!hasColumn(db, "facts", "fail_count")) {
+    db.exec("ALTER TABLE facts ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0");
   }
   // 2C/TR2: task-report chunks carry provenance so retrieval can show
   // [子任务 #N 报告 · unreviewed/revised/accepted] and exclude rejected reports.
