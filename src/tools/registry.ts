@@ -15,6 +15,7 @@ import { maskApiKey } from "../auth/credentials";
 import type { ChatToolDefinition, JsonSchema, ImageContent } from "../model/port";
 import type { SearchConfig } from "../config";
 import type { MemoryService } from "../memory/service";
+import { isValidAppliesToPattern } from "../memory/conventions";
 import type { KbService } from "../kb/service";
 import type { McpManager } from "../mcp/manager";
 import { mcpServerPrefix } from "../mcp/manager";
@@ -1826,13 +1827,24 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
               : scope === "project"
                 ? injected.items.filter((item) => item.kind === "chunk" || item.scope === "project")
                 : injected.items;
+        const conventionFacts = this.memoryService
+          .listFacts(this.turnContext.topicId, this.turnContext.sessionCwd, query, limit * 2)
+          .filter((fact) => fact.type === "convention");
         if (filtered.length === 0) {
-          return "(no memory matches)";
+          if (conventionFacts.length === 0) {
+            return "(no memory matches)";
+          }
         }
-        return filtered
+        const ranked = filtered
           .slice(0, limit)
-          .map((item) => `${item.kind}#${item.id} score=${item.score.toFixed(3)} ${item.text}`)
-          .join("\n");
+          .map((item) => `${item.kind}#${item.id} score=${item.score.toFixed(3)} ${item.text}`);
+        const conventionLines = conventionFacts
+          .slice(0, limit)
+          .map(
+            (fact) =>
+              `fact#${fact.id} score=n/a [convention/${fact.status}/${fact.scope}] applies_to=${fact.appliesTo.join(", ")} success=${fact.successCount} fail=${fact.failCount} ${fact.content}`,
+          );
+        return [...ranked, ...conventionLines].slice(0, limit).join("\n");
       },
     });
 
@@ -1842,15 +1854,15 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         function: {
           name: "memory_save",
           description:
-            "Save a fact/correction/preference/decision to long-term memory. Save only the delta — the new or changed information — never a restatement of everything already known; when the new entry replaces an earlier fact/decision, pass that entry's id as supersedes_id (look it up with memory_search first; omit the field entirely when nothing is replaced). Choose scope deliberately: conclusions, decisions and corrections the user states as generally valid should be 'project' (visible in every topic of this working directory), global user preferences 'user'; use 'topic' only for details that matter solely within the current topic.",
+            "Save a fact/correction/preference/decision/convention to long-term memory. Save only the delta — the new or changed information — never a restatement of everything already known; when the new entry replaces an earlier fact/decision, pass that entry's id as supersedes_id (look it up with memory_search first; omit the field entirely when nothing is replaced). For conventions: content must be short and actionable (what to do + why), applies_to is required (tool:<name>, ext:<.ext>, or relative glob), and evidence is required. Scope guidance for conventions: use scope 'user' for global language/tool/file-format know-how (e.g. \"PowerShell: use ';' before keywords\" with tool:shell), scope 'project' for repo/path/team-style rules (e.g. \"TypeScript strict: avoid non-null assertions\" with ext:.ts).",
           parameters: {
             type: "object",
             properties: {
               type: {
                 type: "string",
-                enum: ["correction", "preference", "decision", "fact"],
+                enum: ["correction", "preference", "decision", "fact", "convention"],
                 description:
-                  "correction = user corrected the agent; preference = user preference; decision = a decision the user confirmed; fact = general conclusion or knowledge",
+                  "correction = user corrected the agent; preference = user preference; decision = a decision the user confirmed; fact = general conclusion or knowledge; convention = reusable know-how tied to a tool/file pattern",
               },
               content: { type: "string", description: "Self-contained fact text" },
               scope: {
@@ -1868,10 +1880,21 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                 description:
                   "Id of the earlier fact/decision this entry replaces (it gets closed/invalidated). Omit when this entry replaces nothing — never pass 0.",
               },
+              applies_to: {
+                type: "array",
+                items: { type: "string" },
+                description:
+                  "Required for type=convention. Match patterns: tool:<name> (e.g. tool:shell), ext:<.ext> (e.g. ext:.ts), or relative glob (e.g. src/model/**).",
+              },
+              evidence: {
+                type: "string",
+                description:
+                  "Required for type=convention. Include concrete support: file:line, user quote, or failure->fix note.",
+              },
               user_explicitly_asked: {
                 type: "boolean",
                 description:
-                  "Set true only when the user explicitly asked to remember/save this item. Required together with remember-intent to auto-confirm preference/correction memories.",
+                  "Set true only when the user explicitly asked to remember/save this item. Required together with remember-intent to auto-confirm preference/correction/convention memories.",
               },
             },
             required: ["type", "content"],
@@ -1888,6 +1911,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           | "preference"
           | "decision"
           | "fact"
+          | "convention"
           | undefined;
         const content = this.readString(args, "content");
         if (!type || !content) {
@@ -1900,20 +1924,41 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           : [];
         const supersedesRaw = this.readInteger(args, "supersedes_id");
         const supersedesId = supersedesRaw && supersedesRaw > 0 ? supersedesRaw : undefined;
+        const appliesToRaw = args.applies_to;
+        const appliesTo = Array.isArray(appliesToRaw)
+          ? appliesToRaw.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+          : [];
+        const evidenceArg = this.readString(args, "evidence");
+        if (type === "convention") {
+          if (scope === "topic") {
+            throw new Error("convention scope must be 'project' or 'user'");
+          }
+          if (appliesTo.length === 0) {
+            throw new Error("type=convention requires non-empty applies_to");
+          }
+          const invalid = appliesTo.find((pattern) => !isValidAppliesToPattern(pattern));
+          if (invalid) {
+            throw new Error(`invalid applies_to pattern: ${invalid}`);
+          }
+          if (!evidenceArg.trim()) {
+            throw new Error("type=convention requires non-empty evidence");
+          }
+        }
         const userExplicitlyAsked = args.user_explicitly_asked === true;
         const saved = this.memoryService.saveFact({
           type,
           content: redactSecrets(content),
           topicId: this.turnContext.topicId,
           sessionCwd: this.turnContext.sessionCwd,
-          scope,
+          scope: type === "convention" ? (scope ?? "project") : scope,
           relatedFiles,
           supersedesId,
           source: "agent_saved",
           userRememberIntent: this.turnContext.userRememberIntent,
           userExplicitlyAsked,
           disallowAutoConfirm: this.externalToolObserved,
-          evidence: this.turnContext.userMessage,
+          evidence: evidenceArg || this.turnContext.userMessage,
+          appliesTo,
         });
         // Program-driven routing trigger: the moment a correction/preference is
         // saved is exactly when the model has judged "this is a standing rule" —

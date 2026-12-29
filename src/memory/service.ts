@@ -5,8 +5,13 @@ import type { VectorStore } from "./vectors";
 import { estimateTokens } from "../util/tokens";
 import { redactSecrets } from "../util/redact";
 import { tokenizeHybrid, toFtsOrQuery, toHybridSearchText, toLikePatterns } from "../util/text";
+import {
+  isValidAppliesToPattern,
+  matchesAppliesTo,
+  overlapsAppliesTo,
+} from "./conventions";
 
-type FactType = "correction" | "preference" | "decision" | "fact";
+type FactType = "correction" | "preference" | "decision" | "fact" | "convention";
 type FactScope = "user" | "project" | "topic";
 // CR4/2C.2: 'rejected' (user vetoed / arbitration kept the old entry) and
 // 'not_contradicted' (behavioral auto-confirm ceiling — said, not endorsed)
@@ -113,6 +118,7 @@ export interface MemorySaveInput {
   userExplicitlyAsked?: boolean;
   disallowAutoConfirm?: boolean;
   evidence?: string;
+  appliesTo?: string[];
 }
 
 export interface FailureObservationInput {
@@ -454,13 +460,38 @@ export class MemoryService {
     if (!cleanedContent) {
       throw new Error("content is empty");
     }
+    if (input.type === "convention" && cleanedContent.length > 800) {
+      throw new Error("content is too long (max 800 chars)");
+    }
     const source: FactSource = input.source ?? "agent_saved";
-    const parsedScope = parseScope(input.scope, input.topicId, input.sessionCwd);
+    if (input.type === "convention" && input.scope === "topic") {
+      throw new Error("convention scope must be 'project' or 'user'");
+    }
+    const parsedScope = parseScope(
+      input.type === "convention" ? (input.scope ?? "project") : input.scope,
+      input.topicId,
+      input.sessionCwd,
+    );
+    const appliesToRaw = (input.appliesTo ?? []).map((item) => item.trim()).filter(Boolean);
+    if (input.type === "convention") {
+      if (appliesToRaw.length === 0) {
+        throw new Error("convention requires non-empty applies_to");
+      }
+      const invalid = appliesToRaw.find((pattern) => !isValidAppliesToPattern(pattern));
+      if (invalid) {
+        throw new Error(
+          `invalid applies_to pattern "${invalid}" (use tool:<name>, ext:<.ext>, or a relative glob)`,
+        );
+      }
+      if (!redactSecrets(input.evidence ?? "").trim()) {
+        throw new Error("convention requires non-empty evidence");
+      }
+    }
     const shouldConfirmFromRemember =
       input.userRememberIntent &&
       input.userExplicitlyAsked === true &&
       !input.disallowAutoConfirm &&
-      (input.type === "preference" || input.type === "correction");
+      (input.type === "preference" || input.type === "correction" || input.type === "convention");
     const status: FactStatus =
       input.type === "decision"
         ? "proposed"
@@ -471,6 +502,26 @@ export class MemoryService {
     const evidence = redactSecrets(input.evidence ?? "");
     const createdAt = nowIso();
     const db = this.store.db;
+    if (input.type === "convention" && input.supersedesId) {
+      const superseded = db
+        .query("SELECT type, applies_to FROM facts WHERE id = ?1 LIMIT 1")
+        .get(input.supersedesId) as { type: string; applies_to: string | null } | null;
+      if (!superseded || superseded.type !== "convention") {
+        throw new Error("convention supersedes_id must point to a convention fact");
+      }
+      let priorAppliesTo: string[] = [];
+      try {
+        const parsed = JSON.parse(superseded.applies_to ?? "[]") as unknown;
+        if (Array.isArray(parsed)) {
+          priorAppliesTo = parsed.filter((value): value is string => typeof value === "string");
+        }
+      } catch {
+        priorAppliesTo = [];
+      }
+      if (!overlapsAppliesTo(appliesToRaw, priorAppliesTo)) {
+        throw new Error("convention supersedes_id requires overlapping applies_to patterns");
+      }
+    }
     let insertedId = 0;
     db.transaction(() => {
       // CR3: the old save-time closure ran only for confirmed DECISIONS, but
@@ -492,9 +543,9 @@ export class MemoryService {
       }
       db.query(
         `INSERT INTO facts(
-            scope, scope_key, type, content, status, source, evidence, topic_id, related_files,
+          scope, scope_key, type, content, status, source, evidence, topic_id, related_files, applies_to,
             valid_from, valid_to, supersedes_id, use_count, last_used_at, created_at
-          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, 0, NULL, ?12)`,
+        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, 0, NULL, ?13)`,
       ).run(
         parsedScope.scope,
         parsedScope.scopeKey,
@@ -505,6 +556,7 @@ export class MemoryService {
         evidence,
         input.topicId,
         JSON.stringify(relatedFiles),
+        JSON.stringify(appliesToRaw),
         createdAt,
         input.supersedesId ?? null,
         createdAt,
@@ -1023,13 +1075,52 @@ export class MemoryService {
     scope: string;
     createdAt: string;
     content: string;
+    appliesTo: string[];
+    successCount: number;
+    failCount: number;
   }> {
     const cleanedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const scopeCwd = normalizeProjectScopeKey(sessionCwd);
+    const normalizeRow = (row: {
+      id: number;
+      type: string;
+      status: string;
+      scope: string;
+      createdAt: string;
+      content: string;
+      appliesToRaw: string;
+      successCount: number;
+      failCount: number;
+    }) => {
+      let appliesTo: string[] = [];
+      try {
+        const parsed = JSON.parse(row.appliesToRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          appliesTo = parsed.filter((value): value is string => typeof value === "string");
+        }
+      } catch {
+        appliesTo = [];
+      }
+      return {
+        id: row.id,
+        type: row.type,
+        status: row.status,
+        scope: row.scope,
+        createdAt: row.createdAt,
+        content: row.content,
+        appliesTo,
+        successCount: Number.isFinite(row.successCount) ? row.successCount : 0,
+        failCount: Number.isFinite(row.failCount) ? row.failCount : 0,
+      };
+    };
     if (!query || !query.trim()) {
-      return this.store.db
+      return (
+        this.store.db
         .query(
-          `SELECT id, type, status, scope, created_at as createdAt, content
+          `SELECT id, type, status, scope, created_at as createdAt, content,
+                  COALESCE(applies_to, '[]') as appliesToRaw,
+                  COALESCE(success_count, 0) as successCount,
+                  COALESCE(fail_count, 0) as failCount
            FROM facts
            WHERE valid_to IS NULL AND (topic_id = ?1 OR scope = 'user' OR (scope = 'project' AND scope_key = ?2))
            ORDER BY id DESC
@@ -1042,15 +1133,23 @@ export class MemoryService {
         scope: string;
         createdAt: string;
         content: string;
-      }>;
+        appliesToRaw: string;
+        successCount: number;
+        failCount: number;
+      }>
+      ).map(normalizeRow);
     }
     const ftsQuery = toFtsOrQuery(query);
     if (!ftsQuery) {
       return [];
     }
-    return this.store.db
+    return (
+      this.store.db
       .query(
-        `SELECT f.id, f.type, f.status, f.scope, f.created_at as createdAt, f.content
+        `SELECT f.id, f.type, f.status, f.scope, f.created_at as createdAt, f.content,
+                COALESCE(f.applies_to, '[]') as appliesToRaw,
+                COALESCE(f.success_count, 0) as successCount,
+                COALESCE(f.fail_count, 0) as failCount
          FROM facts_fts fx
          JOIN facts f ON f.id = fx.rowid
          LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
@@ -1068,7 +1167,155 @@ export class MemoryService {
       scope: string;
       createdAt: string;
       content: string;
+      appliesToRaw: string;
+      successCount: number;
+      failCount: number;
+    }>
+    ).map(normalizeRow);
+  }
+
+  lookupConventions(input: {
+    sessionCwd: string;
+    toolName: string;
+    paths: string[];
+  }): Array<{
+    id: number;
+    scope: string;
+    status: string;
+    content: string;
+    appliesTo: string[];
+    successCount: number;
+    failCount: number;
+  }> {
+    const scopeCwd = normalizeProjectScopeKey(input.sessionCwd);
+    const rows = this.store.db
+      .query(
+        `SELECT id, scope, status, content, COALESCE(applies_to, '[]') as appliesToRaw,
+                COALESCE(success_count, 0) as successCount,
+                COALESCE(fail_count, 0) as failCount
+         FROM facts
+         WHERE type = 'convention'
+           AND valid_to IS NULL
+           AND status != 'rejected'
+           AND (scope = 'user' OR (scope = 'project' AND scope_key = ?1))`,
+      )
+      .all(scopeCwd) as Array<{
+      id: number;
+      scope: string;
+      status: string;
+      content: string;
+      appliesToRaw: string;
+      successCount: number;
+      failCount: number;
     }>;
+    const matched: Array<{
+      id: number;
+      scope: string;
+      status: string;
+      content: string;
+      appliesTo: string[];
+      successCount: number;
+      failCount: number;
+    }> = [];
+    for (const row of rows) {
+      let appliesTo: string[] = [];
+      try {
+        const parsed = JSON.parse(row.appliesToRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          appliesTo = parsed.filter((value): value is string => typeof value === "string");
+        }
+      } catch {
+        appliesTo = [];
+      }
+      if (appliesTo.length === 0) {
+        continue;
+      }
+      if (
+        matchesAppliesTo(appliesTo, {
+          toolName: input.toolName,
+          paths: input.paths,
+          cwd: input.sessionCwd,
+        })
+      ) {
+        matched.push({
+          id: row.id,
+          scope: row.scope,
+          status: row.status,
+          content: row.content,
+          appliesTo,
+          successCount: row.successCount,
+          failCount: row.failCount,
+        });
+      }
+    }
+    return matched;
+  }
+
+  markConventionsInjected(ids: number[]): void {
+    const cleaned = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+    if (cleaned.length === 0) {
+      return;
+    }
+    const ts = nowIso();
+    const stmt = this.store.db.query(
+      "UPDATE facts SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2 AND type = 'convention' AND valid_to IS NULL",
+    );
+    for (const id of cleaned) {
+      stmt.run(ts, id);
+    }
+  }
+
+  recordConventionOutcome(ids: number[], ok: boolean): void {
+    const cleaned = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+    if (cleaned.length === 0) {
+      return;
+    }
+    const incrementSql = ok
+      ? "UPDATE facts SET success_count = success_count + 1 WHERE id = ?1 AND type = 'convention' AND valid_to IS NULL"
+      : "UPDATE facts SET fail_count = fail_count + 1 WHERE id = ?1 AND type = 'convention' AND valid_to IS NULL";
+    const increment = this.store.db.query(incrementSql);
+    const read = this.store.db.query(
+      "SELECT id, scope, status, success_count, fail_count FROM facts WHERE id = ?1 AND type = 'convention' AND valid_to IS NULL LIMIT 1",
+    );
+    const toCandidate = this.store.db.query(
+      "UPDATE facts SET status = 'proposed' WHERE id = ?1 AND type = 'convention' AND status = 'confirmed' AND valid_to IS NULL",
+    );
+    const toConfirmed = this.store.db.query(
+      "UPDATE facts SET status = 'confirmed' WHERE id = ?1 AND type = 'convention' AND status != 'confirmed' AND valid_to IS NULL",
+    );
+    this.store.db.transaction(() => {
+      for (const id of cleaned) {
+        increment.run(id);
+        const row = read.get(id) as {
+          id: number;
+          scope: string;
+          status: FactStatus;
+          success_count: number;
+          fail_count: number;
+        } | null;
+        if (!row) {
+          continue;
+        }
+        if (
+          row.status === "confirmed" &&
+          row.fail_count >= 3 &&
+          row.fail_count > row.success_count
+        ) {
+          toCandidate.run(id);
+          console.log(`[memory] convention #${id} moved to proposed after repeated failures`);
+          continue;
+        }
+        if (
+          row.scope === "project" &&
+          row.status !== "confirmed" &&
+          row.success_count >= 3 &&
+          row.fail_count === 0
+        ) {
+          toConfirmed.run(id);
+          console.log(`[memory] convention #${id} auto-confirmed from successful reuse`);
+        }
+      }
+    })();
   }
 
   async buildInjection(input: {
@@ -1340,6 +1587,7 @@ export class MemoryService {
            WHERE facts_fts MATCH ?1
              AND f.valid_to IS NULL
              AND tmb.id IS NULL
+             AND f.type != 'convention'
              AND (
                f.scope = 'user'
                OR (f.scope = 'project' AND f.scope_key = ?2)
@@ -1365,6 +1613,7 @@ export class MemoryService {
            LEFT JOIN tombstones tmb ON tmb.kind = 'fact' AND tmb.ref_id = f.id
            WHERE f.valid_to IS NULL
              AND tmb.id IS NULL
+             AND f.type != 'convention'
              AND (
                f.scope = 'user'
                OR (f.scope = 'project' AND f.scope_key = ?1)
@@ -1421,6 +1670,7 @@ export class MemoryService {
            LEFT JOIN failure_observations fo ON fo.fact_id = f.id
            WHERE f.id IN (${placeholders})
              AND f.valid_to IS NULL
+             AND f.type != 'convention'
              AND NOT EXISTS (SELECT 1 FROM tombstones tmb WHERE tmb.kind = 'fact' AND tmb.ref_id = f.id)`,
         )
         .all(...missingFactIds) as Array<{

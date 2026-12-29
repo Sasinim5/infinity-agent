@@ -21,6 +21,9 @@ function formatMemoryList(rows: Array<{
   scope: string;
   createdAt: string;
   content: string;
+  appliesTo: string[];
+  successCount: number;
+  failCount: number;
 }>): string {
   if (rows.length === 0) {
     return "(no memory items)";
@@ -39,7 +42,10 @@ function formatMemoryList(rows: Array<{
   return rows
     .map(
       (row) =>
-        `${row.id} | ${row.type} | ${row.status} | ${row.scope} | ${ageText(row.createdAt)} | ${row.content}`,
+        `${row.id} | ${row.type} | ${row.status} | ${row.scope} | ${ageText(row.createdAt)} | ${row.content}` +
+        (row.type === "convention"
+          ? ` | applies_to=${row.appliesTo.join(",")} | ok=${row.successCount} fail=${row.failCount}`
+          : ""),
     )
     .join("\n");
 }
