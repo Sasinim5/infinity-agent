@@ -20,6 +20,7 @@ import {
   type RunningCallSnapshot,
   type SupervisorHealthOutput,
   type SupervisorPlanConfig,
+  type SupervisorPlanResult,
   type SupervisorSnapshot,
 } from "./supervisorPlan";
 import { computeChainUiStatus, parseMessageMeta, sessionSummaries } from "./sessionSummaries";
@@ -1326,35 +1327,35 @@ function terminateSupervisorCallIfCurrent(input: {
   topic: TopicRow;
   key: string;
   action: { id: string; reason: string };
-}): void {
+}): boolean {
   const { ctx, hub, session, topic, key, action } = input;
   const activeCalls = supervisorLongCalls.get(key);
   if (action.id.startsWith("tool:")) {
     if (!activeCalls?.has(action.id)) {
-      return;
+      return false;
     }
     ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
     appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
       supervisorTermination: true,
       terminatedCallId: action.id,
     });
-    return;
+    return true;
   }
   if (isTaskPatrolCallId(action.id)) {
     const taskCallsNow = ctx.taskService.listPatrolCalls(session.id, topic.id);
     if (!taskCallsNow.some((call) => call.id === action.id)) {
-      return;
+      return false;
     }
     ctx.taskService.terminatePatrolCall(action.id);
     appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已终止 ${action.id}: ${action.reason}`, {
       supervisorTermination: true,
       terminatedCallId: action.id,
     });
-    return;
+    return true;
   }
   if (action.id.startsWith("model:")) {
     if (!activeCalls?.has(action.id)) {
-      return;
+      return false;
     }
     const runtime = ctx.runtimes.get(session.id);
     runtime?.abortModelRequest(topic.id);
@@ -1362,7 +1363,9 @@ function terminateSupervisorCallIfCurrent(input: {
       supervisorTermination: true,
       terminatedCallId: action.id,
     });
+    return true;
   }
+  return false;
 }
 
 function applyCompletedChainReset(
@@ -1370,10 +1373,10 @@ function applyCompletedChainReset(
   sessionId: string,
   topicId: string,
   openTodoCount: number,
-): void {
+): boolean {
   const chainRowForReset = ctx.store.getSupervisorChain(topicId);
   if (!chainRowForReset || chainRowForReset.supervisor_state === "ok" || openTodoCount > 0) {
-    return;
+    return false;
   }
   ctx.store.patchSupervisorChain(topicId, { supervisorState: "ok", supervisorError: null });
   ctx.store.addSupervisorDecision({
@@ -1389,6 +1392,104 @@ function applyCompletedChainReset(
     inputTokens: null,
     outputTokens: null,
   });
+  return true;
+}
+
+function runSupervisorLocalPhase(input: {
+  ctx: AppContext;
+  hub: Hub;
+  approvals: ApprovalRegistry;
+  session: SessionRow;
+  topic: TopicRow;
+  key: string;
+  chain: AutoContinueChainState | null;
+  snapshot: SupervisorSnapshot;
+  cfg: SupervisorPlanConfig;
+  runningCalls: RunningCallSnapshot[];
+  openTodoCount: number;
+  lastActivityMs: number;
+  trigger: "turn_end" | "watchdog_idle" | "patrol";
+}): { prePlan: SupervisorPlanResult; handledCallIds: Set<string>; stopped: boolean } {
+  const {
+    ctx,
+    hub,
+    approvals,
+    session,
+    topic,
+    key,
+    chain,
+    snapshot,
+    cfg,
+    runningCalls,
+    openTodoCount,
+    lastActivityMs,
+    trigger,
+  } = input;
+
+  if (applyCompletedChainReset(ctx, session.id, topic.id, openTodoCount)) {
+    broadcastSupervisorChanged(ctx, hub, session.id, topic.id);
+  }
+
+  const prePlan = planSupervisorAction(snapshot, cfg, null);
+  const handledCallIds = new Set<string>();
+  for (const action of prePlan.callActions) {
+    if (action.action !== "terminate" || handledCallIds.has(action.id)) {
+      continue;
+    }
+    if (
+      terminateSupervisorCallIfCurrent({
+        ctx,
+        hub,
+        session,
+        topic,
+        key,
+        action: { id: action.id, reason: action.reason },
+      })
+    ) {
+      handledCallIds.add(action.id);
+    }
+  }
+
+  if (prePlan.stopChain) {
+    parkSupervisorChain({
+      ctx,
+      hub,
+      sessionId: session.id,
+      topicId: topic.id,
+      observation: "auto-continue budget exhausted (planner); send a message to resume",
+      model: "system",
+    });
+    return { prePlan, handledCallIds, stopped: true };
+  }
+
+  if (
+    trigger !== "turn_end" &&
+    chain &&
+    shouldParkChain({
+      idleMs: Math.max(0, Date.now() - lastActivityMs),
+      thresholdMs: Math.max(0, ctx.config.watchdog.chainAbandonMinutes) * 60_000,
+      hasOpenTodos: openTodoCount > 0,
+      busy:
+        snapshot.turnRunning ||
+        snapshot.hasRunningOrQueuedTask ||
+        runningCalls.length > 0 ||
+        snapshot.hasQueuedUserMessage ||
+        snapshot.hasPendingApproval ||
+        hasPendingApprovalForSession(approvals, session.id),
+      stoppedUntilUser: chain.stoppedUntilUser,
+    })
+  ) {
+    parkSupervisorChain({
+      ctx,
+      hub,
+      sessionId: session.id,
+      topicId: topic.id,
+      observation: `chain parked after ${ctx.config.watchdog.chainAbandonMinutes} min idle; send a message in this topic to resume`,
+    });
+    return { prePlan, handledCallIds, stopped: true };
+  }
+
+  return { prePlan, handledCallIds, stopped: false };
 }
 
 async function runSupervisorHealthCheck(input: {
@@ -1542,60 +1643,26 @@ async function runSupervisorHealthCheck(input: {
   };
 
   // Phase 1: local (always runs, never waits for semaphore).
-  applyCompletedChainReset(ctx, session.id, topic.id, openTodosNow.length);
-  if (
-    trigger !== "turn_end" &&
-    chain &&
-    shouldParkChain({
-      idleMs: Math.max(0, nowMs - lastActivityMs),
-      thresholdMs: Math.max(0, ctx.config.watchdog.chainAbandonMinutes) * 60_000,
-      hasOpenTodos: openTodosNow.length > 0,
-      busy:
-        turnRunning ||
-        snapshot.hasRunningOrQueuedTask ||
-        runningCalls.length > 0 ||
-        snapshot.hasQueuedUserMessage ||
-        snapshot.hasPendingApproval,
-      stoppedUntilUser: chain.stoppedUntilUser,
-    })
-  ) {
-    parkSupervisorChain({
-      ctx,
-      hub,
-      sessionId: session.id,
-      topicId: topic.id,
-      observation: `chain parked after ${ctx.config.watchdog.chainAbandonMinutes} min idle; send a message in this topic to resume`,
-    });
+  const localPhase = runSupervisorLocalPhase({
+    ctx,
+    hub,
+    approvals,
+    session,
+    topic,
+    key,
+    chain,
+    snapshot,
+    cfg,
+    runningCalls,
+    openTodoCount: openTodosNow.length,
+    lastActivityMs,
+    trigger,
+  });
+  if (localPhase.stopped) {
     return;
   }
 
-  const prePlan = planSupervisorAction(snapshot, cfg, null);
-  if (prePlan.stopChain) {
-    parkSupervisorChain({
-      ctx,
-      hub,
-      sessionId: session.id,
-      topicId: topic.id,
-      observation: "auto-continue budget exhausted (planner); send a message to resume",
-      model: "system",
-    });
-    return;
-  }
-
-  for (const action of prePlan.callActions) {
-    if (action.action !== "terminate") {
-      continue;
-    }
-    terminateSupervisorCallIfCurrent({
-      ctx,
-      hub,
-      session,
-      topic,
-      key,
-      action: { id: action.id, reason: action.reason },
-    });
-  }
-
+  const prePlan = localPhase.prePlan;
   if (!prePlan.shouldRunCheck) {
     return;
   }
@@ -1835,14 +1902,21 @@ async function runSupervisorHealthCheck(input: {
       if (action.action !== "terminate") {
         continue;
       }
-      terminateSupervisorCallIfCurrent({
-        ctx,
-        hub,
-        session,
-        topic,
-        key,
-        action: { id: action.id, reason: action.reason },
-      });
+      if (localPhase.handledCallIds.has(action.id)) {
+        continue;
+      }
+      if (
+        terminateSupervisorCallIfCurrent({
+          ctx,
+          hub,
+          session,
+          topic,
+          key,
+          action: { id: action.id, reason: action.reason },
+        })
+      ) {
+        localPhase.handledCallIds.add(action.id);
+      }
     }
     if (plan.nextCheckSeconds) {
       supervisorNextCheckAt.set(key, Math.floor(Date.now() / 1000) + plan.nextCheckSeconds);
@@ -2551,66 +2625,7 @@ export function startSupervisorWatchdog(
         if (!session || !topic) {
           continue;
         }
-        phase = "local";
         const chain = autoContinueChains.get(key) ?? null;
-        const hasActiveTurn = activeTurns.some(
-          (turn) => turn.sessionId === sessionId && turn.topicId === topicId,
-        );
-        const hasTaskWork = hasQueuedOrRunningTaskForTopic(ctx, sessionId, topicId);
-        const taskCalls = ctx.taskService.listPatrolCalls(sessionId, topicId);
-        const mainCalls = [...(supervisorLongCalls.get(key)?.values() ?? [])];
-        const hasRegisteredCalls = mainCalls.length > 0 || taskCalls.length > 0;
-        const idleChainWithTodos =
-          !!chain && !chain.stoppedUntilUser && currentOpenTodos(topic).length > 0;
-        if (!hasActiveTurn && !hasTaskWork && !hasRegisteredCalls && !idleChainWithTodos) {
-          continue;
-        }
-        const lastTaskActivityMs = getTaskLastActivityMs(ctx, sessionId, topicId);
-        const lastActivityMs = Math.max(
-          chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
-          lastTaskActivityMs ?? 0,
-        );
-        const allowChainIdle = !!chain && !chain.stoppedUntilUser;
-        const idleCandidate =
-          allowChainIdle &&
-          !hasActiveTurn &&
-          !hasQueuedUserSend(sessionId) &&
-          !hasPendingApprovalForSession(approvals, sessionId) &&
-          !hasTaskWork &&
-          currentOpenTodos(topic).length > 0 &&
-          (Date.now() - lastActivityMs) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
-        const mergedCalls = [...mainCalls, ...taskCalls];
-        const hasPatrolCandidate = mergedCalls.some((call) => {
-          const elapsedSeconds =
-            typeof call.startedAtMs === "number"
-              ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
-              : call.elapsedSeconds;
-          if (elapsedSeconds < ctx.config.watchdog.patrolStartSeconds) {
-            return false;
-          }
-          const nextAt = supervisorNextCheckAt.get(key) ?? call.nextPatrolAt ?? null;
-          return nextAt === null || Math.floor(Date.now() / 1000) >= nextAt;
-        });
-        const hasHardCeilingCandidate = mergedCalls.some((call) => {
-          const elapsedSeconds =
-            typeof call.startedAtMs === "number"
-              ? Math.max(0, Math.floor((Date.now() - call.startedAtMs) / 1000))
-              : call.elapsedSeconds;
-          if (call.kind === "model") {
-            return (
-              ctx.config.watchdog.modelHardMaxMinutes > 0 &&
-              elapsedSeconds >= ctx.config.watchdog.modelHardMaxMinutes * 60
-            );
-          }
-          return (
-            typeof call.ownTimeoutSeconds === "number" &&
-            call.ownTimeoutSeconds > 0 &&
-            elapsedSeconds >= call.ownTimeoutSeconds
-          );
-        });
-        if (!idleCandidate && !hasPatrolCandidate && !hasHardCeilingCandidate) {
-          continue;
-        }
         phase = "model";
         void runSupervisorHealthCheck({
           ctx,
@@ -2619,7 +2634,7 @@ export function startSupervisorWatchdog(
           session,
           topic,
           chain,
-          trigger: idleCandidate ? "watchdog_idle" : "patrol",
+          trigger: "patrol",
           turnJustEnded: false,
           repeatedFailureSignals: [],
           taskAnomalySignals: [],
