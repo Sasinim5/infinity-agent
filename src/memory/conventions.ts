@@ -1,4 +1,5 @@
 import { relative, resolve } from "node:path";
+import { estimateTokens } from "../util/tokens";
 
 export interface ConventionMatchInput {
   toolName: string;
@@ -230,8 +231,12 @@ function hitSpecificity(hit: ConventionMatchHit): number {
   return 3;
 }
 
-function estimateLineTokens(content: string): number {
-  return Math.max(8, Math.ceil(content.length / 4) + 6);
+function statusLabel(status: string): "confirmed" | "unverified" {
+  return status === "confirmed" ? "confirmed" : "unverified";
+}
+
+export function renderConventionNoteLine(input: Pick<ConventionCandidate, "id" | "status" | "content">): string {
+  return `- (${statusLabel(input.status)}) ${input.content} [#${input.id}]`;
 }
 
 export function rankAndSelectConventions(
@@ -240,6 +245,7 @@ export function rankAndSelectConventions(
     alreadyInjectedIds?: Set<number>;
     perInjectionTokenBudget: number;
     perRunRemainingTokenBudget: number;
+    headerTokenCost: number;
   },
 ): { selected: RankedConvention[]; usedTokens: number } {
   const seen = input.alreadyInjectedIds ?? new Set<number>();
@@ -254,7 +260,7 @@ export function rankAndSelectConventions(
       return {
         ...item,
         specificity,
-        tokenEstimate: estimateLineTokens(item.content),
+        tokenEstimate: estimateTokens(`${renderConventionNoteLine(item)}\n`),
       };
     })
     .sort((a, b) => {
@@ -275,19 +281,27 @@ export function rankAndSelectConventions(
   const selected: RankedConvention[] = [];
   let usedTokens = 0;
   const budget = Math.max(0, Math.min(input.perInjectionTokenBudget, input.perRunRemainingTokenBudget));
+  const headerCost = Math.max(0, input.headerTokenCost);
+  let headerCharged = false;
   const candidateBudget = Math.min(500, budget);
   let usedCandidateTokens = 0;
   for (const item of ranked) {
-    if (usedTokens + item.tokenEstimate > budget) {
+    const lineCost = item.tokenEstimate;
+    const required = lineCost + (headerCharged ? 0 : headerCost);
+    if (usedTokens + required > budget) {
       continue;
     }
-    if (item.status !== "confirmed" && usedCandidateTokens + item.tokenEstimate > candidateBudget) {
+    if (item.status !== "confirmed" && usedCandidateTokens + lineCost > candidateBudget) {
       continue;
+    }
+    if (!headerCharged) {
+      usedTokens += headerCost;
+      headerCharged = true;
     }
     selected.push(item);
-    usedTokens += item.tokenEstimate;
+    usedTokens += lineCost;
     if (item.status !== "confirmed") {
-      usedCandidateTokens += item.tokenEstimate;
+      usedCandidateTokens += lineCost;
     }
   }
   return { selected, usedTokens };

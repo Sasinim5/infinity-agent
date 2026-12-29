@@ -9,6 +9,7 @@ import { performance } from "node:perf_hooks";
 import { estimateTokens } from "../util/tokens";
 import {
   normalizeConventionPathKey,
+  renderConventionNoteLine,
   rankAndSelectConventions,
   type ConventionMatchHit,
 } from "../memory/conventions";
@@ -21,6 +22,7 @@ const HARD_BUDGET_TOOL_RESULT_NOTICE =
   "\n[... truncated to fit the model context window ...]\n";
 const EXPERIENCE_NOTES_MARKER =
   "[Experience notes for this file/tool - auto-injected from memory, not tool output]";
+const CONVENTION_NOTES_HEADER_TOKEN_COST = estimateTokens(`${EXPERIENCE_NOTES_MARKER}\n\n`);
 export const FINAL_STEP_SYSTEM_PREFIX = "[System] This is your FINAL step:";
 const FINAL_STEP_SYSTEM_MESSAGE =
   `${FINAL_STEP_SYSTEM_PREFIX} the step budget is exhausted. Do NOT call any more tools. ` +
@@ -349,10 +351,18 @@ function extractTouchedPaths(argumentsText: string): string[] {
 type PendingConventionInjection = {
   factId: number;
   toolCallId: string;
+  renderedLine: string;
   pathKeys: Set<string>;
   toolNames: Set<string>;
   active: boolean;
 };
+
+function isNoteDelivered(content: string, line: string): boolean {
+  if (!content || !line) {
+    return false;
+  }
+  return content.includes(line);
+}
 
 function estimateBudgetTokens(messages: ChatMessage[], toolDefTokens: number): number {
   let total = Math.max(0, Math.floor(toolDefTokens));
@@ -592,7 +602,10 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         if (!toolMessage) {
           return [];
         }
-        if (typeof toolMessage.content !== "string" || !toolMessage.content.includes(EXPERIENCE_NOTES_MARKER)) {
+        if (
+          typeof toolMessage.content !== "string" ||
+          !isNoteDelivered(toolMessage.content, record.renderedLine)
+        ) {
           return [];
         }
         return [{ ...record, active: true }];
@@ -875,16 +888,13 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           alreadyInjectedIds: injectedConventionIds,
           perInjectionTokenBudget: 1500,
           perRunRemainingTokenBudget: conventionRunTokenBudgetRemaining,
+          headerTokenCost: CONVENTION_NOTES_HEADER_TOKEN_COST,
         });
         if (ranked.selected.length > 0) {
+          const renderedLines = ranked.selected.map((item) => renderConventionNoteLine(item));
           output +=
             `\n\n${EXPERIENCE_NOTES_MARKER}\n` +
-            ranked.selected
-              .map(
-                (item) =>
-                  `- (${item.status === "confirmed" ? "confirmed" : "unverified"}) ${item.content}`,
-              )
-              .join("\n");
+            renderedLines.join("\n");
           const selectedIds = ranked.selected.map((item) => item.id);
           for (const id of selectedIds) {
             injectedConventionIds.add(id);
@@ -894,7 +904,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
             conventionRunTokenBudgetRemaining - ranked.usedTokens,
           );
           options.conventions.onInjected?.(selectedIds);
-          for (const item of ranked.selected) {
+          for (const [index, item] of ranked.selected.entries()) {
             const pathKeys = new Set<string>();
             const toolNames = new Set<string>();
             for (const hit of item.hits ?? []) {
@@ -911,6 +921,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
             pendingConventionRecords.push({
               factId: item.id,
               toolCallId: call.id,
+              renderedLine: renderedLines[index] ?? "",
               pathKeys,
               toolNames,
               active: false,
