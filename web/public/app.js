@@ -1096,7 +1096,7 @@ function renderTopics() {
     return `<div class="topic${active ? ' active' : ''}" data-topic="${tp.id}" onclick="selectTopic('${tp.id}')">
       <div class="t-top"><span class="t-title">${esc(tp.title)}</span>${tp.isTaskTopic ? '<span class="t-badge task">task</span>' : ''}</div>
       <div class="t-meta"><span>${tp.messageCount} msgs</span><span>·</span><span>${esc(dayOf(tp.updatedAt))}</span>${statusText ? `<span class="t-run st-${status}">${esc(statusText)}</span>` : ''}</div>
-      ${status === 'running' ? '' : `<div class="t-del" onclick="deleteTopic(event, '${tp.id}')" title="${t('topics.delete')}">🗑 ${t('topics.delete')}</div>`}
+      <div class="t-del" onclick="deleteTopic(event, '${tp.id}', '${status || ''}')" title="${t('topics.delete')}">🗑 ${t('topics.delete')}</div>
     </div>`;
   };
   let html = tps.map(renderRow).join('') || `<div class="empty" style="padding:16px">${t('sidebar.noTopics')}</div>`;
@@ -1119,8 +1119,19 @@ function toggleSysTopics() {
   renderTopics();
 }
 window.toggleSysTopics = toggleSysTopics;
-async function deleteTopic(ev, topicId) {
+async function deleteTopic(ev, topicId, status) {
   ev.stopPropagation();
+  const stopFirstMsg = t('topics.stopFirst');
+  if (status === 'running') {
+    const activeCurrent = topicId === curTopicId() && (hasActiveTurn(state.currentSessionId) || !!state.busy[state.currentSessionId]);
+    if (activeCurrent) {
+      abortTurn();
+      toast(stopFirstMsg, 'warn');
+      return;
+    }
+    toast(stopFirstMsg, 'warn');
+    return;
+  }
   if (!confirm(t('topics.deleteConfirm'))) return;
   try {
     await api(`/api/topics/${topicId}`, { method: 'DELETE' });

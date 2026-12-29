@@ -35,7 +35,7 @@ import {
   summarizePatrolWorkspaces,
   type ChainUiStatus,
 } from "./sessionSummaries";
-import { parkSupervisorChain } from "./ws";
+import { parkSupervisorChain, teardownSupervisorChainMemory } from "./ws";
 
 /** In-memory quota cache (5 min) shared by /api/quotas; fingerprinted by the
     active keys so switching keys invalidates it automatically. */
@@ -446,11 +446,30 @@ export async function handleRest(
       if (!topic) {
         return jsonError("topic not found", 404);
       }
+      if (runningTurnTopics.has(`${topic.session_id}:${topic.id}`)) {
+        return jsonError("a turn is running in this topic — stop it first", 409);
+      }
+      parkSupervisorChain({
+        ctx,
+        hub,
+        sessionId: topic.session_id,
+        topicId,
+        observation: "parked by user",
+        model: "user",
+      });
       const result = ctx.store.deleteTopic(topicId);
       if (!result.ok) {
         return jsonError(result.error ?? "cannot delete topic", 409);
       }
+      teardownSupervisorChainMemory(topic.session_id, topicId);
       hub.broadcast({ type: "topics.changed", sessionId: topic.session_id });
+      hub.broadcast({
+        type: "supervisor.changed",
+        sessionId: topic.session_id,
+        topicId,
+        status: null,
+        latestObservation: null,
+      });
       return json({ deleted: topicId });
     }
     if (topicPatch && method === "PATCH") {

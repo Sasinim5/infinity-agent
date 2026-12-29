@@ -1175,6 +1175,7 @@ ORDER BY t.last_active_at DESC
       return { ok: false, error: "topic is referenced by background tasks" };
     }
     this.db.transaction(() => {
+      this.deleteSupervisorStateForTopic(topicId);
       this.db.query("DELETE FROM tool_events WHERE topic_id = ?1").run(topicId);
       this.db.query("DELETE FROM messages WHERE topic_id = ?1").run(topicId);
       this.db.query("DELETE FROM inbox WHERE target_topic_id = ?1").run(topicId);
@@ -1182,6 +1183,11 @@ ORDER BY t.last_active_at DESC
       this.db.query("DELETE FROM topics WHERE id = ?1").run(topicId);
     })();
     return { ok: true };
+  }
+
+  deleteSupervisorStateForTopic(topicId: string): void {
+    this.db.query("DELETE FROM supervisor_decisions WHERE topic_id = ?1").run(topicId);
+    this.db.query("DELETE FROM supervisor_chains WHERE topic_id = ?1").run(topicId);
   }
 
   renameTopicByUser(topicId: string, title: string): void {

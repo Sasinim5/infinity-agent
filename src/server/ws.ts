@@ -522,6 +522,24 @@ export function parkSupervisorChain(input: {
   return true;
 }
 
+export function teardownSupervisorChainMemory(sessionId: string, topicId: string): void {
+  const key = chainKey(sessionId, topicId);
+  cancelCountdown(sessionId, topicId);
+  const calls = supervisorLongCalls.get(key);
+  if (calls) {
+    for (const callId of calls.keys()) {
+      supervisorCpuSamples.delete(callId);
+    }
+  }
+  autoContinueChains.delete(key);
+  chainLastActivityAt.delete(key);
+  supervisorNextCheckAt.delete(key);
+  supervisorLastCheckAt.delete(key);
+  supervisorLongCalls.delete(key);
+  pendingProgressSummaries.delete(key);
+  supervisorChecksRunning.delete(key);
+}
+
 export function reconcilePersistedSupervisorChainsOnBoot(
   ctx: AppContext,
   hub: Hub,
