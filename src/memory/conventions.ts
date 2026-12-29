@@ -172,7 +172,7 @@ export function matchAppliesTo(
   if (patterns.length === 0) {
     return { hits: [] };
   }
-  const normalizedTool = normalizeCase(input.toolName.trim());
+  const normalizedTool = input.toolName.trim().toLowerCase();
   const pathKeys = [...new Set(input.paths.map((pathValue) => normalizeConventionPathKey(pathValue, input.cwd)))];
   const insideWorkspacePathKeys = pathKeys.filter((pathKey) => {
     if (!pathKey) {
@@ -194,7 +194,7 @@ export function matchAppliesTo(
     }
     const pattern = formatAppliesToPattern(parsed);
     if (parsed.kind === "tool") {
-      if (normalizeCase(parsed.name) === normalizedTool) {
+      if (parsed.name.toLowerCase() === normalizedTool) {
         hits.push({
           pattern,
           kind: "tool",
@@ -204,10 +204,10 @@ export function matchAppliesTo(
       continue;
     }
     if (parsed.kind === "ext") {
-      const ext = normalizeCase(parsed.ext);
+      const ext = parsed.ext.toLowerCase();
       const extCandidates = scope === "user" ? pathKeys : insideWorkspacePathKeys;
       for (const pathKey of extCandidates) {
-        const normalized = normalizeCase(pathKey);
+        const normalized = pathKey.toLowerCase();
         if (normalized.endsWith(ext)) {
           hits.push({
             pattern,
