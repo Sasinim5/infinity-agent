@@ -81,6 +81,8 @@ export interface WatchdogConfig {
   modelHardMaxMinutes: number;
   /** Chain idle threshold for lost-trigger recovery. */
   chainIdleSeconds: number;
+  /** Idle chain park threshold in minutes (0 disables parking). */
+  chainAbandonMinutes: number;
   /** Approval reminder threshold in minutes. */
   approvalReminderMinutes: number;
   /** Task liveness multiplier over task timeout. */
@@ -316,6 +318,7 @@ const defaults: AgentConfig = {
     toolSuspectSeconds: 300,
     modelHardMaxMinutes: 30,
     chainIdleSeconds: 120,
+    chainAbandonMinutes: 30,
     approvalReminderMinutes: 10,
     taskLivenessMultiplier: 2,
   },
@@ -734,6 +737,11 @@ function mergeConfig(partial: unknown): AgentConfig {
         watchdogInput.chainIdleSeconds > 0
           ? Math.floor(watchdogInput.chainIdleSeconds)
           : defaults.watchdog.chainIdleSeconds,
+      chainAbandonMinutes:
+        typeof watchdogInput.chainAbandonMinutes === "number" &&
+        watchdogInput.chainAbandonMinutes >= 0
+          ? Math.floor(watchdogInput.chainAbandonMinutes)
+          : defaults.watchdog.chainAbandonMinutes,
       approvalReminderMinutes:
         typeof watchdogInput.approvalReminderMinutes === "number" &&
         watchdogInput.approvalReminderMinutes > 0

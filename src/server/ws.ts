@@ -491,6 +491,47 @@ function broadcastSupervisorChanged(
   });
 }
 
+export function parkSupervisorChain(input: {
+  ctx: AppContext;
+  hub: Hub;
+  sessionId: string;
+  topicId: string;
+  observation: string;
+  model?: string;
+}): boolean {
+  const { ctx, hub, sessionId, topicId, observation, model } = input;
+  const topic = ctx.store.getTopic(topicId);
+  if (!topic || topic.session_id !== sessionId) {
+    return false;
+  }
+  const chain = getOrCreateChain(sessionId, topicId);
+  chain.stoppedUntilUser = true;
+  cancelCountdown(sessionId, topicId);
+  const row = ctx.store.getSupervisorChain(topicId);
+  if (row) {
+    ctx.store.patchSupervisorChain(topicId, {
+      stoppedUntilUser: true,
+      supervisorState: "ok",
+      supervisorError: null,
+    });
+    ctx.store.addSupervisorDecision({
+      sessionId,
+      topicId,
+      chainId: row.chain_id,
+      mode: "parked",
+      status: "normal",
+      observations: [observation],
+      signals: [],
+      model: model ?? "system",
+      latencyMs: null,
+      inputTokens: null,
+      outputTokens: null,
+    });
+  }
+  broadcastSupervisorChanged(ctx, hub, sessionId, topicId);
+  return true;
+}
+
 function estimateTokenCount(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
@@ -2092,6 +2133,28 @@ export function startSupervisorWatchdog(
               !hasTaskWork &&
               currentOpenTodos(topic).length > 0 &&
               (Date.now() - lastActivityMs) / 1000 >= ctx.config.watchdog.chainIdleSeconds;
+            const abandonThresholdMinutes = ctx.config.watchdog.chainAbandonMinutes;
+            const canParkAbandoned =
+              !!chain &&
+              abandonThresholdMinutes > 0 &&
+              !chain.stoppedUntilUser &&
+              !hasActiveTurn &&
+              !hasTaskWork &&
+              !hasRegisteredCalls &&
+              !hasQueuedUserSend(sessionId) &&
+              !hasPendingApprovalForSession(approvals, sessionId) &&
+              currentOpenTodos(topic).length > 0 &&
+              Date.now() - lastActivityMs >= abandonThresholdMinutes * 60_000;
+            if (canParkAbandoned) {
+              parkSupervisorChain({
+                ctx,
+                hub,
+                sessionId,
+                topicId,
+                observation: `chain parked after ${abandonThresholdMinutes} min idle; send a message in this topic to resume`,
+              });
+              return;
+            }
             const mergedCalls = [...mainCalls, ...taskCalls];
             const hasPatrolCandidate = mergedCalls.some((call) => {
               const elapsedSeconds =

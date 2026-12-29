@@ -151,7 +151,8 @@ export type SupervisorDecisionMode =
   | "mid_turn"
   | "fallback"
   | "status_set"
-  | "status_clear";
+  | "status_clear"
+  | "parked";
 export type SupervisorObservationStatus = "normal" | "attention" | "error";
 
 export interface SupervisorDecisionRow {
