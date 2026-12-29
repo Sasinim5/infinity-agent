@@ -1654,7 +1654,7 @@ async function runSupervisorHealthCheck(input: {
     const open = openTodosNow;
     const callsSummary = runningCalls
       .map((call) => {
-        const outputTail = (call.outputTailLines ?? []).slice(-20).join("\\n");
+        const outputTail = (call.outputTailLines ?? []).slice(-20).join("\n");
         const cpuText =
           call.cpuBusy === null
             ? "unknown"
@@ -1670,10 +1670,10 @@ async function runSupervisorHealthCheck(input: {
           `  ownTimeoutSeconds=${call.ownTimeoutSeconds ?? "(none)"}`,
           `  secondsSinceOutput=${call.secondsSinceOutput ?? call.elapsedSeconds} (${call.secondsSinceOutput == null ? "no output since start" : "since last output"})`,
           `  cpu=${cpuText}`,
-          `  outputTail:\\n${outputTail || "(empty)"}`,
-        ].join("\\n");
+          `  outputTail:\n${outputTail || "(empty)"}`,
+        ].join("\n");
       })
-      .join("\\n");
+      .join("\n");
     const prompt = [
       "You are a health supervisor. Output JSON only:",
       '{"observations_for_main":["..."],"calls":[{"id":"...","decision":"wait|terminate","reason":"..."}],"next_check_seconds":null|N}',
@@ -1684,10 +1684,10 @@ async function runSupervisorHealthCheck(input: {
       `TurnRunning=${turnRunning}`,
       `OpenTodos=${open.length}`,
       `Goal=${ctx.store.getSupervisorChain(topic.id)?.goal_text ?? ""}`,
-      `RunningCalls:\\n${callsSummary || "(none)"}`,
-      `TaskSignals:\\n${input.taskAnomalySignals.join("\\n") || "(none)"}`,
-      `FailureSignals:\\n${input.repeatedFailureSignals.join("\\n") || "(none)"}`,
-    ].join("\\n\\n");
+      `RunningCalls:\n${callsSummary || "(none)"}`,
+      `TaskSignals:\n${input.taskAnomalySignals.join("\n") || "(none)"}`,
+      `FailureSignals:\n${input.repeatedFailureSignals.join("\n") || "(none)"}`,
+    ].join("\n\n");
 
     try {
       if (!fallback) {
