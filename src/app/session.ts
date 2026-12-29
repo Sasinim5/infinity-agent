@@ -54,6 +54,14 @@ export interface RouteDecidedInfo {
   routeDecisionId: number;
 }
 
+export interface TopicResolvedInfo {
+  action: "stay" | "create" | "switch";
+  topicId: string;
+  via: "rule" | "similarity" | "llm" | "manual";
+  score: number | null;
+  routeDecisionId: number;
+}
+
 export interface MemoryInjectedInfo {
   items: Array<{ id: number; kind: string; score: number; tokens: number; label: string }>;
   conflictCheckCount: number;
@@ -85,6 +93,7 @@ export interface TurnEvents {
   }): void;
   onModelRequestEnd?(input: { step: number }): void;
   onRouteDecided(info: RouteDecidedInfo): void;
+  onTopicResolved?(info: TopicResolvedInfo): void;
   onMemoryInjected(info: MemoryInjectedInfo): void;
   /** A todo_write just changed this topic's todos — push a UI refresh. */
   onTodosChanged?(topicId: string): void;
@@ -902,6 +911,13 @@ export class SessionRuntime {
           routeDecisionId: decisionId,
         });
       }
+      events.onTopicResolved?.({
+        action,
+        topicId: topic.id,
+        via: method,
+        score,
+        routeDecisionId: decisionId,
+      });
       let coreMemoryPrefix: string;
       if (state.coreMemoryTopicId === topic.id) {
         coreMemoryPrefix = state.coreMemoryPrefix;

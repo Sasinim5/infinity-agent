@@ -1940,6 +1940,19 @@ async function runTurn(
   const failureCounter = new Map<string, number>();
   const repeatedFailureSignals: string[] = [];
   let chainOpenedForTopicId: string | null = null;
+  const ensureUserChainOpenedForTopic = (resolvedTopicId: string | null): void => {
+    if (origin !== "user" || !resolvedTopicId || resolvedTopicId === chainOpenedForTopicId) {
+      return;
+    }
+    const resolvedTopic = ctx.store.getTopic(resolvedTopicId);
+    if (!resolvedTopic || resolvedTopic.session_id !== sessionId) {
+      return;
+    }
+    openSupervisorChainForTopic(ctx, sessionId, resolvedTopic.id, text);
+    chainOpenedForTopicId = resolvedTopic.id;
+    remapActiveTurnTopic(sessionId, turnId, resolvedTopic.id);
+    broadcastSupervisorChanged(ctx, hub, sessionId, resolvedTopic.id);
+  };
 
   const events: TurnEvents = {
     onContent: (chunk) => {
@@ -2069,20 +2082,9 @@ async function runTurn(
         routeDecisionId: info.routeDecisionId,
       });
       hub.broadcast({ type: "topics.changed", sessionId });
-      if (origin !== "user") {
-        return;
-      }
-      if (!info.topicId || info.topicId === chainOpenedForTopicId) {
-        return;
-      }
-      const routedTopic = ctx.store.getTopic(info.topicId);
-      if (!routedTopic || routedTopic.session_id !== sessionId) {
-        return;
-      }
-      openSupervisorChainForTopic(ctx, sessionId, routedTopic.id, text);
-      chainOpenedForTopicId = routedTopic.id;
-      remapActiveTurnTopic(sessionId, turnId, routedTopic.id);
-      broadcastSupervisorChanged(ctx, hub, sessionId, routedTopic.id);
+    },
+    onTopicResolved: (info) => {
+      ensureUserChainOpenedForTopic(info.topicId);
     },
     onMemoryInjected: (info) => {
       memoryItemCount = info.items.length;
@@ -2219,14 +2221,10 @@ async function runTurn(
     },
   };
 
-  // A user message opens a new chain BEFORE the turn runs, so tasks spawned
-  // in this very turn are stamped with this chain's id (not the previous one).
-  if (origin === "user") {
-    const startTopic = forceTopic ?? runtime.state.currentTopic;
-    if (startTopic) {
-      chainOpenedForTopicId = startTopic.id;
-      openSupervisorChainForTopic(ctx, sessionId, startTopic.id, text);
-    }
+  // Explicit-topic user turns open the chain before execution.
+  if (origin === "user" && forceTopic) {
+    chainOpenedForTopicId = forceTopic.id;
+    openSupervisorChainForTopic(ctx, sessionId, forceTopic.id, text);
   }
   try {
     await runtime.handleUserMessage(text, events, {
