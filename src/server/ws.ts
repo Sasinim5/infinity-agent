@@ -756,6 +756,19 @@ export function reconcilePersistedSupervisorChainsOnBoot(
   hub: Hub,
 ): void {
   for (const row of ctx.store.listSupervisorChains()) {
+    const topic = ctx.store.getTopic(row.topic_id);
+    if (!topic || topic.session_id !== row.session_id) {
+      continue;
+    }
+    const openTodoCount = currentOpenTodos(topic).length;
+    if (
+      openTodoCount === 0 &&
+      (row.supervisor_state === "attention" || row.supervisor_state === "error") &&
+      applyCompletedChainReset(ctx, row.session_id, row.topic_id, openTodoCount)
+    ) {
+      broadcastSupervisorChanged(ctx, hub, row.session_id, row.topic_id);
+      continue;
+    }
     if (row.stopped_until_user === 1) {
       continue;
     }
@@ -763,11 +776,7 @@ export function reconcilePersistedSupervisorChainsOnBoot(
     if (autoContinueChains.has(key)) {
       continue;
     }
-    const topic = ctx.store.getTopic(row.topic_id);
-    if (!topic || topic.session_id !== row.session_id) {
-      continue;
-    }
-    if (currentOpenTodos(topic).length === 0) {
+    if (openTodoCount === 0) {
       continue;
     }
     parkSupervisorChain({
@@ -2675,6 +2684,28 @@ export function startSupervisorWatchdog(
           continue;
         }
         const chain = autoContinueChains.get(key) ?? null;
+        const openTodoCount = currentOpenTodos(topic).length;
+        const chainActive = !!chain && !chain.stoppedUntilUser;
+        const turnRunning = isTopicTurnRunning(session.id, topic.id);
+        const hasQueuedUserMessage = hasQueuedUserSend(session.id);
+        const hasPendingApproval = hasPendingApprovalForSession(approvals, session.id);
+        const hasRunningOrQueuedTask = hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id);
+        const lastTaskActivityMs = getTaskLastActivityMs(ctx, session.id, topic.id);
+        const lastActivityMs = Math.max(
+          chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
+          lastTaskActivityMs ?? 0,
+        );
+        const chainIdleSeconds = Math.max(0, Math.floor((Date.now() - lastActivityMs) / 1000));
+        const trigger: "watchdog_idle" | "patrol" =
+          chainActive &&
+          !turnRunning &&
+          !hasQueuedUserMessage &&
+          !hasPendingApproval &&
+          !hasRunningOrQueuedTask &&
+          openTodoCount > 0 &&
+          chainIdleSeconds >= ctx.config.watchdog.chainIdleSeconds
+            ? "watchdog_idle"
+            : "patrol";
         phase = "model";
         void runSupervisorHealthCheck({
           ctx,
@@ -2683,7 +2714,7 @@ export function startSupervisorWatchdog(
           session,
           topic,
           chain,
-          trigger: "patrol",
+          trigger,
           turnJustEnded: false,
           repeatedFailureSignals: [],
           taskAnomalySignals: [],
