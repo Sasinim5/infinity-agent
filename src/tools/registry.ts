@@ -58,6 +58,16 @@ export interface ToolTraceEvent {
   chars: number;
 }
 
+export class ToolPreconditionError extends Error {
+  readonly preconditionCode: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ToolPreconditionError";
+    this.preconditionCode = code;
+  }
+}
+
 export type ConfirmDecision = "yes" | "no" | "always";
 
 export interface ToolRegistryOptions {
@@ -285,6 +295,18 @@ function truncateOutput(text: string, maxChars: number): string {
 
 function toHash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function readPreconditionCode(error: unknown): string | null {
+  if (
+    error &&
+    typeof error === "object" &&
+    "preconditionCode" in error &&
+    typeof (error as { preconditionCode?: unknown }).preconditionCode === "string"
+  ) {
+    return (error as { preconditionCode: string }).preconditionCode;
+  }
+  return null;
 }
 
 function normalizeEol(value: string): string {
@@ -988,6 +1010,7 @@ export class ToolRegistry {
     } catch (error) {
       const rawOutput = error instanceof Error ? error.message : String(error);
       const output = truncateOutput(rawOutput, this.maxOutputChars);
+      const preconditionCode = readPreconditionCode(error);
       onTrace?.({
         name: request.name,
         summary,
@@ -999,6 +1022,7 @@ export class ToolRegistry {
         output,
         durationMs: Date.now() - started,
         isError: true,
+        ...(preconditionCode ? { executed: false } : {}),
       };
     }
   }
@@ -1363,10 +1387,16 @@ export class ToolRegistry {
           const current = await readFile(absolutePath, "utf8");
           const known = this.readHashes.get(absolutePath);
           if (!known) {
-            throw new Error("file exists and was not read in this session; read it first");
+            throw new ToolPreconditionError(
+              "read_before_write_required",
+              "file exists and was not read in this session; read it first",
+            );
           }
           if (known !== toHash(current)) {
-            throw new Error("file changed since you read it, re-read first");
+            throw new ToolPreconditionError(
+              "file_changed_since_read",
+              "file changed since you read it, re-read first",
+            );
           }
           await this.ensureWritableFile(absolutePath);
           await this.captureSnapshotIfNeeded(absolutePath, current);
@@ -2296,7 +2326,10 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
   private ensureOptimisticLock(absolutePath: string, current: string): void {
     const expected = this.readHashes.get(absolutePath);
     if (expected && expected !== toHash(current)) {
-      throw new Error("file changed since you read it, re-read first");
+      throw new ToolPreconditionError(
+        "file_changed_since_read",
+        "file changed since you read it, re-read first",
+      );
     }
   }
 
@@ -2304,7 +2337,8 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
     try {
       await access(absolutePath, fsConstants.W_OK);
     } catch {
-      throw new Error(
+      throw new ToolPreconditionError(
+        "read_only_file",
         `file is read-only; run "p4 edit ${this.displayPath(absolutePath)}" first`,
       );
     }

@@ -23,7 +23,7 @@ import type { ChatMessage, ModelPort } from "../model/port";
 import type { MemoryService } from "../memory/service";
 import type { KbService } from "../kb/service";
 import type { McpManager } from "../mcp/manager";
-import { ToolRegistry } from "../tools";
+import { ToolPreconditionError, ToolRegistry } from "../tools";
 import { buildMainContext } from "../context/builder";
 import { parseTopicTodos, topicTitleFromMessage } from "../topics/topics";
 import { compactTurnSegments, pushTextSegment, type PersistedTurnSegment } from "../app/turnSegments";
@@ -424,7 +424,8 @@ export class TaskService {
       const key = this.claimKey(absolutePath);
       const owner = this.fileClaims.get(key);
       if (owner !== undefined && owner !== taskId) {
-        throw new Error(
+        throw new ToolPreconditionError(
+          "file_claimed_by_other_task",
           `file is claimed by concurrently running task #${owner} — do not modify it; ` +
             `continue with another part of your scope, or report the overlap in your result`,
         );

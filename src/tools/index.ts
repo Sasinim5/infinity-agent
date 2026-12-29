@@ -1,1 +1,6 @@
-export { ToolRegistry, type ConfirmDecision, type ToolCallResult } from "./registry";
+export {
+  ToolPreconditionError,
+  ToolRegistry,
+  type ConfirmDecision,
+  type ToolCallResult,
+} from "./registry";
