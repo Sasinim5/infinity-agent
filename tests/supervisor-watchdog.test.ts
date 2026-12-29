@@ -21,6 +21,7 @@ import {
   shouldStartSupervisorCheck,
   supervisorStaleReason,
 } from "../src/server/ws";
+import { parseTopicTodos } from "../src/topics/topics";
 
 const cfg: SupervisorPlanConfig = {
   debounceSeconds: 30,
@@ -1030,7 +1031,6 @@ function createLocalPhaseHarness(input?: {
       decisionModes.push(decision.mode);
     },
     listSupervisorDecisions: () => [],
-    listSupervisorDecisions: () => [],
     addMessage: (msg: { content: string }) => {
       notices.push(msg.content);
     },
@@ -1306,12 +1306,13 @@ describe("watchdog entry regressions", () => {
       trigger: "patrol",
     });
     expect(at121.stopped).toBe(true);
+    const disabledHarness = createLocalPhaseHarness({ chainAbandonMinutes: 0 });
     const thresholdDisabled = runSupervisorLocalPhaseForTest({
-      ctx: harness.ctx,
-      hub: harness.hub,
-      approvals: harness.approvals,
-      session: harness.session as any,
-      topic: harness.topic as any,
+      ctx: disabledHarness.ctx,
+      hub: disabledHarness.hub,
+      approvals: disabledHarness.approvals,
+      session: disabledHarness.session as any,
+      topic: disabledHarness.topic as any,
       key: "s1:t1",
       chain: { startedAt: nowMs - 10_000, continuationTurns: 0, stoppedUntilUser: false },
       snapshot: baseSnapshot({ nowMs, chainIdleSeconds: 600, openTodoCount: 1 }),
@@ -1328,7 +1329,8 @@ describe("watchdog entry regressions", () => {
       busy: false,
       stoppedUntilUser: false,
     })).toBe(false);
-    expect(thresholdDisabled.stopped).toBe(true);
+    expect(thresholdDisabled.stopped).toBe(false);
+    expect(disabledHarness.decisionModes.includes("parked")).toBe(false);
     const withRunningTask = runSupervisorLocalPhaseForTest({
       ctx: harness.ctx,
       hub: harness.hub,
@@ -1356,7 +1358,13 @@ describe("watchdog entry regressions", () => {
   test("watchdog scan blocks idle-progress checks while approvals/input/tasks are pending", async () => {
     const calls: any[] = [];
     const session = { id: "s1" } as any;
-    const topic = { id: "t1", session_id: "s1", content: "- [ ] todo" } as any;
+    const topic = {
+      id: "t1",
+      session_id: "s1",
+      content: "",
+      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
+    } as any;
+    expect(parseTopicTodos(topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
     const baseCtx = {
       store: {
         getSession: () => session,
@@ -1462,7 +1470,12 @@ describe("watchdog entry regressions", () => {
   test("long-call patrol still triggers one model check while idle-progress is blocked", async () => {
     let modelCalls = 0;
     const session = { id: "s1" } as any;
-    const topic = { id: "t1", session_id: "s1", content: "- [ ] todo" } as any;
+    const topic = {
+      id: "t1",
+      session_id: "s1",
+      content: "",
+      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
+    } as any;
     const ctx = {
       currentMainModel: "main",
       getModel: () => ({
@@ -1538,7 +1551,13 @@ describe("watchdog entry regressions", () => {
   test("idle checks with pending approval, queued input, or healthy sub-task do not call model", async () => {
     let modelCalls = 0;
     const session = { id: "s1" } as any;
-    const topic = { id: "t1", session_id: "s1", content: "- [ ] todo" } as any;
+    const topic = {
+      id: "t1",
+      session_id: "s1",
+      content: "",
+      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
+    } as any;
+    expect(parseTopicTodos(topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
     const ctx = {
       currentMainModel: "main",
       getModel: () => ({
@@ -1575,7 +1594,7 @@ describe("watchdog entry regressions", () => {
       config: {
         watchdog: {
           chainIdleSeconds: 120,
-          chainAbandonMinutes: 2,
+          chainAbandonMinutes: 30,
           patrolStartSeconds: 300,
           modelHardMaxMinutes: 30,
           modelSuspectSeconds: 180,
@@ -1588,31 +1607,48 @@ describe("watchdog entry regressions", () => {
     } as any;
     const hub = { broadcast: () => {} } as any;
     const approvals = { list: () => [] } as any;
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
+    const makeDeps = (overrides: {
+      hasPendingApproval: boolean;
+      hasQueuedUserMessage: boolean;
+      hasRunningOrQueuedTask: boolean;
+    }) => ({
       nowMs: () => 1_000_000,
       candidateKeys: ["s1:t1"],
-      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
-      hasPendingApproval: () => true,
-      hasQueuedUserMessage: () => false,
-      hasRunningOrQueuedTask: () => false,
+      chainByKey: () => ({ startedAt: 800_000, continuationTurns: 0, stoppedUntilUser: false }),
+      hasPendingApproval: () => overrides.hasPendingApproval,
+      hasQueuedUserMessage: () => overrides.hasQueuedUserMessage,
+      hasRunningOrQueuedTask: () => overrides.hasRunningOrQueuedTask,
     });
     await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
-      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
-      hasPendingApproval: () => false,
-      hasQueuedUserMessage: () => true,
-      hasRunningOrQueuedTask: () => false,
+      ...makeDeps({
+        hasPendingApproval: true,
+        hasQueuedUserMessage: false,
+        hasRunningOrQueuedTask: false,
+      }),
     });
     await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
-      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
-      hasPendingApproval: () => false,
-      hasQueuedUserMessage: () => false,
-      hasRunningOrQueuedTask: () => true,
+      ...makeDeps({
+        hasPendingApproval: false,
+        hasQueuedUserMessage: true,
+        hasRunningOrQueuedTask: false,
+      }),
+    });
+    await runSupervisorWatchdogScan(ctx, hub, approvals, {
+      ...makeDeps({
+        hasPendingApproval: false,
+        hasQueuedUserMessage: false,
+        hasRunningOrQueuedTask: true,
+      }),
     });
     expect(modelCalls).toBe(0);
+    await runSupervisorWatchdogScan(ctx, hub, approvals, {
+      ...makeDeps({
+        hasPendingApproval: false,
+        hasQueuedUserMessage: false,
+        hasRunningOrQueuedTask: false,
+      }),
+    });
+    expect(modelCalls).toBe(1);
   });
 
   test("supervisor prompt uses real newlines", () => {
