@@ -858,6 +858,47 @@ function autoContinueStopNotice(hub: Hub, textZh: string, textEn: string): void 
   hub.broadcast({ type: "toast", level: "warn", text: `${textZh} / ${textEn}` });
 }
 
+function openSupervisorChainForTopic(
+  ctx: AppContext,
+  sessionId: string,
+  topicId: string,
+  goalText: string,
+): void {
+  resetChainOnUserMessage(sessionId, topicId);
+  ctx.store.upsertSupervisorChain({
+    topicId,
+    sessionId,
+    chainId: `c_${topicId}_${Date.now()}`,
+    goalText,
+    amendments: [],
+    startedAt: new Date().toISOString(),
+    stoppedUntilUser: false,
+    continuationTurns: 0,
+    supervisorState: "ok",
+    supervisorError: null,
+  });
+}
+
+function remapActiveTurnTopic(sessionId: string, turnId: string, topicId: string): void {
+  const desiredKey = lockKey(sessionId, topicId);
+  for (const [key, turn] of activeTurns) {
+    if (turn.turnId !== turnId || turn.sessionId !== sessionId) {
+      continue;
+    }
+    if (key === desiredKey) {
+      turn.topicId = topicId;
+      return;
+    }
+    if (activeTurns.has(desiredKey)) {
+      return;
+    }
+    activeTurns.delete(key);
+    turn.topicId = topicId;
+    activeTurns.set(desiredKey, turn);
+    return;
+  }
+}
+
 /** Acquire the turn lock and run one turn. Assumes no active lock. */
 async function startTurn(
   ctx: AppContext,
@@ -1758,6 +1799,20 @@ async function runTurn(
         routeDecisionId: info.routeDecisionId,
       });
       hub.broadcast({ type: "topics.changed", sessionId });
+      if (origin !== "user") {
+        return;
+      }
+      if (!info.topicId || info.topicId === chainOpenedForTopicId) {
+        return;
+      }
+      const routedTopic = ctx.store.getTopic(info.topicId);
+      if (!routedTopic || routedTopic.session_id !== sessionId) {
+        return;
+      }
+      openSupervisorChainForTopic(ctx, sessionId, routedTopic.id, text);
+      chainOpenedForTopicId = routedTopic.id;
+      remapActiveTurnTopic(sessionId, turnId, routedTopic.id);
+      broadcastSupervisorChanged(ctx, hub, sessionId, routedTopic.id);
     },
     onMemoryInjected: (info) => {
       memoryItemCount = info.items.length;
@@ -1900,19 +1955,7 @@ async function runTurn(
     const startTopic = forceTopic ?? runtime.state.currentTopic;
     if (startTopic) {
       chainOpenedForTopicId = startTopic.id;
-      resetChainOnUserMessage(sessionId, startTopic.id);
-      ctx.store.upsertSupervisorChain({
-        topicId: startTopic.id,
-        sessionId,
-        chainId: `c_${startTopic.id}_${Date.now()}`,
-        goalText: text,
-        amendments: [],
-        startedAt: new Date().toISOString(),
-        stoppedUntilUser: false,
-        continuationTurns: 0,
-        supervisorState: "ok",
-        supervisorError: null,
-      });
+      openSupervisorChainForTopic(ctx, sessionId, startTopic.id, text);
     }
   }
   try {
@@ -2025,19 +2068,8 @@ async function runTurn(
   // Fallback: the topic was only resolved during the turn (new/switched
   // topic), so no chain was opened up front — open it now.
   if (origin === "user" && chainOpenedForTopicId !== topic.id && !active?.userStopped) {
-    resetChainOnUserMessage(sessionId, topic.id);
-    ctx.store.upsertSupervisorChain({
-      topicId: topic.id,
-      sessionId,
-      chainId: `c_${topic.id}_${Date.now()}`,
-      goalText: text,
-      amendments: [],
-      startedAt: new Date().toISOString(),
-      stoppedUntilUser: false,
-      continuationTurns: 0,
-      supervisorState: "ok",
-      supervisorError: null,
-    });
+    openSupervisorChainForTopic(ctx, sessionId, topic.id, text);
+    chainOpenedForTopicId = topic.id;
   }
   // Manual Stop means stop: the user-origin reset above must not re-arm the
   // chain, and the supervisor must not auto-continue into the next todo.
