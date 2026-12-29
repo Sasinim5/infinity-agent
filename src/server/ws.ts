@@ -657,6 +657,13 @@ function isTaskPatrolCallId(patrolCallId: string): boolean {
   return /^task:\d+:(tool|model):/.test(patrolCallId);
 }
 
+function formatBudgetExhaustedObservation(
+  reason: "budget_turns" | "budget_minutes",
+): string {
+  const label = reason === "budget_minutes" ? "minutes" : "turns";
+  return `auto-continue budget exhausted (${label}); send a message to resume`;
+}
+
 function broadcastSupervisorChanged(
   ctx: AppContext,
   hub: Hub,
@@ -1124,11 +1131,11 @@ function shouldAutoContinueNow(input: {
   const maxStalled = Math.max(1, ctx.config.agent.autoContinueHardMaxTurns);
   const maxMinutes = ctx.config.agent.autoContinueMaxMinutes;
   const elapsedMinutes = (Date.now() - chain.startedAt) / 60000;
-  if (chain.continuationTurns >= maxStalled) {
-    return { ok: false, reason: "budget_stalled" };
-  }
   if (maxMinutes > 0 && elapsedMinutes >= maxMinutes) {
     return { ok: false, reason: "budget_minutes" };
+  }
+  if (chain.continuationTurns >= maxStalled) {
+    return { ok: false, reason: "budget_stalled" };
   }
   if (!canStartTurn(sessionId, topic.id)) {
     return { ok: false, reason: "turn_busy" };
@@ -1216,13 +1223,14 @@ function scheduleAutoContinue(input: {
       });
       if (!check.ok) {
         if (check.reason === "budget_stalled" || check.reason === "budget_minutes") {
-          const reason = check.reason === "budget_minutes" ? "minutes" : "turns";
           parkSupervisorChain({
             ctx,
             hub,
             sessionId: session.id,
             topicId: refreshedTopic.id,
-            observation: `auto-continue budget exhausted (${reason}); send a message to resume`,
+            observation: formatBudgetExhaustedObservation(
+              check.reason === "budget_minutes" ? "budget_minutes" : "budget_turns",
+            ),
             model: "system",
           });
         }
@@ -1464,12 +1472,13 @@ function runSupervisorLocalPhase(input: {
   }
 
   if (prePlan.stopChain) {
+    const stopReason = prePlan.stopReason ?? "budget_turns";
     parkSupervisorChain({
       ctx,
       hub,
       sessionId: session.id,
       topicId: topic.id,
-      observation: "auto-continue budget exhausted (planner); send a message to resume",
+      observation: formatBudgetExhaustedObservation(stopReason),
       model: "system",
     });
     return { prePlan, handledCallIds, stopped: true };
@@ -2567,13 +2576,14 @@ async function runTurn(
   const maxTurnsReached =
     chain.continuationTurns >= ctx.config.agent.autoContinueHardMaxTurns;
   if (maxMinutesReached || maxTurnsReached) {
-    const reason = maxMinutesReached ? "minutes" : "turns";
     parkSupervisorChain({
       ctx,
       hub,
       sessionId,
       topicId: turnTopicId,
-      observation: `auto-continue budget exhausted (${reason}); send a message to resume`,
+      observation: formatBudgetExhaustedObservation(
+        maxMinutesReached ? "budget_minutes" : "budget_turns",
+      ),
       model: "system",
     });
     autoContinueStopNotice(hub, "自动续跑已停止：达到安全上限", "Auto-continue stopped: safety limit reached");

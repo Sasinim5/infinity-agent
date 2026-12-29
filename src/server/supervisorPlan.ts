@@ -95,6 +95,7 @@ export interface SupervisorPlanResult {
   }>;
   nextCheckSeconds: number | null;
   stopChain: boolean;
+  stopReason: "budget_turns" | "budget_minutes" | null;
 }
 
 export interface TaskSignalRow {
@@ -405,14 +406,14 @@ export function planSupervisorAction(
       !Array.isArray(supervisorResult.calls));
   const elapsedMinutes = (snapshot.nowMs - snapshot.chainStartedAtMs) / 60000;
 
-  const timeCapReached =
-    snapshot.chainActive &&
-    config.autoContinueMaxMinutes > 0 &&
-    elapsedMinutes >= config.autoContinueMaxMinutes;
   const hardMaxReached =
     snapshot.chainActive &&
     config.autoContinueHardMaxTurns > 0 &&
     snapshot.continuationTurns >= config.autoContinueHardMaxTurns;
+  const timeCapReached =
+    snapshot.chainActive &&
+    config.autoContinueMaxMinutes > 0 &&
+    elapsedMinutes >= config.autoContinueMaxMinutes;
   if (timeCapReached || hardMaxReached) {
     return {
       shouldRunCheck: false,
@@ -430,6 +431,7 @@ export function planSupervisorAction(
       rejectedTerminations: [],
       nextCheckSeconds: null,
       stopChain: true,
+      stopReason: timeCapReached ? "budget_minutes" : "budget_turns",
     };
   }
 
@@ -569,5 +571,6 @@ export function planSupervisorAction(
     rejectedTerminations,
     nextCheckSeconds,
     stopChain: false,
+    stopReason: null,
   };
 }
