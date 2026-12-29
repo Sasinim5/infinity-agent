@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   collectChainTaskSignals,
   collectUnsteeredFailureSignals,
@@ -20,8 +20,25 @@ import {
   setSupervisorLongCallsForTest,
   shouldStartSupervisorCheck,
   supervisorStaleReason,
+  teardownSupervisorChainMemory,
 } from "../src/server/ws";
 import { parseTopicTodos } from "../src/topics/topics";
+
+const supervisorKeysToReset = new Set<string>();
+
+function trackSupervisorKey(sessionId: string, topicId: string): void {
+  supervisorKeysToReset.add(`${sessionId}:${topicId}`);
+}
+
+afterEach(() => {
+  for (const key of supervisorKeysToReset) {
+    const [sessionId, topicId] = key.split(":");
+    if (sessionId && topicId) {
+      teardownSupervisorChainMemory(sessionId, topicId);
+    }
+  }
+  supervisorKeysToReset.clear();
+});
 
 const cfg: SupervisorPlanConfig = {
   debounceSeconds: 30,
@@ -1357,13 +1374,14 @@ describe("watchdog entry regressions", () => {
 
   test("watchdog scan blocks idle-progress checks while approvals/input/tasks are pending", async () => {
     const calls: any[] = [];
-    const session = { id: "s1" } as any;
+    const session = { id: "s1_watchdog_gate" } as any;
     const topic = {
-      id: "t1",
-      session_id: "s1",
+      id: "t1_watchdog_gate",
+      session_id: "s1_watchdog_gate",
       content: "",
       todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
     } as any;
+    trackSupervisorKey(session.id, topic.id);
     expect(parseTopicTodos(topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
     const baseCtx = {
       store: {
@@ -1378,7 +1396,7 @@ describe("watchdog entry regressions", () => {
     const approvals = { list: () => [] } as any;
     const depsBase = {
       nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
+      candidateKeys: [`${session.id}:${topic.id}`],
       chainByKey: () => ({ startedAt: 1_000_000 - 200_000, continuationTurns: 0, stoppedUntilUser: false }),
       runHealthCheck: async (input: any) => {
         calls.push(input);
@@ -1415,8 +1433,9 @@ describe("watchdog entry regressions", () => {
       supervisor_error: null,
     };
     const decisionModes: string[] = [];
-    const session = { id: "s1" } as any;
-    const topic = { id: "t1", session_id: "s1", content: "" } as any;
+    const session = { id: "s1_status_clear" } as any;
+    const topic = { id: "t1_status_clear", session_id: "s1_status_clear", content: "" } as any;
+    trackSupervisorKey(session.id, topic.id);
     const ctx = {
       store: {
         getSession: () => session,
@@ -1455,12 +1474,12 @@ describe("watchdog entry regressions", () => {
     const approvals = { list: () => [] } as any;
     await runSupervisorWatchdogScan(ctx, hub, approvals, {
       nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
+      candidateKeys: [`${session.id}:${topic.id}`],
       chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
     });
     await runSupervisorWatchdogScan(ctx, hub, approvals, {
       nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
+      candidateKeys: [`${session.id}:${topic.id}`],
       chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
     });
     expect(chainRow.supervisor_state).toBe("ok");
@@ -1469,13 +1488,14 @@ describe("watchdog entry regressions", () => {
 
   test("long-call patrol still triggers one model check while idle-progress is blocked", async () => {
     let modelCalls = 0;
-    const session = { id: "s1" } as any;
+    const session = { id: "s1_long_call_blocked" } as any;
     const topic = {
-      id: "t1",
-      session_id: "s1",
+      id: "t1_long_call_blocked",
+      session_id: "s1_long_call_blocked",
       content: "",
       todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
     } as any;
+    trackSupervisorKey(session.id, topic.id);
     const ctx = {
       currentMainModel: "main",
       getModel: () => ({
@@ -1536,10 +1556,10 @@ describe("watchdog entry regressions", () => {
       runtimes: new Map<string, { abortModelRequest: () => boolean }>(),
     } as any;
     const hub = { broadcast: () => {} } as any;
-    const approvals = { list: () => [{ sessionId: "s1" }] } as any;
+    const approvals = { list: () => [{ sessionId: session.id }] } as any;
     await runSupervisorWatchdogScan(ctx, hub, approvals, {
       nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
+      candidateKeys: [`${session.id}:${topic.id}`],
       chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
       hasPendingApproval: () => true,
       hasQueuedUserMessage: () => false,
@@ -1550,13 +1570,14 @@ describe("watchdog entry regressions", () => {
 
   test("idle checks with pending approval, queued input, or healthy sub-task do not call model", async () => {
     let modelCalls = 0;
-    const session = { id: "s1" } as any;
+    const session = { id: "s1_idle_dedupe" } as any;
     const topic = {
-      id: "t1",
-      session_id: "s1",
+      id: "t1_idle_dedupe",
+      session_id: "s1_idle_dedupe",
       content: "",
       todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
     } as any;
+    trackSupervisorKey(session.id, topic.id);
     expect(parseTopicTodos(topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
     const ctx = {
       currentMainModel: "main",
@@ -1613,7 +1634,7 @@ describe("watchdog entry regressions", () => {
       hasRunningOrQueuedTask: boolean;
     }) => ({
       nowMs: () => 1_000_000,
-      candidateKeys: ["s1:t1"],
+      candidateKeys: [`${session.id}:${topic.id}`],
       chainByKey: () => ({ startedAt: 800_000, continuationTurns: 0, stoppedUntilUser: false }),
       hasPendingApproval: () => overrides.hasPendingApproval,
       hasQueuedUserMessage: () => overrides.hasQueuedUserMessage,
@@ -1648,6 +1669,75 @@ describe("watchdog entry regressions", () => {
         hasRunningOrQueuedTask: false,
       }),
     });
+    expect(modelCalls).toBe(1);
+  });
+
+  test("same topic scan within cooldown skips second model call", async () => {
+    let modelCalls = 0;
+    const session = { id: "s1_scan_cooldown" } as any;
+    const topic = {
+      id: "t1_scan_cooldown",
+      session_id: "s1_scan_cooldown",
+      content: "",
+      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
+    } as any;
+    trackSupervisorKey(session.id, topic.id);
+    const ctx = {
+      currentMainModel: "main",
+      getModel: () => ({
+        complete: async () => ({ text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" }),
+      }),
+      getSupervisorModel: () => ({
+        model: {
+          complete: async () => {
+            modelCalls += 1;
+            return { text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" };
+          },
+        },
+        name: "supervisor",
+      }),
+      logger: { log: async () => {} },
+      store: {
+        getSession: () => session,
+        getTopic: () => topic,
+        getSupervisorChain: () => ({
+          chain_id: "c1",
+          stopped_until_user: 0,
+          supervisor_state: "ok",
+          goal_text: "goal",
+        }),
+        patchSupervisorChain: () => {},
+        addSupervisorDecision: () => {},
+        listSupervisorDecisions: () => [],
+        db: {
+          query: () => ({
+            get: () => ({ n: 0 }),
+          }),
+        },
+      },
+      config: {
+        watchdog: {
+          chainIdleSeconds: 120,
+          chainAbandonMinutes: 30,
+          patrolStartSeconds: 300,
+          modelHardMaxMinutes: 30,
+          modelSuspectSeconds: 180,
+          toolSuspectSeconds: 600,
+        },
+        agent: { autoContinueMaxMinutes: 360, autoContinueHardMaxTurns: 100 },
+      },
+      taskService: { listPatrolCalls: () => [] },
+      runtimes: new Map<string, { abortModelRequest: () => boolean }>(),
+    } as any;
+    const hub = { broadcast: () => {} } as any;
+    const approvals = { list: () => [] } as any;
+    const deps = {
+      nowMs: () => 1_000_000,
+      candidateKeys: [`${session.id}:${topic.id}`],
+      chainByKey: () => ({ startedAt: 800_000, continuationTurns: 0, stoppedUntilUser: false }),
+    };
+    await runSupervisorWatchdogScan(ctx, hub, approvals, deps);
+    await runSupervisorWatchdogScan(ctx, hub, approvals, deps);
     expect(modelCalls).toBe(1);
   });
 
