@@ -1571,6 +1571,7 @@ async function runSupervisorHealthCheck(input: {
   turnJustEnded: boolean;
   repeatedFailureSignals: string[];
   taskAnomalySignals: string[];
+  idleProgressAllowed?: boolean;
 }): Promise<void> {
   const { ctx, hub, approvals, session, topic, chain, trigger } = input;
   const key = chainKey(session.id, topic.id);
@@ -1673,6 +1674,19 @@ async function runSupervisorHealthCheck(input: {
     chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
     lastTaskActivityMs ?? 0,
   );
+  const chainIdleSeconds = Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000));
+  const hasPendingApproval = hasPendingApprovalForSession(approvals, session.id);
+  const hasQueuedUserMessage = hasQueuedUserSend(session.id);
+  const hasRunningOrQueuedTask = hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id);
+  const idleProgressAllowed =
+    input.idleProgressAllowed ??
+    (chainActive &&
+      !turnRunning &&
+      openTodosNow.length > 0 &&
+      chainIdleSeconds >= ctx.config.watchdog.chainIdleSeconds &&
+      !hasQueuedUserMessage &&
+      !hasPendingApproval &&
+      !hasRunningOrQueuedTask);
   const snapshot: SupervisorSnapshot = {
     sessionId: session.id,
     topicId: topic.id,
@@ -1693,14 +1707,15 @@ async function runSupervisorHealthCheck(input: {
       runningGeneration: runningIdentity?.generation ?? null,
       currentGeneration: generation,
     }),
-    hasPendingApproval: hasPendingApprovalForSession(approvals, session.id),
-    hasQueuedUserMessage: hasQueuedUserSend(session.id),
-    hasRunningOrQueuedTask: hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id),
+    hasPendingApproval,
+    hasQueuedUserMessage,
+    hasRunningOrQueuedTask,
+    idleProgressAllowed,
     chainStoppedUntilUser: chain?.stoppedUntilUser ?? false,
     hardStopRequested: false,
     queuedCancelRequested: false,
     userOriginMessageArrived: false,
-    chainIdleSeconds: Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000)),
+    chainIdleSeconds,
     repeatedFailureSignals: input.repeatedFailureSignals,
     taskAnomalySignals: input.taskAnomalySignals,
     runningCalls,
@@ -1976,7 +1991,7 @@ async function runSupervisorHealthCheck(input: {
       }
     }
     if (plan.nextCheckSeconds) {
-      supervisorNextCheckAt.set(key, Math.floor(Date.now() / 1000) + plan.nextCheckSeconds);
+      supervisorNextCheckAt.set(key, Math.floor(snapshot.nowMs / 1000) + plan.nextCheckSeconds);
     } else {
       supervisorNextCheckAt.delete(key);
     }
@@ -2713,17 +2728,18 @@ export function startSupervisorWatchdog(
           chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
           lastTaskActivityMs ?? 0,
         );
-        const chainIdleSeconds = Math.max(0, Math.floor((Date.now() - lastActivityMs) / 1000));
-        const trigger: "watchdog_idle" | "patrol" =
+        const nowMs = Date.now();
+        const chainIdleSeconds = Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000));
+        const idleProgressAllowed =
           chainActive &&
           !turnRunning &&
           !hasQueuedUserMessage &&
           !hasPendingApproval &&
           !hasRunningOrQueuedTask &&
           openTodoCount > 0 &&
-          chainIdleSeconds >= ctx.config.watchdog.chainIdleSeconds
-            ? "watchdog_idle"
-            : "patrol";
+          chainIdleSeconds >= ctx.config.watchdog.chainIdleSeconds;
+        const trigger: "watchdog_idle" | "patrol" =
+          idleProgressAllowed ? "watchdog_idle" : "patrol";
         phase = "model";
         void runSupervisorHealthCheck({
           ctx,
@@ -2736,6 +2752,7 @@ export function startSupervisorWatchdog(
           turnJustEnded: false,
           repeatedFailureSignals: [],
           taskAnomalySignals: [],
+          idleProgressAllowed,
         }).catch((error) => {
           void ctx.logger.log("supervisor_check_error", {
             session_id: session.id,

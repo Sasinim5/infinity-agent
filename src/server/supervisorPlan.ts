@@ -36,6 +36,7 @@ export interface SupervisorSnapshot {
   hasPendingApproval: boolean;
   hasQueuedUserMessage: boolean;
   hasRunningOrQueuedTask: boolean;
+  idleProgressAllowed: boolean;
   chainStoppedUntilUser: boolean;
   hardStopRequested: boolean;
   queuedCancelRequested: boolean;
@@ -228,6 +229,7 @@ function composeFallbackObservations(
     out.push(openTodosLine);
   }
   if (
+    snapshot.idleProgressAllowed &&
     snapshot.chainIdleSeconds >= config.chainIdleSeconds &&
     snapshot.hasOpenNonBlockedTodos &&
     !snapshot.turnRunning
@@ -248,6 +250,7 @@ function hasAttentionSignal(snapshot: SupervisorSnapshot, config: SupervisorPlan
     return true;
   }
   if (
+    snapshot.idleProgressAllowed &&
     snapshot.chainIdleSeconds >= config.chainIdleSeconds &&
     snapshot.hasOpenNonBlockedTodos &&
     !snapshot.turnRunning
@@ -444,6 +447,7 @@ export function planSupervisorAction(
     observationsForMain.unshift(openTodosLine);
   }
   const chainIdleSignal =
+    snapshot.idleProgressAllowed &&
     snapshot.chainIdleSeconds >= config.chainIdleSeconds &&
     snapshot.hasOpenNonBlockedTodos &&
     !snapshot.turnRunning;
