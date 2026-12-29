@@ -501,8 +501,15 @@ function checkSupervisorIdentityCurrent(
 export function isParkSupervisorChainNoop(input: {
   inMemoryStopped: boolean;
   persistedStopped: boolean;
+  persistedSupervisorState?: string | null;
+  persistedSupervisorError?: string | null;
 }): boolean {
-  return input.inMemoryStopped && input.persistedStopped;
+  return (
+    input.inMemoryStopped &&
+    input.persistedStopped &&
+    (input.persistedSupervisorState ?? "ok") === "ok" &&
+    (input.persistedSupervisorError ?? null) === null
+  );
 }
 
 function markChainActivity(sessionId: string, topicId: string, atMs = Date.now()): void {
@@ -539,9 +546,66 @@ function resetChainOnUserMessage(sessionId: string, topicId: string): void {
 }
 
 function stopChainUntilNextUser(sessionId: string, topicId: string): void {
-  bumpSupervisorGeneration(chainKey(sessionId, topicId));
   const state = getOrCreateChain(sessionId, topicId);
   state.stoppedUntilUser = true;
+}
+
+function stopSupervisorChainState(input: {
+  ctx: AppContext;
+  sessionId: string;
+  topicId: string;
+}): { changed: boolean; chainId: string | null } {
+  const { ctx, sessionId, topicId } = input;
+  const key = chainKey(sessionId, topicId);
+  const chain = getOrCreateChain(sessionId, topicId);
+  const row = ctx.store.getSupervisorChain(topicId);
+  if (
+    isParkSupervisorChainNoop({
+      inMemoryStopped: chain.stoppedUntilUser,
+      persistedStopped: row?.stopped_until_user === 1,
+      persistedSupervisorState: row?.supervisor_state ?? null,
+      persistedSupervisorError: row?.supervisor_error ?? null,
+    })
+  ) {
+    cancelCountdown(sessionId, topicId);
+    return { changed: false, chainId: row?.chain_id ?? null };
+  }
+  bumpSupervisorGeneration(key);
+  stopChainUntilNextUser(sessionId, topicId);
+  cancelCountdown(sessionId, topicId);
+  if (row) {
+    ctx.store.patchSupervisorChain(topicId, {
+      stoppedUntilUser: true,
+      supervisorState: "ok",
+      supervisorError: null,
+    });
+  }
+  return { changed: true, chainId: row?.chain_id ?? null };
+}
+
+function addStoppedByUserDecision(input: {
+  ctx: AppContext;
+  sessionId: string;
+  topicId: string;
+  chainId: string | null;
+}): void {
+  const { ctx, sessionId, topicId, chainId } = input;
+  if (!chainId) {
+    return;
+  }
+  ctx.store.addSupervisorDecision({
+    sessionId,
+    topicId,
+    chainId,
+    mode: "parked",
+    status: "normal",
+    observations: ["stopped by user"],
+    signals: [],
+    model: "user",
+    latencyMs: null,
+    inputTokens: null,
+    outputTokens: null,
+  });
 }
 
 function cancelCountdown(sessionId: string, topicId: string): void {
@@ -704,31 +768,16 @@ export function parkSupervisorChain(input: {
   model?: string;
 }): boolean {
   const { ctx, hub, sessionId, topicId, observation, model } = input;
-  const key = chainKey(sessionId, topicId);
-  bumpSupervisorGeneration(key);
   const topic = ctx.store.getTopic(topicId);
   if (!topic || topic.session_id !== sessionId) {
     return false;
   }
-  const chain = getOrCreateChain(sessionId, topicId);
   const row = ctx.store.getSupervisorChain(topicId);
-  if (
-    isParkSupervisorChainNoop({
-      inMemoryStopped: chain.stoppedUntilUser,
-      persistedStopped: row?.stopped_until_user === 1,
-    })
-  ) {
-    cancelCountdown(sessionId, topicId);
+  const stopResult = stopSupervisorChainState({ ctx, sessionId, topicId });
+  if (!stopResult.changed) {
     return true;
   }
-  chain.stoppedUntilUser = true;
-  cancelCountdown(sessionId, topicId);
   if (row) {
-    ctx.store.patchSupervisorChain(topicId, {
-      stoppedUntilUser: true,
-      supervisorState: "ok",
-      supervisorError: null,
-    });
     ctx.store.addSupervisorDecision({
       sessionId,
       topicId,
@@ -789,6 +838,34 @@ export function reconcilePersistedSupervisorChainsOnBoot(
       applyCompletedChainReset(ctx, row.session_id, row.topic_id, openTodoCount)
     ) {
       broadcastSupervisorChanged(ctx, hub, row.session_id, row.topic_id);
+      continue;
+    }
+    if (
+      row.stopped_until_user === 1 &&
+      openTodoCount > 0 &&
+      (row.supervisor_state === "attention" || row.supervisor_state === "error")
+    ) {
+      const stopResult = stopSupervisorChainState({
+        ctx,
+        sessionId: row.session_id,
+        topicId: row.topic_id,
+      });
+      if (stopResult.changed) {
+        ctx.store.addSupervisorDecision({
+          sessionId: row.session_id,
+          topicId: row.topic_id,
+          chainId: row.chain_id,
+          mode: "status_clear",
+          status: "normal",
+          observations: ["stopped chain alert cleared on restart"],
+          signals: [],
+          model: "system",
+          latencyMs: null,
+          inputTokens: null,
+          outputTokens: null,
+        });
+        broadcastSupervisorChanged(ctx, hub, row.session_id, row.topic_id);
+      }
       continue;
     }
     if (row.stopped_until_user === 1) {
@@ -2551,10 +2628,20 @@ async function runTurn(
   // Manual Stop means stop: the user-origin reset above must not re-arm the
   // chain, and the supervisor must not auto-continue into the next todo.
   if (active?.userStopped) {
-    stopChainUntilNextUser(sessionId, turnTopicId);
-    cancelCountdown(sessionId, turnTopicId);
-    ctx.store.patchSupervisorChain(turnTopicId, { stoppedUntilUser: true });
-    broadcastSupervisorChanged(ctx, hub, sessionId, turnTopicId);
+    const stopResult = stopSupervisorChainState({
+      ctx,
+      sessionId,
+      topicId: turnTopicId,
+    });
+    if (stopResult.changed) {
+      addStoppedByUserDecision({
+        ctx,
+        sessionId,
+        topicId: turnTopicId,
+        chainId: stopResult.chainId,
+      });
+      broadcastSupervisorChanged(ctx, hub, sessionId, turnTopicId);
+    }
     return;
   }
 
@@ -2667,10 +2754,20 @@ function handleMessageAbort(
   const runtime = ctx.runtimes.get(sessionId);
   runtime?.abortActiveTurn(lock.topicId ?? undefined);
   if (lock.topicId) {
-    stopChainUntilNextUser(sessionId, lock.topicId);
-    cancelCountdown(sessionId, lock.topicId);
-    ctx.store.patchSupervisorChain(lock.topicId, { stoppedUntilUser: true });
-    broadcastSupervisorChanged(ctx, hub, sessionId, lock.topicId);
+    const stopResult = stopSupervisorChainState({
+      ctx,
+      sessionId,
+      topicId: lock.topicId,
+    });
+    if (stopResult.changed) {
+      addStoppedByUserDecision({
+        ctx,
+        sessionId,
+        topicId: lock.topicId,
+        chainId: stopResult.chainId,
+      });
+      broadcastSupervisorChanged(ctx, hub, sessionId, lock.topicId);
+    }
   }
   // Pending approvals of the aborted turn resolve "no" (PROTOCOL §3).
   // Approvals are keyed per turn; the registry resolves via the run's finally,
@@ -2696,9 +2793,16 @@ function handleAutoContinueCancel(
     hub.send(ws, errorEnvelope("unknown topic", "autocontinue.cancel"));
     return;
   }
-  stopChainUntilNextUser(sessionId, topicId);
-  cancelCountdown(sessionId, topicId);
-  ctx.store.patchSupervisorChain(topicId, { stoppedUntilUser: true });
+  const stopResult = stopSupervisorChainState({ ctx, sessionId, topicId });
+  if (stopResult.changed) {
+    addStoppedByUserDecision({
+      ctx,
+      sessionId,
+      topicId,
+      chainId: stopResult.chainId,
+    });
+    broadcastSupervisorChanged(ctx, hub, sessionId, topicId);
+  }
   void ctx.logger.log("auto_continue", {
     session_id: sessionId,
     topic_id: topicId,
@@ -2706,7 +2810,6 @@ function handleAutoContinueCancel(
     reason: "user_cancel",
   });
   hub.broadcast({ type: "autocontinue.cancelled", sessionId, topicId });
-  broadcastSupervisorChanged(ctx, hub, sessionId, topicId);
 }
 
 // handleMessageAbort needs the registry; wired once at server startup.
