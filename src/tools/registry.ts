@@ -167,6 +167,46 @@ type ShellOutputListener = (event: {
   atMs: number;
 }) => void;
 
+export function mergeMemorySearchResults(
+  limit: number,
+  ordinary: string[],
+  conventions: string[],
+): string[] {
+  const boundedLimit = Math.max(0, Math.floor(limit));
+  if (boundedLimit === 0) {
+    return [];
+  }
+  if (ordinary.length === 0) {
+    return conventions.slice(0, boundedLimit);
+  }
+  if (conventions.length === 0) {
+    return ordinary.slice(0, boundedLimit);
+  }
+  const reservedConventions = Math.floor(boundedLimit / 2);
+  const reservedOrdinary = boundedLimit - reservedConventions;
+  const ordinaryTake = Math.min(reservedOrdinary, ordinary.length);
+  const conventionTake = Math.min(reservedConventions, conventions.length);
+  const merged: string[] = [];
+  merged.push(...ordinary.slice(0, ordinaryTake));
+  merged.push(...conventions.slice(0, conventionTake));
+  let ordinaryIndex = ordinaryTake;
+  let conventionIndex = conventionTake;
+  while (merged.length < boundedLimit) {
+    if (ordinaryIndex < ordinary.length) {
+      merged.push(ordinary[ordinaryIndex]!);
+      ordinaryIndex += 1;
+      continue;
+    }
+    if (conventionIndex < conventions.length) {
+      merged.push(conventions[conventionIndex]!);
+      conventionIndex += 1;
+      continue;
+    }
+    break;
+  }
+  return merged;
+}
+
 interface ToolDefinition {
   schema: ChatToolDefinition;
   requiresPermission: boolean;
@@ -1878,34 +1918,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
             (fact) =>
               `fact#${fact.id} score=n/a [convention/${fact.status}/${fact.scope}] applies_to=${fact.appliesTo.join(", ")} success=${fact.successCount} fail=${fact.failCount} ${fact.content}`,
           );
-        const merged: string[] = [];
-        if (ranked.length === 0) {
-          merged.push(...conventionLines.slice(0, limit));
-        } else if (conventionLines.length === 0) {
-          merged.push(...ranked.slice(0, limit));
-        } else {
-          const reserveForConventions = Math.ceil(limit / 2);
-          const reserveForOrdinary = limit - reserveForConventions;
-          const ordinaryTake = Math.min(reserveForOrdinary, ranked.length);
-          const conventionTake = Math.min(reserveForConventions, conventionLines.length);
-          merged.push(...ranked.slice(0, ordinaryTake));
-          merged.push(...conventionLines.slice(0, conventionTake));
-          let ordinaryIndex = ordinaryTake;
-          let conventionIndex = conventionTake;
-          while (merged.length < limit && (ordinaryIndex < ranked.length || conventionIndex < conventionLines.length)) {
-            if (ordinaryIndex < ranked.length) {
-              merged.push(ranked[ordinaryIndex]!);
-              ordinaryIndex += 1;
-              if (merged.length >= limit) {
-                break;
-              }
-            }
-            if (conventionIndex < conventionLines.length) {
-              merged.push(conventionLines[conventionIndex]!);
-              conventionIndex += 1;
-            }
-          }
-        }
+        const merged = mergeMemorySearchResults(limit, ranked, conventionLines);
         return merged.slice(0, limit).join("\n");
       },
     });
