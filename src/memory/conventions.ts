@@ -12,14 +12,21 @@ export interface ConventionCandidate {
   status: string;
   content: string;
   appliesTo: string[];
+  hits?: ConventionMatchHit[];
   successCount: number;
   failCount: number;
 }
 
 export interface RankedConvention extends ConventionCandidate {
   specificity: number;
-  successRatio: number;
   tokenEstimate: number;
+}
+
+export interface ConventionMatchHit {
+  pattern: string;
+  kind: "tool" | "ext" | "glob";
+  pathKey?: string;
+  toolName?: string;
 }
 
 const TOOL_PREFIX = "tool:";
@@ -45,15 +52,17 @@ function normalizePathForCompare(pathValue: string): string {
   return normalizeCase(normalizeSlashes(pathValue).replace(/\/+$/g, ""));
 }
 
-function toWorkspaceRelativePath(pathValue: string, cwd: string): string {
+export function normalizeConventionPathKey(pathValue: string, cwd: string): string {
   const absolute = normalizePathForCompare(resolve(cwd, pathValue));
   const workspace = normalizePathForCompare(resolve(cwd));
   if (absolute === workspace) {
     return "";
   }
   const rel = normalizePathForCompare(relative(workspace, absolute));
-  if (!rel || rel.startsWith("../")) {
-    return normalizePathForCompare(pathValue).replace(/^\.\/+/, "");
+  const outsideWorkspace =
+    !rel || rel === ".." || rel.startsWith("../") || /^[a-z]:\//i.test(rel);
+  if (outsideWorkspace) {
+    return absolute;
   }
   return rel;
 }
@@ -63,16 +72,27 @@ function escapeRegex(text: string): string {
 }
 
 function globToRegex(glob: string): RegExp {
+  const normalized = normalizeSlashes(glob);
   let out = "^";
-  for (let i = 0; i < glob.length; i += 1) {
-    const ch = glob[i]!;
+  for (let i = 0; i < normalized.length; i += 1) {
+    if (normalized.startsWith("/**", i) && i + 3 === normalized.length) {
+      out += "(?:/.*)?";
+      i += 2;
+      continue;
+    }
+    if (normalized.startsWith("**/", i)) {
+      out += "(?:.*/)?";
+      i += 2;
+      continue;
+    }
+    if (normalized.startsWith("**", i)) {
+      out += ".*";
+      i += 1;
+      continue;
+    }
+    const ch = normalized[i]!;
     if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        out += ".*";
-        i += 1;
-      } else {
-        out += "[^/]*";
-      }
+      out += "[^/]*";
       continue;
     }
     if (ch === "?") {
@@ -103,11 +123,19 @@ export function isValidAppliesToPattern(pattern: string): boolean {
 }
 
 export function matchesAppliesTo(patterns: string[], input: ConventionMatchInput): boolean {
+  return matchAppliesTo(patterns, input).hits.length > 0;
+}
+
+export function matchAppliesTo(
+  patterns: string[],
+  input: ConventionMatchInput,
+): { hits: ConventionMatchHit[] } {
   if (patterns.length === 0) {
-    return false;
+    return { hits: [] };
   }
   const normalizedTool = normalizeCase(input.toolName.trim());
-  const relPaths = input.paths.map((pathValue) => toWorkspaceRelativePath(pathValue, input.cwd));
+  const pathKeys = [...new Set(input.paths.map((pathValue) => normalizeConventionPathKey(pathValue, input.cwd)))];
+  const hits: ConventionMatchHit[] = [];
   for (const rawPattern of patterns) {
     const pattern = rawPattern.trim();
     if (!pattern) {
@@ -115,43 +143,86 @@ export function matchesAppliesTo(patterns: string[], input: ConventionMatchInput
     }
     if (pattern.startsWith(TOOL_PREFIX)) {
       if (normalizeCase(pattern.slice(TOOL_PREFIX.length)) === normalizedTool) {
-        return true;
+        hits.push({
+          pattern,
+          kind: "tool",
+          toolName: input.toolName,
+        });
       }
       continue;
     }
     if (pattern.startsWith(EXT_PREFIX)) {
       const ext = normalizeCase(pattern.slice(EXT_PREFIX.length));
-      if (
-        relPaths.some((pathValue) => {
-          const normalized = normalizeCase(pathValue);
-          return normalized.endsWith(ext);
-        })
-      ) {
-        return true;
+      for (const pathKey of pathKeys) {
+        const normalized = normalizeCase(pathKey);
+        if (normalized.endsWith(ext)) {
+          hits.push({
+            pattern,
+            kind: "ext",
+            pathKey,
+          });
+        }
       }
       continue;
     }
-    const matcher = globToRegex(normalizeSlashes(pattern));
-    if (relPaths.some((pathValue) => matcher.test(normalizeSlashes(pathValue)))) {
-      return true;
+    const matcher = globToRegex(pattern);
+    for (const pathKey of pathKeys) {
+      if (matcher.test(pathKey)) {
+        hits.push({
+          pattern,
+          kind: "glob",
+          pathKey,
+        });
+      }
     }
   }
-  return false;
+  return { hits };
 }
 
-export function overlapsAppliesTo(left: string[], right: string[]): boolean {
-  const leftSet = new Set(left.map((item) => normalizeCase(item.trim())));
-  for (const item of right) {
-    if (leftSet.has(normalizeCase(item.trim()))) {
-      return true;
+function normalizeAppliesToPattern(pattern: string): string | null {
+  const trimmed = pattern.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith(TOOL_PREFIX) || lower.startsWith(EXT_PREFIX)) {
+    return lower;
+  }
+  const normalized = normalizeSlashes(trimmed);
+  return isWindows() ? normalized.toLowerCase() : normalized;
+}
+
+export function sameAppliesToSet(left: string[], right: string[]): boolean {
+  const leftSet = new Set(
+    left.map((item) => normalizeAppliesToPattern(item)).filter((item): item is string => Boolean(item)),
+  );
+  const rightSet = new Set(
+    right.map((item) => normalizeAppliesToPattern(item)).filter((item): item is string => Boolean(item)),
+  );
+  if (leftSet.size !== rightSet.size) {
+    return false;
+  }
+  for (const value of leftSet) {
+    if (!rightSet.has(value)) {
+      return false;
     }
   }
-  return false;
+  return true;
 }
 
 function patternSpecificity(pattern: string): number {
   if (pattern.startsWith(TOOL_PREFIX)) {
     return 1;
+  }
+
+  function hitSpecificity(hit: ConventionMatchHit): number {
+    if (hit.kind === "tool") {
+      return 1;
+    }
+    if (hit.kind === "ext") {
+      return 2;
+    }
+    return 3;
   }
   if (pattern.startsWith(EXT_PREFIX)) {
     return 2;
@@ -175,30 +246,24 @@ export function rankAndSelectConventions(
   const ranked = input.candidates
     .filter((item) => !seen.has(item.id))
     .map((item) => {
-      const total = item.successCount + item.failCount;
-      const ratio = total > 0 ? item.successCount / total : 0;
-      const specificity = item.appliesTo.reduce(
-        (max, pattern) => Math.max(max, patternSpecificity(pattern)),
-        1,
+      const specificity = (item.hits ?? []).reduce(
+        (max, hit) => Math.max(max, hitSpecificity(hit)),
+        item.appliesTo.reduce((max, pattern) => Math.max(max, patternSpecificity(pattern)), 1),
       );
       return {
         ...item,
-        successRatio: ratio,
         specificity,
         tokenEstimate: estimateLineTokens(item.content),
       };
     })
     .sort((a, b) => {
-      const scopeDiff = (b.scope === "project" ? 1 : 0) - (a.scope === "project" ? 1 : 0);
-      if (scopeDiff !== 0) {
-        return scopeDiff;
-      }
       const statusDiff = (b.status === "confirmed" ? 1 : 0) - (a.status === "confirmed" ? 1 : 0);
       if (statusDiff !== 0) {
         return statusDiff;
       }
-      if (b.successRatio !== a.successRatio) {
-        return b.successRatio - a.successRatio;
+      const scopeDiff = (b.scope === "project" ? 1 : 0) - (a.scope === "project" ? 1 : 0);
+      if (scopeDiff !== 0) {
+        return scopeDiff;
       }
       if (b.specificity !== a.specificity) {
         return b.specificity - a.specificity;
@@ -209,12 +274,20 @@ export function rankAndSelectConventions(
   const selected: RankedConvention[] = [];
   let usedTokens = 0;
   const budget = Math.max(0, Math.min(input.perInjectionTokenBudget, input.perRunRemainingTokenBudget));
+  const candidateBudget = Math.min(500, budget);
+  let usedCandidateTokens = 0;
   for (const item of ranked) {
     if (usedTokens + item.tokenEstimate > budget) {
       continue;
     }
+    if (item.status !== "confirmed" && usedCandidateTokens + item.tokenEstimate > candidateBudget) {
+      continue;
+    }
     selected.push(item);
     usedTokens += item.tokenEstimate;
+    if (item.status !== "confirmed") {
+      usedCandidateTokens += item.tokenEstimate;
+    }
   }
   return { selected, usedTokens };
 }
