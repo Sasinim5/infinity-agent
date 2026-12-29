@@ -10,9 +10,12 @@ import {
 } from "../src/server/supervisorPlan";
 import { computeChainUiStatus, summarizePatrolWorkspaces } from "../src/server/sessionSummaries";
 import {
+  applyCompletedChainReset,
+  buildSupervisorPrompt,
   createSupervisorSemaphore,
   isParkSupervisorChainNoop,
   isSupervisorResultCurrent,
+  runSupervisorLocalPhaseForTest,
   shouldStartSupervisorCheck,
   supervisorStaleReason,
 } from "../src/server/ws";
@@ -981,5 +984,218 @@ describe("supervisor watchdog helpers", () => {
     expect(isParkSupervisorChainNoop({ inMemoryStopped: true, persistedStopped: true })).toBe(true);
     expect(isParkSupervisorChainNoop({ inMemoryStopped: true, persistedStopped: false })).toBe(false);
     expect(isParkSupervisorChainNoop({ inMemoryStopped: false, persistedStopped: true })).toBe(false);
+  });
+});
+
+function createLocalPhaseHarness(input?: {
+  supervisorState?: "ok" | "attention" | "error";
+  chainAbandonMinutes?: number;
+  taskCallIds?: string[];
+}) {
+  const session = { id: "s1" } as unknown as { id: string };
+  const topic = { id: "t1", session_id: "s1", content: "- [ ] keep running" } as unknown as {
+    id: string;
+    session_id: string;
+    content: string;
+  };
+  const chainRow = {
+    chain_id: "c1",
+    stopped_until_user: 0,
+    supervisor_state: input?.supervisorState ?? "ok",
+    goal_text: "goal",
+  };
+  const decisionModes: string[] = [];
+  const terminationOrder: string[] = [];
+  const notices: string[] = [];
+  const taskCalls = (input?.taskCallIds ?? []).map((id) => ({ id }));
+  const store = {
+    getSupervisorChain: () => chainRow,
+    getTopic: () => topic,
+    patchSupervisorChain: (_topicId: string, patch: { stoppedUntilUser?: boolean; supervisorState?: string }) => {
+      if (typeof patch.stoppedUntilUser === "boolean") {
+        chainRow.stopped_until_user = patch.stoppedUntilUser ? 1 : 0;
+      }
+      if (patch.supervisorState) {
+        chainRow.supervisor_state = patch.supervisorState;
+      }
+    },
+    addSupervisorDecision: (decision: { mode: string }) => {
+      decisionModes.push(decision.mode);
+    },
+    listSupervisorDecisions: () => [],
+    addMessage: (msg: { content: string }) => {
+      notices.push(msg.content);
+    },
+  };
+  const ctx = {
+    store,
+    config: {
+      watchdog: { chainAbandonMinutes: input?.chainAbandonMinutes ?? 2 },
+    },
+    taskService: {
+      listPatrolCalls: () => taskCalls,
+      terminatePatrolCall: (id: string) => {
+        terminationOrder.push(id);
+      },
+    },
+    runtimes: new Map<string, { abortModelRequest: (_topicId: string) => void }>(),
+  } as unknown as Parameters<typeof runSupervisorLocalPhaseForTest>[0]["ctx"];
+  const hub = {
+    broadcast: () => {},
+  } as unknown as Parameters<typeof runSupervisorLocalPhaseForTest>[0]["hub"];
+  const approvals = {
+    list: () => [],
+  } as unknown as Parameters<typeof runSupervisorLocalPhaseForTest>[0]["approvals"];
+  return { ctx, hub, approvals, session, topic, chainRow, decisionModes, terminationOrder, notices };
+}
+
+describe("watchdog entry regressions", () => {
+  test("generation mismatch does not mark new turn-end check as occupied", () => {
+    const checkRunning = !shouldStartSupervisorCheck({
+      runningCheckId: "check:old",
+      runningGeneration: 2,
+      currentGeneration: 3,
+    });
+    expect(checkRunning).toBe(false);
+  });
+
+  test("one hard-timeout call terminates once, emits one notice, and skips model path", () => {
+    const callId = "task:1:tool:hung";
+    const harness = createLocalPhaseHarness({ taskCallIds: [callId] });
+    const nowMs = 1_000_000;
+    const runningCall = {
+      id: callId,
+      kind: "tool" as const,
+      elapsedSeconds: 20,
+      secondsSinceOutput: 20,
+      hasOutputStream: true,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: 10,
+      nextPatrolAt: null,
+    };
+    const result = runSupervisorLocalPhaseForTest({
+      ctx: harness.ctx,
+      hub: harness.hub,
+      approvals: harness.approvals,
+      session: harness.session as any,
+      topic: harness.topic as any,
+      key: "s1:t1",
+      chain: { startedAt: nowMs - 5_000, continuationTurns: 0, stoppedUntilUser: false },
+      snapshot: baseSnapshot({ nowMs, runningCalls: [runningCall], openTodoCount: 1 }),
+      cfg,
+      runningCalls: [runningCall],
+      openTodoCount: 1,
+      lastActivityMs: nowMs - 5_000,
+      trigger: "patrol",
+    });
+    expect(result.handledCallIds.has(callId)).toBe(true);
+    expect(result.prePlan.shouldCallModel).toBe(false);
+    expect(harness.terminationOrder).toEqual([callId]);
+    expect(harness.notices.length).toBe(1);
+  });
+
+  test("hard-timeout and budget cap in same tick terminate before parking", () => {
+    const callId = "task:1:tool:hung";
+    const harness = createLocalPhaseHarness({ taskCallIds: [callId] });
+    const nowMs = 1_000_000;
+    const runningCall = {
+      id: callId,
+      kind: "tool" as const,
+      elapsedSeconds: 20,
+      secondsSinceOutput: 20,
+      hasOutputStream: true,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: 10,
+      nextPatrolAt: null,
+    };
+    const localCfg: SupervisorPlanConfig = {
+      ...cfg,
+      autoContinueMaxMinutes: 1,
+    };
+    const result = runSupervisorLocalPhaseForTest({
+      ctx: harness.ctx,
+      hub: harness.hub,
+      approvals: harness.approvals,
+      session: harness.session as any,
+      topic: harness.topic as any,
+      key: "s1:t1",
+      chain: { startedAt: nowMs - 2 * 60_000, continuationTurns: 0, stoppedUntilUser: false },
+      snapshot: baseSnapshot({
+        nowMs,
+        runningCalls: [runningCall],
+        openTodoCount: 1,
+        chainStartedAtMs: nowMs - 2 * 60_000,
+      }),
+      cfg: localCfg,
+      runningCalls: [runningCall],
+      openTodoCount: 1,
+      lastActivityMs: nowMs - 5_000,
+      trigger: "patrol",
+    });
+    expect(result.stopped).toBe(true);
+    expect(harness.terminationOrder).toEqual([callId]);
+    expect(harness.decisionModes[harness.decisionModes.length - 1]).toBe("parked");
+  });
+
+  test("completed attention chain clears once and does not rewrite on next scan", () => {
+    const harness = createLocalPhaseHarness({ supervisorState: "attention" });
+    const changedOnce = applyCompletedChainReset(harness.ctx, "s1", "t1", 0);
+    const changedTwice = applyCompletedChainReset(harness.ctx, "s1", "t1", 0);
+    expect(changedOnce).toBe(true);
+    expect(changedTwice).toBe(false);
+    expect(harness.decisionModes.filter((mode) => mode === "status_clear").length).toBe(1);
+  });
+
+  test("abandon park is independent from chainIdleSeconds threshold", () => {
+    const harness = createLocalPhaseHarness({ chainAbandonMinutes: 2 });
+    const nowMs = 1_000_000;
+    const localCfg: SupervisorPlanConfig = { ...cfg, chainIdleSeconds: 600 };
+    const result = runSupervisorLocalPhaseForTest({
+      ctx: harness.ctx,
+      hub: harness.hub,
+      approvals: harness.approvals,
+      session: harness.session as any,
+      topic: harness.topic as any,
+      key: "s1:t1",
+      chain: { startedAt: nowMs - 10_000, continuationTurns: 0, stoppedUntilUser: false },
+      snapshot: baseSnapshot({ nowMs, chainIdleSeconds: 120, openTodoCount: 1 }),
+      cfg: localCfg,
+      runningCalls: [],
+      openTodoCount: 1,
+      lastActivityMs: nowMs - 120_000,
+      trigger: "patrol",
+    });
+    expect(result.stopped).toBe(true);
+    expect(harness.decisionModes[harness.decisionModes.length - 1]).toBe("parked");
+  });
+
+  test("supervisor prompt uses real newlines", () => {
+    const prompt = buildSupervisorPrompt({
+      trigger: "patrol",
+      turnRunning: false,
+      openTodoCount: 2,
+      goalText: "goal",
+      runningCalls: [
+        {
+          id: "tool:1",
+          kind: "tool",
+          elapsedSeconds: 8,
+          secondsSinceOutput: 4,
+          hasOutputStream: true,
+          outputTailLines: ["line1", "line2"],
+          cpuBusy: false,
+          ownTimeoutSeconds: 30,
+          nextPatrolAt: null,
+        },
+      ],
+      taskAnomalySignals: ["task a", "task b"],
+      repeatedFailureSignals: ["fail a", "fail b"],
+    });
+    expect(prompt).toContain("outputTail:\nline1\nline2");
+    expect(prompt).toContain("TaskSignals:\ntask a\ntask b");
+    expect(prompt).toContain("FailureSignals:\nfail a\nfail b");
+    expect(prompt.includes("\\n")).toBe(false);
   });
 });

@@ -1370,7 +1370,7 @@ function terminateSupervisorCallIfCurrent(input: {
   return false;
 }
 
-function applyCompletedChainReset(
+export function applyCompletedChainReset(
   ctx: AppContext,
   sessionId: string,
   topicId: string,
@@ -1492,6 +1492,60 @@ function runSupervisorLocalPhase(input: {
   }
 
   return { prePlan, handledCallIds, stopped: false };
+}
+
+export function buildSupervisorPrompt(input: {
+  trigger: "turn_end" | "watchdog_idle" | "patrol";
+  turnRunning: boolean;
+  openTodoCount: number;
+  goalText: string;
+  runningCalls: RunningCallSnapshot[];
+  taskAnomalySignals: string[];
+  repeatedFailureSignals: string[];
+}): string {
+  const callsSummary = input.runningCalls
+    .map((call) => {
+      const outputTail = (call.outputTailLines ?? []).slice(-20).join("\n");
+      const cpuText =
+        call.cpuBusy === null
+          ? "unknown"
+          : call.cpuBusy
+            ? `busy (deltaMs=${Math.round(call.cpuDeltaMs ?? 0)})`
+            : `idle (deltaMs=${Math.round(call.cpuDeltaMs ?? 0)})`;
+      return [
+        `- id=${call.id}`,
+        `  kind=${call.kind}`,
+        `  tool=${call.toolName ?? "(n/a)"}`,
+        `  args=${call.argsSummary ?? "(n/a)"}`,
+        `  elapsedSeconds=${call.elapsedSeconds}`,
+        `  ownTimeoutSeconds=${call.ownTimeoutSeconds ?? "(none)"}`,
+        `  secondsSinceOutput=${call.secondsSinceOutput ?? call.elapsedSeconds} (${call.secondsSinceOutput == null ? "no output since start" : "since last output"})`,
+        `  cpu=${cpuText}`,
+        `  outputTail:\n${outputTail || "(empty)"}`,
+      ].join("\n");
+    })
+    .join("\n");
+
+  return [
+    "You are a health supervisor. Output JSON only:",
+    '{"observations_for_main":["..."],"calls":[{"id":"...","decision":"wait|terminate","reason":"..."}],"next_check_seconds":null|N}',
+    "Focus only on health signals and stuck risk. Do not review quality/design.",
+    "Facts only. No advice. No quality critique. Keep observations concise.",
+    "Exception rule: do not operate sub-tasks directly, except you MAY terminate a clearly hung in-flight call (main or task call) based on evidence.",
+    `Trigger=${input.trigger}`,
+    `TurnRunning=${input.turnRunning}`,
+    `OpenTodos=${input.openTodoCount}`,
+    `Goal=${input.goalText}`,
+    `RunningCalls:\n${callsSummary || "(none)"}`,
+    `TaskSignals:\n${input.taskAnomalySignals.join("\n") || "(none)"}`,
+    `FailureSignals:\n${input.repeatedFailureSignals.join("\n") || "(none)"}`,
+  ].join("\n\n");
+}
+
+export function runSupervisorLocalPhaseForTest(
+  input: Parameters<typeof runSupervisorLocalPhase>[0],
+): ReturnType<typeof runSupervisorLocalPhase> {
+  return runSupervisorLocalPhase(input);
 }
 
 async function runSupervisorHealthCheck(input: {
@@ -1726,42 +1780,15 @@ async function runSupervisorHealthCheck(input: {
     }
 
     const open = openTodosNow;
-    const callsSummary = runningCalls
-      .map((call) => {
-        const outputTail = (call.outputTailLines ?? []).slice(-20).join("\n");
-        const cpuText =
-          call.cpuBusy === null
-            ? "unknown"
-            : call.cpuBusy
-              ? `busy (deltaMs=${Math.round(call.cpuDeltaMs ?? 0)})`
-              : `idle (deltaMs=${Math.round(call.cpuDeltaMs ?? 0)})`;
-        return [
-          `- id=${call.id}`,
-          `  kind=${call.kind}`,
-          `  tool=${call.toolName ?? "(n/a)"}`,
-          `  args=${call.argsSummary ?? "(n/a)"}`,
-          `  elapsedSeconds=${call.elapsedSeconds}`,
-          `  ownTimeoutSeconds=${call.ownTimeoutSeconds ?? "(none)"}`,
-          `  secondsSinceOutput=${call.secondsSinceOutput ?? call.elapsedSeconds} (${call.secondsSinceOutput == null ? "no output since start" : "since last output"})`,
-          `  cpu=${cpuText}`,
-          `  outputTail:\n${outputTail || "(empty)"}`,
-        ].join("\n");
-      })
-      .join("\n");
-    const prompt = [
-      "You are a health supervisor. Output JSON only:",
-      '{"observations_for_main":["..."],"calls":[{"id":"...","decision":"wait|terminate","reason":"..."}],"next_check_seconds":null|N}',
-      "Focus only on health signals and stuck risk. Do not review quality/design.",
-      "Facts only. No advice. No quality critique. Keep observations concise.",
-      "Exception rule: do not operate sub-tasks directly, except you MAY terminate a clearly hung in-flight call (main or task call) based on evidence.",
-      `Trigger=${trigger}`,
-      `TurnRunning=${turnRunning}`,
-      `OpenTodos=${open.length}`,
-      `Goal=${ctx.store.getSupervisorChain(topic.id)?.goal_text ?? ""}`,
-      `RunningCalls:\n${callsSummary || "(none)"}`,
-      `TaskSignals:\n${input.taskAnomalySignals.join("\n") || "(none)"}`,
-      `FailureSignals:\n${input.repeatedFailureSignals.join("\n") || "(none)"}`,
-    ].join("\n\n");
+    const prompt = buildSupervisorPrompt({
+      trigger,
+      turnRunning,
+      openTodoCount: open.length,
+      goalText: ctx.store.getSupervisorChain(topic.id)?.goal_text ?? "",
+      runningCalls,
+      taskAnomalySignals: input.taskAnomalySignals,
+      repeatedFailureSignals: input.repeatedFailureSignals,
+    });
 
     try {
       if (!fallback) {
