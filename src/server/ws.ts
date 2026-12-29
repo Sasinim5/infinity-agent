@@ -329,6 +329,21 @@ const supervisorGeneration = new Map<string, number>();
 const supervisorLastCheckAt = new Map<string, number>();
 const supervisorNextCheckAt = new Map<string, number>();
 const supervisorLongCalls = new Map<string, Map<string, RunningCallSnapshot>>();
+
+export function setSupervisorLongCallsForTest(
+  key: string,
+  calls: RunningCallSnapshot[],
+): void {
+  if (calls.length === 0) {
+    supervisorLongCalls.delete(key);
+    return;
+  }
+  const rows = new Map<string, RunningCallSnapshot>();
+  for (const call of calls) {
+    rows.set(call.id, { ...call });
+  }
+  supervisorLongCalls.set(key, rows);
+}
 const chainLastActivityAt = new Map<string, number>();
 const supervisorCpuSamples = new Map<string, { sampledAtMs: number; totalCpuMs: number }>();
 const pendingProgressSummaries = new Map<string, string>();
@@ -2681,16 +2696,26 @@ export function bindApprovals(approvals: ApprovalRegistry): void {
 }
 
 let supervisorWatchdogTimer: ReturnType<typeof setInterval> | null = null;
-export function startSupervisorWatchdog(
+export async function runSupervisorWatchdogScan(
   ctx: AppContext,
   hub: Hub,
   approvals: ApprovalRegistry,
-): void {
-  if (supervisorWatchdogTimer) {
-    return;
-  }
-  supervisorWatchdogTimer = setInterval(() => {
-    const candidateKeys = new Set<string>();
+  deps?: {
+    nowMs?: () => number;
+    runHealthCheck?: (input: Parameters<typeof runSupervisorHealthCheck>[0]) => Promise<void>;
+    candidateKeys?: Iterable<string>;
+    chainByKey?: (key: string) => AutoContinueChainState | null;
+    hasQueuedUserMessage?: (sessionId: string) => boolean;
+    hasPendingApproval?: (sessionId: string) => boolean;
+    hasRunningOrQueuedTask?: (sessionId: string, topicId: string) => boolean;
+  },
+): Promise<void> {
+  const candidateKeys = new Set<string>();
+  if (deps?.candidateKeys) {
+    for (const key of deps.candidateKeys) {
+      candidateKeys.add(key);
+    }
+  } else {
     for (const key of autoContinueChains.keys()) {
       candidateKeys.add(key);
     }
@@ -2713,45 +2738,55 @@ export function startSupervisorWatchdog(
         candidateKeys.add(chainKey(row.session_id, row.parent_topic_id));
       }
     }
+  }
 
-    for (const key of candidateKeys) {
-      let phase = "resolve";
-      try {
-        const [sessionId, topicId] = key.split(":");
-        if (!sessionId || !topicId) {
-          continue;
-        }
-        const session = ctx.store.getSession(sessionId);
-        const topic = ctx.store.getTopic(topicId);
-        if (!session || !topic) {
-          continue;
-        }
-        const chain = autoContinueChains.get(key) ?? null;
-        const openTodoCount = currentOpenTodos(topic).length;
-        const chainActive = !!chain && !chain.stoppedUntilUser;
-        const turnRunning = isTopicTurnRunning(session.id, topic.id);
-        const hasQueuedUserMessage = hasQueuedUserSend(session.id);
-        const hasPendingApproval = hasPendingApprovalForSession(approvals, session.id);
-        const hasRunningOrQueuedTask = hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id);
-        const lastTaskActivityMs = getTaskLastActivityMs(ctx, session.id, topic.id);
-        const lastActivityMs = Math.max(
-          chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
-          lastTaskActivityMs ?? 0,
-        );
-        const nowMs = Date.now();
-        const chainIdleSeconds = Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000));
-        const idleProgressAllowed =
-          chainActive &&
-          !turnRunning &&
-          !hasQueuedUserMessage &&
-          !hasPendingApproval &&
-          !hasRunningOrQueuedTask &&
-          openTodoCount > 0 &&
-          chainIdleSeconds >= ctx.config.watchdog.chainIdleSeconds;
-        const trigger: "watchdog_idle" | "patrol" =
-          idleProgressAllowed ? "watchdog_idle" : "patrol";
-        phase = "model";
-        void runSupervisorHealthCheck({
+  const runHealthCheck = deps?.runHealthCheck ?? runSupervisorHealthCheck;
+  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
+  const checks: Array<Promise<void>> = [];
+  for (const key of candidateKeys) {
+    let phase = "resolve";
+    try {
+      const [sessionId, topicId] = key.split(":");
+      if (!sessionId || !topicId) {
+        continue;
+      }
+      const session = ctx.store.getSession(sessionId);
+      const topic = ctx.store.getTopic(topicId);
+      if (!session || !topic) {
+        continue;
+      }
+      const chain = deps?.chainByKey ? deps.chainByKey(key) : autoContinueChains.get(key) ?? null;
+      const openTodoCount = currentOpenTodos(topic).length;
+      const chainActive = !!chain && !chain.stoppedUntilUser;
+      const turnRunning = isTopicTurnRunning(session.id, topic.id);
+      const hasQueuedUserMessage = deps?.hasQueuedUserMessage
+        ? deps.hasQueuedUserMessage(session.id)
+        : hasQueuedUserSend(session.id);
+      const hasPendingApproval = deps?.hasPendingApproval
+        ? deps.hasPendingApproval(session.id)
+        : hasPendingApprovalForSession(approvals, session.id);
+      const hasRunningOrQueuedTask = deps?.hasRunningOrQueuedTask
+        ? deps.hasRunningOrQueuedTask(session.id, topic.id)
+        : hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id);
+      const lastTaskActivityMs = getTaskLastActivityMs(ctx, session.id, topic.id);
+      const lastActivityMs = Math.max(
+        chainLastActivityAt.get(key) ?? chain?.startedAt ?? 0,
+        lastTaskActivityMs ?? 0,
+      );
+      const chainIdleSeconds = Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000));
+      const idleProgressAllowed =
+        chainActive &&
+        !turnRunning &&
+        !hasQueuedUserMessage &&
+        !hasPendingApproval &&
+        !hasRunningOrQueuedTask &&
+        openTodoCount > 0 &&
+        chainIdleSeconds >= ctx.config.watchdog.chainIdleSeconds;
+      const trigger: "watchdog_idle" | "patrol" =
+        idleProgressAllowed ? "watchdog_idle" : "patrol";
+      phase = "model";
+      checks.push(
+        runHealthCheck({
           ctx,
           hub,
           approvals,
@@ -2770,20 +2805,34 @@ export function startSupervisorWatchdog(
             phase: "model",
             message: error instanceof Error ? error.message : String(error),
           });
-        });
-      } catch (error) {
-        const [sessionId, topicId] = key.split(":");
-        if (!sessionId || !topicId) {
-          continue;
-        }
-        void ctx.logger.log("supervisor_check_error", {
-          session_id: sessionId,
-          topic_id: topicId,
-          phase,
-          message: error instanceof Error ? error.message : String(error),
-        });
+        }),
+      );
+    } catch (error) {
+      const [sessionId, topicId] = key.split(":");
+      if (!sessionId || !topicId) {
+        continue;
       }
+      void ctx.logger.log("supervisor_check_error", {
+        session_id: sessionId,
+        topic_id: topicId,
+        phase,
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
+  }
+  await Promise.all(checks);
+}
+
+export function startSupervisorWatchdog(
+  ctx: AppContext,
+  hub: Hub,
+  approvals: ApprovalRegistry,
+): void {
+  if (supervisorWatchdogTimer) {
+    return;
+  }
+  supervisorWatchdogTimer = setInterval(() => {
+    void runSupervisorWatchdogScan(ctx, hub, approvals);
   }, 60_000);
 }
 
