@@ -173,19 +173,41 @@ function computeTopicChainStatus(input: {
   });
 }
 
-function latestSupervisorOneLine(ctx: AppContext, topicId: string): string | null {
-  const row = ctx.store.listSupervisorDecisions(topicId, 1)[0];
-  if (!row) {
-    return null;
-  }
+function decisionFirstObservation(observationsJson: string): string | null {
   try {
-    const observations = JSON.parse(row.observations_json) as string[];
+    const observations = JSON.parse(observationsJson) as string[];
     const first = observations.find((item) => typeof item === "string" && item.trim());
     if (first) {
       return first.slice(0, 180);
     }
   } catch {
     // ignore
+  }
+  return null;
+}
+
+function latestSupervisorOneLine(
+  ctx: AppContext,
+  topicId: string,
+  status: ChainUiStatus | null = null,
+): string | null {
+  const rows = ctx.store.listSupervisorDecisions(topicId, status === "parked" ? 50 : 1);
+  if (status === "parked") {
+    for (const row of rows) {
+      if (row.mode !== "parked") {
+        continue;
+      }
+      const observed = decisionFirstObservation(row.observations_json);
+      if (observed) {
+        return observed;
+      }
+    }
+  }
+  for (const row of rows) {
+    const observed = decisionFirstObservation(row.observations_json);
+    if (observed) {
+      return observed;
+    }
   }
   return null;
 }
@@ -303,7 +325,7 @@ export async function handleRest(
               topicId: topic.id,
               topicTitle: topic.title,
               status,
-              latestObservation: latestSupervisorOneLine(ctx, topic.id),
+              latestObservation: latestSupervisorOneLine(ctx, topic.id, status),
             };
           })
           .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -412,19 +434,22 @@ export async function handleRest(
         ).map((row) => row.topic_id),
       );
       return json(
-        ctx.store.listTopics(sessionId).map((topic) => ({
-          chainStatus: computeTopicChainStatus({
+        ctx.store.listTopics(sessionId).map((topic) => {
+          const chainStatus = computeTopicChainStatus({
             ctx,
             topicId: topic.id,
             runningTurn: runningTurnTopics.has(`${sessionId}:${topic.id}`),
-          }),
-          supervisorNote: latestSupervisorOneLine(ctx, topic.id),
-          id: topic.id,
-          title: topic.title,
-          messageCount: topic.message_count,
-          updatedAt: topic.last_active_at,
-          isTaskTopic: taskTopicIds.has(topic.id),
-        })),
+          });
+          return {
+            chainStatus,
+            supervisorNote: latestSupervisorOneLine(ctx, topic.id, chainStatus),
+            id: topic.id,
+            title: topic.title,
+            messageCount: topic.message_count,
+            updatedAt: topic.last_active_at,
+            isTaskTopic: taskTopicIds.has(topic.id),
+          };
+        }),
       );
     }
     if (topicsOfSession && method === "POST") {
@@ -799,6 +824,11 @@ export async function handleRest(
           revisionCount: task.revision_count,
           updatedAt: task.updated_at,
         }));
+      const chainStatus = computeTopicChainStatus({
+        ctx,
+        topicId,
+        runningTurn: runningTurnTopics.has(`${topic.session_id}:${topicId}`),
+      });
       return json({
         chain: chain
           ? {
@@ -817,12 +847,8 @@ export async function handleRest(
               continuationTurns: chain.continuation_turns,
               supervisorState: chain.supervisor_state,
               supervisorError: chain.supervisor_error,
-              chainStatus: computeTopicChainStatus({
-                ctx,
-                topicId,
-                runningTurn: runningTurnTopics.has(`${topic.session_id}:${topicId}`),
-              }),
-              latestObservation: latestSupervisorOneLine(ctx, topicId),
+              chainStatus,
+              latestObservation: latestSupervisorOneLine(ctx, topicId, chainStatus),
             }
           : null,
         progress: {

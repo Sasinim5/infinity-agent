@@ -2618,7 +2618,9 @@ function renderSupervisorChipDropdown(workspaces) {
           <span class="patrol-row-title">${esc(tp.topicTitle || tp.topicId)}</span>
           <span class="patrol-row-sub">${esc(tp.latestObservation || t('patrol.dropdown.noNote'))}</span>
         </span>
-        <button class="mini-btn" data-park-topic-id="${esc(tp.topicId)}" onclick="event.stopPropagation(); parkTopicPatrol('${esc(tp.topicId)}')">${t('patrol.stop')}</button>
+        ${tp.status === 'parked'
+          ? ''
+          : `<button class="mini-btn" data-park-topic-id="${esc(tp.topicId)}" onclick="event.stopPropagation(); parkTopicPatrol('${esc(tp.topicId)}')">${t('patrol.stop')}</button>`}
       </div>
     `).join('')}
   `).join('');
@@ -2685,13 +2687,10 @@ function renderTopicPatrolBar(data) {
     ? patrolDecisions.map((d) => (d.observations || []).join(' | ') || d.mode).join(' · ')
     : t('patrol.topic.noPatrol');
   $('topicPatrolObservation').textContent = chain.latestObservation || t('patrol.dropdown.noNote');
-  if (status === 'parked') {
-    $('topicPatrolObservation').textContent = t('patrol.topic.parked');
-  }
   const amendments = Array.isArray(chain.amendments) ? chain.amendments : [];
   $('topicPatrolGoal').textContent = `${t('supervisor.goal')}: ${chain.goal || ''}${amendments.length ? ` · ${amendments.join(' / ')}` : ''}`;
   const log = (data.decisions || []).slice(0, 3).map((d) => `${timeOf(d.createdAt || '')} ${d.mode} ${d.status}`).join(' · ');
-  const stopAction = (status === 'advancing' || status === 'attention')
+  const stopAction = (status !== 'parked' && (status === 'running' || status === 'advancing' || status === 'attention'))
     ? ` · <button class="mini-btn" onclick="parkTopicPatrol('${esc(curTopicId() || '')}')">${t('patrol.stop')}</button>`
     : '';
   $('topicPatrolLog').innerHTML = `${esc(log || t('supervisor.logEmpty'))}${stopAction}`;

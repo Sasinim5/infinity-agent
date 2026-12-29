@@ -393,6 +393,13 @@ export function isSupervisorResultCurrent(input: {
   );
 }
 
+export function isParkSupervisorChainNoop(input: {
+  inMemoryStopped: boolean;
+  persistedStopped: boolean;
+}): boolean {
+  return input.inMemoryStopped && input.persistedStopped;
+}
+
 function markChainActivity(sessionId: string, topicId: string, atMs = Date.now()): void {
   chainLastActivityAt.set(chainKey(sessionId, topicId), atMs);
 }
@@ -503,19 +510,41 @@ function computeWsTopicChainStatus(
   });
 }
 
-function latestSupervisorObservation(ctx: AppContext, topicId: string): string | null {
-  const row = ctx.store.listSupervisorDecisions(topicId, 1)[0];
-  if (!row) {
-    return null;
-  }
+function decisionFirstObservation(observationsJson: string): string | null {
   try {
-    const observations = JSON.parse(row.observations_json) as string[];
+    const observations = JSON.parse(observationsJson) as string[];
     const first = observations.find((item) => typeof item === "string" && item.trim());
     if (first) {
       return first.slice(0, 180);
     }
   } catch {
     // ignore
+  }
+  return null;
+}
+
+function latestSupervisorObservation(
+  ctx: AppContext,
+  topicId: string,
+  status: ChainUiStatus | null = null,
+): string | null {
+  const rows = ctx.store.listSupervisorDecisions(topicId, status === "parked" ? 50 : 1);
+  if (status === "parked") {
+    for (const row of rows) {
+      if (row.mode !== "parked") {
+        continue;
+      }
+      const observed = decisionFirstObservation(row.observations_json);
+      if (observed) {
+        return observed;
+      }
+    }
+  }
+  for (const row of rows) {
+    const observed = decisionFirstObservation(row.observations_json);
+    if (observed) {
+      return observed;
+    }
   }
   return null;
 }
@@ -541,12 +570,13 @@ function broadcastSupervisorChanged(
   sessionId: string,
   topicId: string,
 ): void {
+  const status = computeWsTopicChainStatus(ctx, sessionId, topicId);
   hub.broadcast({
     type: "supervisor.changed",
     sessionId,
     topicId,
-    status: computeWsTopicChainStatus(ctx, sessionId, topicId),
-    latestObservation: latestSupervisorObservation(ctx, topicId),
+    status,
+    latestObservation: latestSupervisorObservation(ctx, topicId, status),
   });
 }
 
@@ -566,9 +596,18 @@ export function parkSupervisorChain(input: {
     return false;
   }
   const chain = getOrCreateChain(sessionId, topicId);
+  const row = ctx.store.getSupervisorChain(topicId);
+  if (
+    isParkSupervisorChainNoop({
+      inMemoryStopped: chain.stoppedUntilUser,
+      persistedStopped: row?.stopped_until_user === 1,
+    })
+  ) {
+    cancelCountdown(sessionId, topicId);
+    return true;
+  }
   chain.stoppedUntilUser = true;
   cancelCountdown(sessionId, topicId);
-  const row = ctx.store.getSupervisorChain(topicId);
   if (row) {
     ctx.store.patchSupervisorChain(topicId, {
       stoppedUntilUser: true,
@@ -1075,6 +1114,17 @@ function scheduleAutoContinue(input: {
         chain,
       });
       if (!check.ok) {
+        if (check.reason === "budget_stalled" || check.reason === "budget_minutes") {
+          const reason = check.reason === "budget_minutes" ? "minutes" : "turns";
+          parkSupervisorChain({
+            ctx,
+            hub,
+            sessionId: session.id,
+            topicId: refreshedTopic.id,
+            observation: `auto-continue budget exhausted (${reason}); send a message to resume`,
+            model: "system",
+          });
+        }
         return;
       }
       const baseText = input.text ?? buildAutoContinuePrompt(check.progress, check.open);
@@ -2128,11 +2178,21 @@ async function runTurn(
     return;
   }
   const elapsedMinutes = (Date.now() - chain.startedAt) / 60000;
-  if (
-    (ctx.config.agent.autoContinueMaxMinutes > 0 && elapsedMinutes >= ctx.config.agent.autoContinueMaxMinutes) ||
-    chain.continuationTurns >= ctx.config.agent.autoContinueHardMaxTurns
-  ) {
-    chain.stoppedUntilUser = true;
+  const maxMinutesReached =
+    ctx.config.agent.autoContinueMaxMinutes > 0 &&
+    elapsedMinutes >= ctx.config.agent.autoContinueMaxMinutes;
+  const maxTurnsReached =
+    chain.continuationTurns >= ctx.config.agent.autoContinueHardMaxTurns;
+  if (maxMinutesReached || maxTurnsReached) {
+    const reason = maxMinutesReached ? "minutes" : "turns";
+    parkSupervisorChain({
+      ctx,
+      hub,
+      sessionId,
+      topicId: topic.id,
+      observation: `auto-continue budget exhausted (${reason}); send a message to resume`,
+      model: "system",
+    });
     autoContinueStopNotice(hub, "自动续跑已停止：达到安全上限", "Auto-continue stopped: safety limit reached");
     return;
   }

@@ -9,6 +9,11 @@ import {
   type SupervisorSnapshot,
 } from "../src/server/supervisorPlan";
 import { computeChainUiStatus, summarizePatrolWorkspaces } from "../src/server/sessionSummaries";
+import {
+  createSupervisorSemaphore,
+  isParkSupervisorChainNoop,
+  isSupervisorResultCurrent,
+} from "../src/server/ws";
 
 const cfg: SupervisorPlanConfig = {
   debounceSeconds: 30,
@@ -824,5 +829,97 @@ describe("chain parking threshold helper", () => {
         stoppedUntilUser: false,
       }),
     ).toBe(false);
+  });
+});
+
+describe("supervisor watchdog helpers", () => {
+  test("staleness validator rejects generation/chain/topic/parked mismatch", () => {
+    expect(
+      isSupervisorResultCurrent({
+        capturedGeneration: 2,
+        currentGeneration: 2,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: true,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(true);
+    expect(
+      isSupervisorResultCurrent({
+        capturedGeneration: 2,
+        currentGeneration: 3,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: true,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(false);
+    expect(
+      isSupervisorResultCurrent({
+        capturedGeneration: 2,
+        currentGeneration: 2,
+        capturedChainId: "c1",
+        currentChainId: "c2",
+        topicExists: true,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(false);
+    expect(
+      isSupervisorResultCurrent({
+        capturedGeneration: 2,
+        currentGeneration: 2,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: false,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(false);
+    expect(
+      isSupervisorResultCurrent({
+        capturedGeneration: 2,
+        currentGeneration: 2,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: true,
+        stoppedUntilUser: true,
+      }),
+    ).toBe(false);
+  });
+
+  test("semaphore limits concurrent model checks and releases in queue order", async () => {
+    const sem = createSupervisorSemaphore(2);
+    let active = 0;
+    let peak = 0;
+    const enterOrder: number[] = [];
+    const gates: Array<() => void> = [];
+    const tasks = [0, 1, 2, 3].map((id) =>
+      sem.run(async () => {
+        enterOrder.push(id);
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise<void>((resolve) => {
+          gates[id] = resolve;
+        });
+        active -= 1;
+      }),
+    );
+    await Promise.resolve();
+    expect(enterOrder).toEqual([0, 1]);
+    gates[0]?.();
+    await Promise.resolve();
+    expect(enterOrder).toEqual([0, 1, 2]);
+    gates[1]?.();
+    await Promise.resolve();
+    expect(enterOrder).toEqual([0, 1, 2, 3]);
+    gates[2]?.();
+    gates[3]?.();
+    await Promise.all(tasks);
+    expect(peak).toBe(2);
+  });
+
+  test("idempotent park helper only noops when memory and store are both parked", () => {
+    expect(isParkSupervisorChainNoop({ inMemoryStopped: true, persistedStopped: true })).toBe(true);
+    expect(isParkSupervisorChainNoop({ inMemoryStopped: true, persistedStopped: false })).toBe(false);
+    expect(isParkSupervisorChainNoop({ inMemoryStopped: false, persistedStopped: true })).toBe(false);
   });
 });
