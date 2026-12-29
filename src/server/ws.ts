@@ -1365,7 +1365,7 @@ function terminateSupervisorCallIfCurrent(input: {
   const activeCalls = supervisorLongCalls.get(key);
   if (action.id.startsWith("tool:")) {
     if (!activeCalls?.has(action.id)) {
-      return { attempted: false, issued: false };
+      return { attempted: false, issued: false, reason: "target_gone" };
     }
     const issued = ToolRegistry.killLiveShellByCallId(action.id.slice("tool:".length));
     return { attempted: true, issued, ...(issued ? {} : { reason: "tool_call_not_found" }) };
@@ -1373,14 +1373,14 @@ function terminateSupervisorCallIfCurrent(input: {
   if (isTaskPatrolCallId(action.id)) {
     const taskCallsNow = ctx.taskService.listPatrolCalls(session.id, topic.id);
     if (!taskCallsNow.some((call) => call.id === action.id)) {
-      return { attempted: false, issued: false };
+      return { attempted: false, issued: false, reason: "target_gone" };
     }
     const issued = ctx.taskService.terminatePatrolCall(action.id);
     return { attempted: true, issued, ...(issued ? {} : { reason: "task_call_not_found" }) };
   }
   if (action.id.startsWith("model:")) {
     if (!activeCalls?.has(action.id)) {
-      return { attempted: false, issued: false };
+      return { attempted: false, issued: false, reason: "target_gone" };
     }
     const runtime = ctx.runtimes.get(session.id);
     if (!runtime) {
@@ -1468,6 +1468,14 @@ function runSupervisorLocalPhase(input: {
       action: { id: action.id, reason: action.reason },
     });
     if (!termination.attempted) {
+      if (termination.reason === "target_gone") {
+        void ctx.logger.log("supervisor_terminate_skipped", {
+          session_id: session.id,
+          topic_id: topic.id,
+          call_id: action.id,
+          reason: "target_gone",
+        });
+      }
       continue;
     }
     handledCallIds.add(action.id);
@@ -1596,10 +1604,13 @@ async function runSupervisorHealthCheck(input: {
   repeatedFailureSignals: string[];
   taskAnomalySignals: string[];
   idleProgressAllowed?: boolean;
+  nowMs?: number;
+  now?: () => number;
 }): Promise<void> {
   const { ctx, hub, approvals, session, topic, chain, trigger } = input;
   const key = chainKey(session.id, topic.id);
-  const nowMs = Date.now();
+  const now = input.now ?? Date.now;
+  const nowMs = input.nowMs ?? now();
   const turnRunning = isTopicTurnRunning(session.id, topic.id);
   const taskCalls = ctx.taskService.listPatrolCalls(session.id, topic.id).map((call) => ({
     ...call,
@@ -1803,7 +1814,7 @@ async function runSupervisorHealthCheck(input: {
   supervisorCheckIdentityByKey.set(key, identity);
   supervisorCheckIdentityById.set(checkId, identity);
 
-  const checkStartedAt = Date.now();
+  const checkStartedAt = now();
   supervisorLastCheckAt.set(key, nowMs);
   let modelResult: SupervisorHealthOutput | null = null;
   let fallback = !prePlan.shouldCallModel;
@@ -1961,7 +1972,7 @@ async function runSupervisorHealthCheck(input: {
               : ["status cleared to normal"],
           signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
           model: modelInfo.name,
-          latencyMs: Math.max(0, Date.now() - checkStartedAt),
+          latencyMs: Math.max(0, now() - checkStartedAt),
           inputTokens,
           outputTokens,
         });
@@ -1976,7 +1987,7 @@ async function runSupervisorHealthCheck(input: {
       observations: plan.observationsForMain,
       signals: [...input.repeatedFailureSignals, ...input.taskAnomalySignals],
       model: modelInfo.name,
-      latencyMs: Math.max(0, Date.now() - checkStartedAt),
+      latencyMs: Math.max(0, now() - checkStartedAt),
       inputTokens,
       outputTokens,
     });
@@ -1997,6 +2008,14 @@ async function runSupervisorHealthCheck(input: {
         action: { id: action.id, reason: action.reason },
       });
       if (!termination.attempted) {
+        if (termination.reason === "target_gone") {
+          void ctx.logger.log("supervisor_terminate_skipped", {
+            session_id: session.id,
+            topic_id: topic.id,
+            call_id: action.id,
+            reason: "target_gone",
+          });
+        }
         continue;
       }
       localPhase.handledCallIds.add(action.id);
@@ -2015,7 +2034,8 @@ async function runSupervisorHealthCheck(input: {
       }
     }
     if (plan.nextCheckSeconds) {
-      supervisorNextCheckAt.set(key, Math.floor(snapshot.nowMs / 1000) + plan.nextCheckSeconds);
+      const applyNowMs = now();
+      supervisorNextCheckAt.set(key, Math.floor(applyNowMs / 1000) + plan.nextCheckSeconds);
     } else {
       supervisorNextCheckAt.delete(key);
     }
@@ -2741,7 +2761,8 @@ export async function runSupervisorWatchdogScan(
   }
 
   const runHealthCheck = deps?.runHealthCheck ?? runSupervisorHealthCheck;
-  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
+  const now = deps?.nowMs ?? Date.now;
+  const nowMs = now();
   const checks: Array<Promise<void>> = [];
   for (const key of candidateKeys) {
     let phase = "resolve";
@@ -2798,6 +2819,8 @@ export async function runSupervisorWatchdogScan(
           repeatedFailureSignals: [],
           taskAnomalySignals: [],
           idleProgressAllowed,
+          nowMs,
+          now,
         }).catch((error) => {
           void ctx.logger.log("supervisor_check_error", {
             session_id: session.id,
