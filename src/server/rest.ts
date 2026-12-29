@@ -27,6 +27,7 @@ import {
   writePendingDataDirChange,
   type DataDirChangeAction,
 } from "../storage/dataDirMigration";
+import { countOpenTodos } from "../topics/topics";
 
 /** In-memory quota cache (5 min) shared by /api/quotas; fingerprinted by the
     active keys so switching keys invalidates it automatically. */
@@ -138,7 +139,7 @@ export function sessionSummaries(ctx: AppContext): Array<{
         continue;
       }
       const todos = ctx.topicService.getTopicTodos(topic.id);
-      const open = todos.filter((todo) => todo.status === "pending" || todo.status === "in_progress").length;
+      const open = countOpenTodos(todos);
       let topicStatus: "running" | "advancing" | "attention" | "error" | null = null;
       if (chain.supervisor_state === "error") {
         topicStatus = "error";
@@ -220,7 +221,7 @@ function computeTopicChainStatus(input: {
     return null;
   }
   const todos = ctx.topicService.getTopicTodos(topicId);
-  const open = todos.filter((todo) => todo.status === "pending" || todo.status === "in_progress").length;
+  const open = countOpenTodos(todos);
   const chainActive = open > 0 && chain.stopped_until_user !== 1;
   if (!chainActive && chain.supervisor_state !== "attention" && chain.supervisor_state !== "error") {
     return null;
@@ -880,7 +881,7 @@ export async function handleRest(
         progress: {
           total: todos.length,
           done,
-          open: todos.filter((t) => t.status === "pending" || t.status === "in_progress").length,
+          open: countOpenTodos(todos),
         },
         tasks,
         decisions,

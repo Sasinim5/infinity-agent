@@ -620,7 +620,11 @@ function dispatch(msg) {
     case 'task.tool.end': return onTaskToolEnd(msg);
     case 'shell.kill.result': return onShellKillResult(msg);
     case 'todos.changed': {
-      if (msg.topicId && msg.topicId === curTopicId()) void loadTodos();
+      if (msg.topicId && msg.topicId === curTopicId()) {
+        void loadTodos();
+        void loadSupervisor();
+      }
+      void loadPatrolSummary();
       return;
     }
     case 'pending.changed': {

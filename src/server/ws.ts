@@ -7,7 +7,7 @@ import type { TurnTimingSummary } from "../util/turnTiming";
 import { redactSecrets, redactUnknown } from "../util/redact";
 import { extractFirstJsonObject } from "../util/text";
 import { ToolRegistry } from "../tools";
-import { parseTopicTodos } from "../topics/topics";
+import { isOpenTodoStatus, parseTopicTodos } from "../topics/topics";
 import {
   buildTodoProgressSnapshot,
   type TodoProgressSnapshot,
@@ -402,7 +402,7 @@ function broadcastQueueState(hub: Hub, sessionId: string): void {
 }
 
 function openTodos(topic: TopicRow): Array<{ content: string; status: string }> {
-  return parseTopicTodos(topic).filter((todo) => todo.status === "pending" || todo.status === "in_progress");
+  return parseTopicTodos(topic).filter((todo) => isOpenTodoStatus(todo.status));
 }
 
 function currentOpenTodos(topic: TopicRow): Array<{ content: string; status: string }> {
@@ -1545,6 +1545,7 @@ async function runTurn(
     },
     onTodosChanged: (topicId) => {
       hub.broadcast({ type: "todos.changed", sessionId, topicId });
+      broadcastSupervisorChanged(ctx, hub, sessionId, topicId);
     },
     onPendingItemsChanged: (topicId, openCount) => {
       hub.broadcast({ type: "pending.changed", sessionId, topicId, openCount });

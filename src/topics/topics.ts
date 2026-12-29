@@ -108,6 +108,16 @@ export interface TopicTodoItem {
   blocker?: string;
 }
 
+export function isOpenTodoStatus(status: string): boolean {
+  return status === "pending" || status === "in_progress";
+}
+
+export function countOpenTodos(
+  todos: Array<{ status: string }>,
+): number {
+  return todos.reduce((count, todo) => count + (isOpenTodoStatus(todo.status) ? 1 : 0), 0);
+}
+
 export function parseTopicTodos(topic: TopicRow): TopicTodoItem[] {
   try {
     const parsed = JSON.parse(topic.todos_json ?? "[]");
