@@ -7,8 +7,8 @@ import { redactSecrets } from "../util/redact";
 import { tokenizeHybrid, toFtsOrQuery, toHybridSearchText, toLikePatterns } from "../util/text";
 import {
   isValidAppliesToPattern,
-  matchesAppliesTo,
-  overlapsAppliesTo,
+  matchAppliesTo,
+  sameAppliesToSet,
 } from "./conventions";
 
 type FactType = "correction" | "preference" | "decision" | "fact" | "convention";
@@ -518,8 +518,10 @@ export class MemoryService {
       } catch {
         priorAppliesTo = [];
       }
-      if (!overlapsAppliesTo(appliesToRaw, priorAppliesTo)) {
-        throw new Error("convention supersedes_id requires overlapping applies_to patterns");
+      if (!sameAppliesToSet(appliesToRaw, priorAppliesTo)) {
+        throw new Error(
+          "convention supersedes_id requires the same applies_to set; for partial overlap create a more specific convention instead",
+        );
       }
     }
     let insertedId = 0;
@@ -820,6 +822,9 @@ export class MemoryService {
           db.query(
             "UPDATE facts SET status = 'confirmed', use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2 AND valid_to IS NULL",
           ).run(ts, entry.id);
+          db.query(
+            "UPDATE facts SET success_count = 0, fail_count = 0 WHERE id = ?1 AND type = 'convention' AND valid_to IS NULL",
+          ).run(entry.id);
           decided.push({ oldId: entry.id, verdict: "keep_old", newId: null });
           lines.push(
             `↻ 冲突裁决：保留 #${entry.id}` +
@@ -839,6 +844,9 @@ export class MemoryService {
           db.query(
             "UPDATE facts SET status = 'confirmed', source = 'user_stated', evidence = ?1 WHERE id = ?2 AND valid_to IS NULL",
           ).run(quote, newId);
+          db.query(
+            "UPDATE facts SET success_count = 0, fail_count = 0 WHERE id = ?1 AND type = 'convention' AND valid_to IS NULL",
+          ).run(newId);
           db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(ts, entry.id);
         } else {
           const wording = verdict.canonicalWording?.trim();
@@ -917,6 +925,9 @@ export class MemoryService {
         }
       }
       db.query("UPDATE facts SET status = 'confirmed' WHERE id = ?1 AND valid_to IS NULL").run(id);
+      db.query(
+        "UPDATE facts SET success_count = 0, fail_count = 0 WHERE id = ?1 AND type = 'convention' AND valid_to IS NULL",
+      ).run(id);
       if (current?.supersedes_id) {
         db.query("UPDATE facts SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL").run(
           ts,
@@ -1174,6 +1185,128 @@ export class MemoryService {
     ).map(normalizeRow);
   }
 
+  listConventions(input: {
+    sessionCwd: string;
+    query?: string;
+    scope?: "user" | "project" | "topic";
+    limit: number;
+  }): Array<{
+    id: number;
+    status: string;
+    scope: string;
+    content: string;
+    appliesTo: string[];
+    successCount: number;
+    failCount: number;
+  }> {
+    if (input.scope === "topic") {
+      return [];
+    }
+    const cleanedLimit = Math.max(1, Math.min(100, Math.floor(input.limit)));
+    const scopeCwd = normalizeProjectScopeKey(input.sessionCwd);
+    const scopeFilterSql =
+      input.scope === "user"
+        ? "f.scope = 'user'"
+        : input.scope === "project"
+          ? "(f.scope = 'project' AND f.scope_key = ?2)"
+          : "(f.scope = 'user' OR (f.scope = 'project' AND f.scope_key = ?2))";
+    const scopeFilterSqlNoAlias =
+      input.scope === "user"
+        ? "scope = 'user'"
+        : input.scope === "project"
+          ? "(scope = 'project' AND scope_key = ?1)"
+          : "(scope = 'user' OR (scope = 'project' AND scope_key = ?1))";
+    const normalizeRow = (row: {
+      id: number;
+      status: string;
+      scope: string;
+      content: string;
+      appliesToRaw: string;
+      successCount: number;
+      failCount: number;
+    }) => {
+      let appliesTo: string[] = [];
+      try {
+        const parsed = JSON.parse(row.appliesToRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          appliesTo = parsed.filter((value): value is string => typeof value === "string");
+        }
+      } catch {
+        appliesTo = [];
+      }
+      return {
+        id: row.id,
+        status: row.status,
+        scope: row.scope,
+        content: row.content,
+        appliesTo,
+        successCount: Number.isFinite(row.successCount) ? row.successCount : 0,
+        failCount: Number.isFinite(row.failCount) ? row.failCount : 0,
+      };
+    };
+    const cleanedQuery = input.query?.trim();
+    if (!cleanedQuery) {
+      return (
+        this.store.db
+          .query(
+            `SELECT id, status, scope, content,
+                    COALESCE(applies_to, '[]') as appliesToRaw,
+                    COALESCE(success_count, 0) as successCount,
+                    COALESCE(fail_count, 0) as failCount
+             FROM facts
+             WHERE type = 'convention'
+               AND valid_to IS NULL
+               AND status != 'rejected'
+               AND ${scopeFilterSqlNoAlias}
+             ORDER BY id DESC
+             LIMIT ?2`,
+          )
+          .all(scopeCwd, cleanedLimit) as Array<{
+          id: number;
+          status: string;
+          scope: string;
+          content: string;
+          appliesToRaw: string;
+          successCount: number;
+          failCount: number;
+        }>
+      ).map(normalizeRow);
+    }
+    const ftsQuery = toFtsOrQuery(cleanedQuery);
+    if (!ftsQuery) {
+      return [];
+    }
+    return (
+      this.store.db
+        .query(
+          `SELECT f.id, f.status, f.scope, f.content,
+                  COALESCE(f.applies_to, '[]') as appliesToRaw,
+                  COALESCE(f.success_count, 0) as successCount,
+                  COALESCE(f.fail_count, 0) as failCount
+           FROM facts_fts fx
+           JOIN facts f ON f.id = fx.rowid
+           LEFT JOIN tombstones t ON t.kind = 'fact' AND t.ref_id = f.id
+           WHERE facts_fts MATCH ?1
+             AND f.type = 'convention'
+             AND f.valid_to IS NULL
+             AND f.status != 'rejected'
+             AND t.id IS NULL
+             AND ${scopeFilterSql}
+           ORDER BY bm25(facts_fts) ASC
+           LIMIT ?3`,
+        )
+        .all(ftsQuery, scopeCwd, cleanedLimit) as Array<{
+        id: number;
+        status: string;
+        scope: string;
+        content: string;
+        appliesToRaw: string;
+        successCount: number;
+        failCount: number;
+      }>
+    ).map(normalizeRow);
+  }
+
   lookupConventions(input: {
     sessionCwd: string;
     toolName: string;
@@ -1184,6 +1317,7 @@ export class MemoryService {
     status: string;
     content: string;
     appliesTo: string[];
+    hits: Array<{ pattern: string; kind: "tool" | "ext" | "glob"; pathKey?: string; toolName?: string }>;
     successCount: number;
     failCount: number;
   }> {
@@ -1214,6 +1348,7 @@ export class MemoryService {
       status: string;
       content: string;
       appliesTo: string[];
+      hits: Array<{ pattern: string; kind: "tool" | "ext" | "glob"; pathKey?: string; toolName?: string }>;
       successCount: number;
       failCount: number;
     }> = [];
@@ -1230,19 +1365,26 @@ export class MemoryService {
       if (appliesTo.length === 0) {
         continue;
       }
-      if (
-        matchesAppliesTo(appliesTo, {
-          toolName: input.toolName,
-          paths: input.paths,
-          cwd: input.sessionCwd,
-        })
-      ) {
+      const { hits } = matchAppliesTo(appliesTo, {
+        toolName: input.toolName,
+        paths: input.paths,
+        cwd: input.sessionCwd,
+      });
+      if (hits.length > 0) {
+        const suspended =
+          row.status === "proposed" &&
+          row.failCount >= 5 &&
+          row.failCount > 2 * row.successCount;
+        if (suspended) {
+          continue;
+        }
         matched.push({
           id: row.id,
           scope: row.scope,
           status: row.status,
           content: row.content,
           appliesTo,
+          hits,
           successCount: row.successCount,
           failCount: row.failCount,
         });

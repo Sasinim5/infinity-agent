@@ -1799,6 +1799,10 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
         }
         const scope = this.readString(args, "scope");
         const limit = this.readInteger(args, "limit") ?? 8;
+        const scopeFilter =
+          scope === "user" || scope === "project" || scope === "topic"
+            ? scope
+            : undefined;
         const injected = await this.memoryService.buildInjection({
           sessionId: "",
           sessionCwd: this.turnContext.sessionCwd,
@@ -1820,31 +1824,61 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           limit,
         });
         const filtered =
-          scope === "topic"
+          scopeFilter === "topic"
             ? injected.items.filter((item) => item.topicId === this.turnContext?.topicId)
-            : scope === "user"
+            : scopeFilter === "user"
               ? injected.items.filter((item) => item.kind === "fact" && item.scope === "user")
-              : scope === "project"
+              : scopeFilter === "project"
                 ? injected.items.filter((item) => item.kind === "chunk" || item.scope === "project")
                 : injected.items;
-        const conventionFacts = this.memoryService
-          .listFacts(this.turnContext.topicId, this.turnContext.sessionCwd, query, limit * 2)
-          .filter((fact) => fact.type === "convention");
+        const conventionFacts = this.memoryService.listConventions({
+          sessionCwd: this.turnContext.sessionCwd,
+          query,
+          scope: scopeFilter,
+          limit,
+        });
         if (filtered.length === 0) {
           if (conventionFacts.length === 0) {
             return "(no memory matches)";
           }
         }
-        const ranked = filtered
-          .slice(0, limit)
-          .map((item) => `${item.kind}#${item.id} score=${item.score.toFixed(3)} ${item.text}`);
+        const ranked = filtered.map(
+          (item) => `${item.kind}#${item.id} score=${item.score.toFixed(3)} ${item.text}`,
+        );
         const conventionLines = conventionFacts
-          .slice(0, limit)
           .map(
             (fact) =>
               `fact#${fact.id} score=n/a [convention/${fact.status}/${fact.scope}] applies_to=${fact.appliesTo.join(", ")} success=${fact.successCount} fail=${fact.failCount} ${fact.content}`,
           );
-        return [...ranked, ...conventionLines].slice(0, limit).join("\n");
+        const merged: string[] = [];
+        if (ranked.length === 0) {
+          merged.push(...conventionLines.slice(0, limit));
+        } else if (conventionLines.length === 0) {
+          merged.push(...ranked.slice(0, limit));
+        } else {
+          const reserveForConventions = Math.ceil(limit / 2);
+          const reserveForOrdinary = limit - reserveForConventions;
+          const ordinaryTake = Math.min(reserveForOrdinary, ranked.length);
+          const conventionTake = Math.min(reserveForConventions, conventionLines.length);
+          merged.push(...ranked.slice(0, ordinaryTake));
+          merged.push(...conventionLines.slice(0, conventionTake));
+          let ordinaryIndex = ordinaryTake;
+          let conventionIndex = conventionTake;
+          while (merged.length < limit && (ordinaryIndex < ranked.length || conventionIndex < conventionLines.length)) {
+            if (ordinaryIndex < ranked.length) {
+              merged.push(ranked[ordinaryIndex]!);
+              ordinaryIndex += 1;
+              if (merged.length >= limit) {
+                break;
+              }
+            }
+            if (conventionIndex < conventionLines.length) {
+              merged.push(conventionLines[conventionIndex]!);
+              conventionIndex += 1;
+            }
+          }
+        }
+        return merged.slice(0, limit).join("\n");
       },
     });
 
