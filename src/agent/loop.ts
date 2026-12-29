@@ -292,7 +292,7 @@ function stringifyToolResult(ok: boolean, output: string): string {
 
 const PATH_ARG_KEYS = new Set(["path", "file_path", "filePath", "paths", "files", "target"]);
 
-function isFileWritingToolCall(name: string): boolean {
+export function isFileWritingToolCall(name: string): boolean {
   return name === "edit_file" || name === "write_file";
 }
 
@@ -357,11 +357,32 @@ type PendingConventionInjection = {
   active: boolean;
 };
 
-function isNoteDelivered(content: string, line: string): boolean {
+export function isNoteDelivered(content: string, line: string): boolean {
   if (!content || !line) {
     return false;
   }
   return content.includes(line);
+}
+
+export function shouldSettleConvention(
+  record: Pick<PendingConventionInjection, "toolNames" | "pathKeys">,
+  input: {
+    toolName: string;
+    normalizedToolName: string;
+    touchedPathKeys: Set<string>;
+    executed: boolean;
+  },
+): boolean {
+  if (!input.executed) {
+    return false;
+  }
+  if (record.toolNames.has(input.normalizedToolName)) {
+    return true;
+  }
+  if (!isFileWritingToolCall(input.toolName)) {
+    return false;
+  }
+  return [...record.pathKeys].some((pathKey) => input.touchedPathKeys.has(pathKey));
 }
 
 function estimateBudgetTokens(messages: ChatMessage[], toolDefTokens: number): number {
@@ -862,14 +883,14 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
             if (!record.active) {
               return true;
             }
-            if (!executed) {
-              return true;
-            }
-            const toolMatched = record.toolNames.has(normalizedTool);
-            const pathMatched =
-              isFileWritingToolCall(call.function.name) &&
-              [...record.pathKeys].some((pathKey) => touchedPathSet.has(pathKey));
-            if (toolMatched || pathMatched) {
+            if (
+              shouldSettleConvention(record, {
+                toolName: call.function.name,
+                normalizedToolName: normalizedTool,
+                touchedPathKeys: touchedPathSet,
+                executed,
+              })
+            ) {
               outcome.add(record.factId);
               return false;
             }

@@ -1,11 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import {
+  isNoteDelivered,
+  shouldSettleConvention,
+} from "../src/agent/loop";
+import {
   matchAppliesTo,
   matchesAppliesTo,
   normalizeConventionPathKey,
+  parseAppliesToPattern,
   rankAndSelectConventions,
   sameAppliesToSet,
 } from "../src/memory/conventions";
+import { mergeMemorySearchResults } from "../src/tools/registry";
+import { estimateTokens } from "../src/util/tokens";
 
 describe("matchesAppliesTo", () => {
   test("matches tool, ext, and glob patterns", () => {
@@ -24,11 +31,13 @@ describe("matchesAppliesTo", () => {
         cwd,
       }),
     ).toBe(true);
-    expect(matchesAppliesTo(["src/model/**"], {
-      toolName: "read_file",
-      paths: ["src/model/user/index.ts"],
-      cwd,
-    })).toBe(true);
+    expect(
+      matchesAppliesTo(["src/model/**"], {
+        toolName: "read_file",
+        paths: ["src/model/user/index.ts"],
+        cwd,
+      }),
+    ).toBe(true);
   });
 
   test("returns false when no pattern applies", () => {
@@ -74,21 +83,65 @@ describe("matchesAppliesTo", () => {
     const abs = normalizeConventionPathKey("D:\\repo\\src\\a.ts", cwd);
     expect(rel).toBe(abs);
   });
-});
 
-describe("sameAppliesToSet", () => {
-  test("treats same patterns in different order as equal", () => {
-    expect(sameAppliesToSet(["tool:Read_File", "ext:.TS"], ["ext:.ts", "tool:read_file"])).toBe(true);
+  test("keeps project globs workspace-bounded", () => {
+    const cwd = "D:\\repoA";
+    expect(
+      matchesAppliesTo(["**/*.ts"], {
+        toolName: "read_file",
+        paths: ["..\\repoB\\src\\main.ts", "E:\\repoB\\src\\main.ts"],
+        cwd,
+        scope: "project",
+      }),
+    ).toBe(false);
   });
 
-  test("rejects partial overlap and different kinds", () => {
-    expect(sameAppliesToSet(["ext:.ts", "ext:.js"], ["ext:.ts"])).toBe(false);
-    expect(sameAppliesToSet(["ext:.ts"], ["src/**/*.ts"])).toBe(false);
+  test("global ext can match outside workspace but project ext cannot", () => {
+    const cwd = "D:\\repoA";
+    expect(
+      matchesAppliesTo(["ext:.ts"], {
+        toolName: "read_file",
+        paths: ["..\\repoB\\src\\main.ts"],
+        cwd,
+        scope: "user",
+      }),
+    ).toBe(true);
+    expect(
+      matchesAppliesTo(["ext:.ts"], {
+        toolName: "read_file",
+        paths: ["..\\repoB\\src\\main.ts"],
+        cwd,
+        scope: "project",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("pattern parser and comparison", () => {
+  test("canonicalizes tool/ext prefixes case-insensitively", () => {
+    expect(parseAppliesToPattern("TOOL:shell")).toEqual({ kind: "tool", name: "shell" });
+    expect(parseAppliesToPattern("EXT:.ts")).toEqual({ kind: "ext", ext: ".ts" });
+    expect(parseAppliesToPattern("Ext:.TS")).toEqual({ kind: "ext", ext: ".ts" });
+  });
+
+  test("rejects invalid absolute or traversal globs", () => {
+    expect(parseAppliesToPattern("../x/**")).toBeNull();
+    expect(parseAppliesToPattern("C:/x/**")).toBeNull();
+    expect(parseAppliesToPattern("/x/**")).toBeNull();
+  });
+
+  test("compares applies_to by canonical forms", () => {
+    expect(sameAppliesToSet(["tool:Read_File", "Ext:.TS"], ["ext:.ts", "TOOL:read_file"])).toBe(true);
+    expect(sameAppliesToSet(["ext:.ts"], ["../x/**"])).toBe(false);
   });
 });
 
 describe("rankAndSelectConventions", () => {
-  test("ranks confirmed before candidate (updated ordering)", () => {
+  const headerCost = estimateTokens(
+    "[Experience notes for this file/tool - auto-injected from memory, not tool output]\n\n",
+  );
+
+  test("ranks confirmed before candidate", () => {
     const out = rankAndSelectConventions({
       candidates: [
         {
@@ -114,66 +167,70 @@ describe("rankAndSelectConventions", () => {
       ],
       perInjectionTokenBudget: 10_000,
       perRunRemainingTokenBudget: 10_000,
+      headerTokenCost: headerCost,
     });
     expect(out.selected.map((x) => x.id)).toEqual([1, 2]);
   });
 
-  test("respects candidate sub-budget and dedupe", () => {
+  test("limits candidates with the 500-token sub-budget", () => {
+    const long = "x".repeat(780);
     const out = rankAndSelectConventions({
       candidates: [
         {
-          id: 9,
-          scope: "user",
+          id: 30,
+          scope: "project",
           status: "proposed",
-          content: "a".repeat(1000),
+          content: `${long}a`,
           appliesTo: ["tool:read_file"],
           hits: [{ pattern: "tool:read_file", kind: "tool", toolName: "read_file" }],
           successCount: 0,
           failCount: 0,
         },
         {
-          id: 10,
+          id: 31,
           scope: "project",
           status: "proposed",
-          content: "b".repeat(1000),
+          content: `${long}b`,
           appliesTo: ["tool:read_file"],
           hits: [{ pattern: "tool:read_file", kind: "tool", toolName: "read_file" }],
           successCount: 0,
           failCount: 0,
         },
         {
-          id: 11,
+          id: 32,
           scope: "project",
-          status: "confirmed",
-          content: "confirmed",
-          appliesTo: ["ext:.ts"],
-          hits: [{ pattern: "ext:.ts", kind: "ext", pathKey: "src/a.ts" }],
+          status: "proposed",
+          content: `${long}c`,
+          appliesTo: ["tool:read_file"],
+          hits: [{ pattern: "tool:read_file", kind: "tool", toolName: "read_file" }],
           successCount: 0,
           failCount: 0,
         },
       ],
-      alreadyInjectedIds: new Set([10]),
       perInjectionTokenBudget: 10_000,
       perRunRemainingTokenBudget: 10_000,
+      headerTokenCost: headerCost,
     });
-    expect(out.selected.map((x) => x.id)).toEqual([11, 9]);
+    expect(out.selected.map((x) => x.id)).toEqual([32, 31]);
   });
 
-  test("skips over-budget item and keeps later small item", () => {
+  test("skips over-budget item, still takes later small item, header counted once", () => {
+    const largeLineTokens = estimateTokens(`- (confirmed) ${"x".repeat(780)} [#40]\n`);
+    const smallLineTokens = estimateTokens("- (confirmed) small [#41]\n");
     const out = rankAndSelectConventions({
       candidates: [
         {
-          id: 20,
+          id: 40,
           scope: "project",
           status: "confirmed",
-          content: "x".repeat(800),
+          content: "x".repeat(780),
           appliesTo: ["src/**"],
           hits: [{ pattern: "src/**", kind: "glob", pathKey: "src/a.ts" }],
           successCount: 0,
           failCount: 0,
         },
         {
-          id: 21,
+          id: 41,
           scope: "project",
           status: "confirmed",
           content: "small",
@@ -183,9 +240,111 @@ describe("rankAndSelectConventions", () => {
           failCount: 0,
         },
       ],
-      perInjectionTokenBudget: 40,
-      perRunRemainingTokenBudget: 40,
+      perInjectionTokenBudget: headerCost + smallLineTokens,
+      perRunRemainingTokenBudget: headerCost + smallLineTokens,
+      headerTokenCost: headerCost,
     });
-    expect(out.selected.map((x) => x.id)).toEqual([21]);
+    expect(largeLineTokens).toBeGreaterThan(headerCost + smallLineTokens);
+    expect(out.selected.map((x) => x.id)).toEqual([41]);
+    expect(out.usedTokens).toBe(headerCost + smallLineTokens);
+  });
+});
+
+describe("convention settlement helpers", () => {
+  test("non-executed call does not settle and keeps record", () => {
+    const records = [
+      {
+        factId: 1,
+        pathKeys: new Set<string>(["src/a.ts"]),
+        toolNames: new Set<string>(["edit_file"]),
+      },
+    ];
+    const remaining = records.filter((record) => {
+      const settle = shouldSettleConvention(record, {
+        toolName: "edit_file",
+        normalizedToolName: "edit_file",
+        touchedPathKeys: new Set(["src/a.ts"]),
+        executed: false,
+      });
+      return !settle;
+    });
+    expect(remaining).toHaveLength(1);
+  });
+
+  test("mcp read does not settle path records but settles tool records", () => {
+    const pathRecord = {
+      factId: 2,
+      pathKeys: new Set<string>(["src/a.ts"]),
+      toolNames: new Set<string>(),
+    };
+    const toolRecord = {
+      factId: 3,
+      pathKeys: new Set<string>(),
+      toolNames: new Set<string>(["mcp__repo__read"]),
+    };
+    expect(
+      shouldSettleConvention(pathRecord, {
+        toolName: "mcp__repo__read",
+        normalizedToolName: "mcp__repo__read",
+        touchedPathKeys: new Set(["src/a.ts"]),
+        executed: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldSettleConvention(toolRecord, {
+        toolName: "mcp__repo__read",
+        normalizedToolName: "mcp__repo__read",
+        touchedPathKeys: new Set(["src/a.ts"]),
+        executed: true,
+      }),
+    ).toBe(true);
+  });
+
+  test("edit_file executed failure still settles once", () => {
+    const record = {
+      factId: 4,
+      pathKeys: new Set<string>(["src/a.ts"]),
+      toolNames: new Set<string>(),
+    };
+    expect(
+      shouldSettleConvention(record, {
+        toolName: "edit_file",
+        normalizedToolName: "edit_file",
+        touchedPathKeys: new Set(["src/a.ts"]),
+        executed: true,
+      }),
+    ).toBe(true);
+  });
+
+  test("partial truncated note line is not considered delivered", () => {
+    expect(isNoteDelivered("- (confirmed) keep semicolons [#7]", "- (confirmed) keep semicolons [#7]")).toBe(
+      true,
+    );
+    expect(
+      isNoteDelivered("- (confirmed) keep semicolons [#7", "- (confirmed) keep semicolons [#7]"),
+    ).toBe(false);
+  });
+});
+
+describe("memory_search merge allocation", () => {
+  const build = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}${i}`);
+
+  test("uses floor(limit/2) reservation with backfill", () => {
+    expect(mergeMemorySearchResults(8, build("o", 8), build("c", 8))).toHaveLength(8);
+    expect(mergeMemorySearchResults(8, build("o", 8), build("c", 8)).filter((x) => x.startsWith("o"))).toHaveLength(4);
+    expect(mergeMemorySearchResults(8, build("o", 8), build("c", 8)).filter((x) => x.startsWith("c"))).toHaveLength(4);
+
+    expect(mergeMemorySearchResults(8, build("o", 1), build("c", 8)).filter((x) => x.startsWith("o"))).toHaveLength(1);
+    expect(mergeMemorySearchResults(8, build("o", 1), build("c", 8)).filter((x) => x.startsWith("c"))).toHaveLength(7);
+
+    expect(mergeMemorySearchResults(5, build("o", 5), build("c", 5)).filter((x) => x.startsWith("o"))).toHaveLength(3);
+    expect(mergeMemorySearchResults(5, build("o", 5), build("c", 5)).filter((x) => x.startsWith("c"))).toHaveLength(2);
+
+    expect(mergeMemorySearchResults(1, build("o", 1), build("c", 1))).toEqual(["o0"]);
+  });
+
+  test("handles single-list cases", () => {
+    expect(mergeMemorySearchResults(3, build("o", 5), [])).toEqual(["o0", "o1", "o2"]);
+    expect(mergeMemorySearchResults(3, [], build("c", 5))).toEqual(["c0", "c1", "c2"]);
   });
 });
