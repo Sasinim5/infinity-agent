@@ -23,7 +23,12 @@ import {
   type SupervisorPlanResult,
   type SupervisorSnapshot,
 } from "./supervisorPlan";
-import { computeChainUiStatus, parseMessageMeta, sessionSummaries } from "./sessionSummaries";
+import {
+  computeChainUiStatus,
+  latestSupervisorDecisionObservation,
+  parseMessageMeta,
+  sessionSummaries,
+} from "./sessionSummaries";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
 
@@ -682,45 +687,6 @@ function computeWsTopicChainStatus(
   });
 }
 
-function decisionFirstObservation(observationsJson: string): string | null {
-  try {
-    const observations = JSON.parse(observationsJson) as string[];
-    const first = observations.find((item) => typeof item === "string" && item.trim());
-    if (first) {
-      return first.slice(0, 180);
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function latestSupervisorObservation(
-  ctx: AppContext,
-  topicId: string,
-  status: ChainUiStatus | null = null,
-): string | null {
-  const rows = ctx.store.listSupervisorDecisions(topicId, status === "parked" ? 50 : 1);
-  if (status === "parked") {
-    for (const row of rows) {
-      if (row.mode !== "parked") {
-        continue;
-      }
-      const observed = decisionFirstObservation(row.observations_json);
-      if (observed) {
-        return observed;
-      }
-    }
-  }
-  for (const row of rows) {
-    const observed = decisionFirstObservation(row.observations_json);
-    if (observed) {
-      return observed;
-    }
-  }
-  return null;
-}
-
 function extractRawShellCallId(patrolCallId: string): string | null {
   if (patrolCallId.startsWith("tool:")) {
     return patrolCallId.slice("tool:".length);
@@ -755,7 +721,7 @@ function broadcastSupervisorChanged(
     sessionId,
     topicId,
     status,
-    latestObservation: latestSupervisorObservation(ctx, topicId, status),
+    latestObservation: latestSupervisorDecisionObservation(ctx, topicId, status),
   });
 }
 

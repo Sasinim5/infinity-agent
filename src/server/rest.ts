@@ -30,6 +30,7 @@ import {
 import { countOpenTodos } from "../topics/topics";
 import {
   computeChainUiStatus,
+  latestSupervisorDecisionObservation,
   parseMessageMeta,
   sessionSummaries,
   summarizePatrolWorkspaces,
@@ -173,44 +174,7 @@ function computeTopicChainStatus(input: {
   });
 }
 
-function decisionFirstObservation(observationsJson: string): string | null {
-  try {
-    const observations = JSON.parse(observationsJson) as string[];
-    const first = observations.find((item) => typeof item === "string" && item.trim());
-    if (first) {
-      return first.slice(0, 180);
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function latestSupervisorOneLine(
-  ctx: AppContext,
-  topicId: string,
-  status: ChainUiStatus | null = null,
-): string | null {
-  const rows = ctx.store.listSupervisorDecisions(topicId, status === "parked" ? 50 : 1);
-  if (status === "parked") {
-    for (const row of rows) {
-      if (row.mode !== "parked") {
-        continue;
-      }
-      const observed = decisionFirstObservation(row.observations_json);
-      if (observed) {
-        return observed;
-      }
-    }
-  }
-  for (const row of rows) {
-    const observed = decisionFirstObservation(row.observations_json);
-    if (observed) {
-      return observed;
-    }
-  }
-  return null;
-}
+const latestSupervisorOneLine = latestSupervisorDecisionObservation;
 
 /**
  * Pass 1 REST endpoints (PROTOCOL §2). Thin shells over ctx/store/services.

@@ -2,6 +2,7 @@ import type { AppContext } from "../app/context";
 import { countOpenTodos } from "../topics/topics";
 
 export type ChainUiStatus = "running" | "advancing" | "parked" | "attention" | "error" | null;
+export const PARKED_CHAIN_GENERIC_OBSERVATION = "paused — send a message in this topic to resume";
 
 export function computeChainUiStatus(input: {
   openTodoCount: number;
@@ -68,6 +69,50 @@ export function parseMessageMeta(metaJson: string | null): Record<string, unknow
   } catch {
     return null;
   }
+}
+
+function decisionFirstObservation(observationsJson: string): string | null {
+  try {
+    const observations = JSON.parse(observationsJson) as string[];
+    const first = observations.find((item) => typeof item === "string" && item.trim());
+    if (first) {
+      return first.slice(0, 180);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function latestSupervisorDecisionObservation(
+  ctx: AppContext,
+  topicId: string,
+  status: ChainUiStatus | null = null,
+): string | null {
+  const rows = ctx.store.listSupervisorDecisions(topicId, status === "parked" ? 50 : 1);
+  if (status === "parked") {
+    const currentChainId = ctx.store.getSupervisorChain(topicId)?.chain_id ?? null;
+    if (!currentChainId) {
+      return PARKED_CHAIN_GENERIC_OBSERVATION;
+    }
+    for (const row of rows) {
+      if (row.mode !== "parked" || row.chain_id !== currentChainId) {
+        continue;
+      }
+      const observed = decisionFirstObservation(row.observations_json);
+      if (observed) {
+        return observed;
+      }
+    }
+    return PARKED_CHAIN_GENERIC_OBSERVATION;
+  }
+  for (const row of rows) {
+    const observed = decisionFirstObservation(row.observations_json);
+    if (observed) {
+      return observed;
+    }
+  }
+  return null;
 }
 
 export function sessionSummaries(ctx: AppContext): Array<{
