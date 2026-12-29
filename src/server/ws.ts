@@ -512,6 +512,8 @@ function getOrCreateChain(sessionId: string, topicId: string): AutoContinueChain
 function resetChainOnUserMessage(sessionId: string, topicId: string): void {
   const key = chainKey(sessionId, topicId);
   bumpSupervisorGeneration(key);
+  supervisorLastCheckAt.delete(key);
+  supervisorNextCheckAt.delete(key);
   autoContinueChains.set(key, {
     startedAt: Date.now(),
     continuationTurns: 0,
@@ -1597,6 +1599,9 @@ async function runSupervisorHealthCheck(input: {
   });
   const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
   const openTodosNow = currentOpenTodos(topic);
+  const generation = getSupervisorGeneration(key);
+  const runningCheckId = supervisorChecksRunning.get(key) ?? null;
+  const runningIdentity = runningCheckId ? supervisorCheckIdentityById.get(runningCheckId) ?? null : null;
   const chainActive = !!chain && !chain.stoppedUntilUser;
   const lastTaskActivityMs = getTaskLastActivityMs(ctx, session.id, topic.id);
   const lastActivityMs = Math.max(
@@ -1618,7 +1623,11 @@ async function runSupervisorHealthCheck(input: {
     turnJustEnded: input.turnJustEnded,
     turnRunning,
     lastCheckAtMs: supervisorLastCheckAt.get(key) ?? null,
-    checkRunning: supervisorChecksRunning.has(key),
+    checkRunning: !shouldStartSupervisorCheck({
+      runningCheckId,
+      runningGeneration: runningIdentity?.generation ?? null,
+      currentGeneration: generation,
+    }),
     hasPendingApproval: hasPendingApprovalForSession(approvals, session.id),
     hasQueuedUserMessage: hasQueuedUserSend(session.id),
     hasRunningOrQueuedTask: hasQueuedOrRunningTaskForTopic(ctx, session.id, topic.id),
@@ -1667,9 +1676,6 @@ async function runSupervisorHealthCheck(input: {
     return;
   }
 
-  const generation = getSupervisorGeneration(key);
-  const runningCheckId = supervisorChecksRunning.get(key) ?? null;
-  const runningIdentity = runningCheckId ? supervisorCheckIdentityById.get(runningCheckId) ?? null : null;
   if (
     !shouldStartSupervisorCheck({
       runningCheckId,
@@ -1700,12 +1706,13 @@ async function runSupervisorHealthCheck(input: {
   let supervisorFailed = false;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
-  let modelInfo: { model: ReturnType<AppContext["getModel"]>; name: string } = {
-    model: ctx.getModel(),
-    name: ctx.currentMainModel,
-  };
+  let modelInfo!: { model: ReturnType<AppContext["getModel"]>; name: string };
 
   try {
+    modelInfo = {
+      model: ctx.getModel(),
+      name: ctx.currentMainModel,
+    };
     try {
       modelInfo = ctx.getSupervisorModel();
     } catch (error) {
@@ -2014,7 +2021,11 @@ async function runTurn(
   const failureCounter = new Map<string, number>();
   const repeatedFailureSignals: string[] = [];
   let chainOpenedForTopicId: string | null = null;
+  let resolvedTopicIdThisTurn: string | null = forceTopic?.id ?? null;
   const ensureUserChainOpenedForTopic = (resolvedTopicId: string | null): void => {
+    if (resolvedTopicId) {
+      resolvedTopicIdThisTurn = resolvedTopicId;
+    }
     if (origin !== "user" || !resolvedTopicId || resolvedTopicId === chainOpenedForTopicId) {
       return;
     }
@@ -2298,6 +2309,7 @@ async function runTurn(
   // Explicit-topic user turns open the chain before execution.
   if (origin === "user" && forceTopic) {
     chainOpenedForTopicId = forceTopic.id;
+    resolvedTopicIdThisTurn = forceTopic.id;
     openSupervisorChainForTopic(ctx, sessionId, forceTopic.id, text);
   }
   try {
@@ -2409,9 +2421,19 @@ async function runTurn(
   }
   // Fallback: the topic was only resolved during the turn (new/switched
   // topic), so no chain was opened up front — open it now.
-  if (origin === "user" && chainOpenedForTopicId !== topic.id && !active?.userStopped) {
-    openSupervisorChainForTopic(ctx, sessionId, topic.id, text);
-    chainOpenedForTopicId = topic.id;
+  const fallbackTopicId = forceTopic?.id ?? resolvedTopicIdThisTurn;
+  if (
+    !errorText &&
+    origin === "user" &&
+    fallbackTopicId &&
+    chainOpenedForTopicId !== fallbackTopicId &&
+    !active?.userStopped
+  ) {
+    const fallbackTopic = ctx.store.getTopic(fallbackTopicId);
+    if (fallbackTopic && fallbackTopic.session_id === sessionId) {
+      openSupervisorChainForTopic(ctx, sessionId, fallbackTopic.id, text);
+      chainOpenedForTopicId = fallbackTopic.id;
+    }
   }
   // Manual Stop means stop: the user-origin reset above must not re-arm the
   // chain, and the supervisor must not auto-continue into the next todo.
