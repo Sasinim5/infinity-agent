@@ -516,6 +516,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   const streakBlock = Math.max(streakWarn + 1, options.streakBlock ?? 5);
   const failStreak = new Map<string, number>();
   const injectedConventionIds = new Set<number>();
+  const conventionsCwd = options.conventions?.cwd ?? "";
   let conventionRunTokenBudgetRemaining = 6000;
   let pendingConventionRecords: PendingConventionInjection[] = [];
 
@@ -748,7 +749,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       toolCallCount += 1;
       const touchedPaths = extractTouchedPaths(call.function.arguments);
       const normalizedTouchedPaths = options.conventions
-        ? touchedPaths.map((value) => normalizeConventionPathKey(value, options.conventions.cwd))
+        ? touchedPaths.map((value) => normalizeConventionPathKey(value, conventionsCwd))
         : [];
       const normalizedTool = normalizeToolName(call.function.name);
       options.onToolStart?.({

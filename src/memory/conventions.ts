@@ -214,17 +214,17 @@ function patternSpecificity(pattern: string): number {
   if (pattern.startsWith(TOOL_PREFIX)) {
     return 1;
   }
-
-  function hitSpecificity(hit: ConventionMatchHit): number {
-    if (hit.kind === "tool") {
-      return 1;
-    }
-    if (hit.kind === "ext") {
-      return 2;
-    }
-    return 3;
-  }
   if (pattern.startsWith(EXT_PREFIX)) {
+    return 2;
+  }
+  return 3;
+}
+
+function hitSpecificity(hit: ConventionMatchHit): number {
+  if (hit.kind === "tool") {
+    return 1;
+  }
+  if (hit.kind === "ext") {
     return 2;
   }
   return 3;
@@ -246,10 +246,11 @@ export function rankAndSelectConventions(
   const ranked = input.candidates
     .filter((item) => !seen.has(item.id))
     .map((item) => {
-      const specificity = (item.hits ?? []).reduce(
-        (max, hit) => Math.max(max, hitSpecificity(hit)),
-        item.appliesTo.reduce((max, pattern) => Math.max(max, patternSpecificity(pattern)), 1),
-      );
+      const hits = item.hits ?? [];
+      const specificity =
+        hits.length > 0
+          ? hits.reduce((max, hit) => Math.max(max, hitSpecificity(hit)), 1)
+          : item.appliesTo.reduce((max, pattern) => Math.max(max, patternSpecificity(pattern)), 1);
       return {
         ...item,
         specificity,
