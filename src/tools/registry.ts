@@ -45,6 +45,8 @@ export interface ToolCallResult {
   output: string;
   durationMs: number;
   isError: boolean;
+  /** False when rejected before the tool body executes. */
+  executed?: boolean;
   /** Images returned by the tool (e.g. MCP screenshots) for vision models. */
   images?: ImageContent[];
 }
@@ -706,6 +708,7 @@ export class ToolRegistry {
         output,
         durationMs: Date.now() - started,
         isError: true,
+        executed: false,
       };
     }
     if (
@@ -727,6 +730,7 @@ export class ToolRegistry {
         output,
         durationMs: Date.now() - started,
         isError: true,
+        executed: false,
       };
     }
 
@@ -752,6 +756,7 @@ export class ToolRegistry {
         output,
         durationMs: Date.now() - started,
         isError: true,
+        executed: false,
       };
     }
 
@@ -769,6 +774,25 @@ export class ToolRegistry {
         output,
         durationMs: Date.now() - started,
         isError: true,
+        executed: false,
+      };
+    }
+
+    const preflightError = this.preflightPathAccess(request.name, parsedArgs);
+    if (preflightError) {
+      const output = preflightError instanceof Error ? preflightError.message : String(preflightError);
+      onTrace?.({
+        name: request.name,
+        summary: summarizeArgs(parsedArgs, request.name),
+        ok: false,
+        chars: output.length,
+      });
+      return {
+        ok: false,
+        output,
+        durationMs: Date.now() - started,
+        isError: true,
+        executed: false,
       };
     }
 
@@ -795,6 +819,7 @@ export class ToolRegistry {
           output,
           durationMs: Date.now() - started,
           isError: true,
+          executed: false,
         };
       }
     }
@@ -826,6 +851,7 @@ export class ToolRegistry {
             output,
             durationMs: Date.now() - started,
             isError: true,
+            executed: false,
           };
         }
       }
@@ -858,6 +884,7 @@ export class ToolRegistry {
           output,
           durationMs: Date.now() - started,
           isError: true,
+          executed: false,
         };
       }
       const decision = await this.confirm(request.name, summary, parsedArgs);
@@ -874,6 +901,7 @@ export class ToolRegistry {
           output,
           durationMs: Date.now() - started,
           isError: true,
+          executed: false,
         };
       }
       if (decision === "always") {
@@ -2221,6 +2249,20 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
   private readInteger(args: JsonRecord, key: string): number | undefined {
     const value = args[key];
     return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+  }
+
+  private preflightPathAccess(name: string, args: JsonRecord): Error | null {
+    const path = this.readString(args, "path");
+    try {
+      if (name === "read_file" || name === "list_dir" || name === "glob" || name === "grep") {
+        this.resolvePath(path, true);
+      } else if (name === "edit_file" || name === "write_file") {
+        this.resolvePath(path, false);
+      }
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error : new Error(String(error));
+    }
   }
 
   private resolvePath(pathInput: string | undefined, readOnly = false): string {

@@ -288,15 +288,10 @@ function stringifyToolResult(ok: boolean, output: string): string {
   return ok ? output : `error: ${output}`;
 }
 
-const READ_ONLY_TOOL_PATTERN =
-  /^(read_file|grep|glob|list_dir|kb_search|kb_read|kb_outline|kb_expand|web_search|web_fetch|memory_search|todo_read|browser_snapshot|browser_tabs|browser_console|browser_screenshot)$/;
 const PATH_ARG_KEYS = new Set(["path", "file_path", "filePath", "paths", "files", "target"]);
 
-function isMutatingToolCall(name: string): boolean {
-  if (name.startsWith("mcp__")) {
-    return true;
-  }
-  return !READ_ONLY_TOOL_PATTERN.test(name);
+function isFileWritingToolCall(name: string): boolean {
+  return name === "edit_file" || name === "write_file";
 }
 
 function normalizeToolName(name: string): string {
@@ -767,6 +762,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
             `Further calls to it are disabled for this turn — work around it with other tools, or conclude and report the blocker.`,
           durationMs: 0,
           isError: true,
+          executed: false,
         };
         options.onToolTrace(`  [tool] ${call.function.name} blocked (failure streak ${priorFails})`);
       } else {
@@ -848,13 +844,17 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         if (options.conventions.onOutcome && pendingConventionRecords.length > 0) {
           const outcome = new Set<number>();
           const touchedPathSet = new Set(normalizedTouchedPaths);
+          const executed = result.executed !== false;
           pendingConventionRecords = pendingConventionRecords.filter((record) => {
             if (!record.active) {
               return true;
             }
+            if (!executed) {
+              return true;
+            }
             const toolMatched = record.toolNames.has(normalizedTool);
             const pathMatched =
-              isMutatingToolCall(call.function.name) &&
+              isFileWritingToolCall(call.function.name) &&
               [...record.pathKeys].some((pathKey) => touchedPathSet.has(pathKey));
             if (toolMatched || pathMatched) {
               outcome.add(record.factId);
