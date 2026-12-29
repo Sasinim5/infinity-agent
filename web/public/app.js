@@ -2366,11 +2366,16 @@ function renderMemory(facts, chunks = []) {
   $('memStatProposed').textContent = proposed.length;
   $('memStatConfirmed').textContent = confirmed.length;
   $('cntMemory').textContent = facts.length || '';
+  const typeLabel = (type) => {
+    if (type === 'convention') return t('mem.type.convention');
+    return type;
+  };
   const factHtml = (f) => `<div class="fact" id="fact-${f.id}">
     <div class="f-top"><div class="f-text">${esc(f.content)} <span class="mono">· f_${f.id}</span></div></div>
     <div class="f-meta">
       <span class="st ${f.status === 'proposed' ? 'proposed' : 'confirmed'}">${esc(f.status)}</span>
-      <span>${esc(f.type)}</span><span>·</span><span class="scope ${esc(f.scope)}">${esc(f.scope)}</span><span>·</span><span>${esc(dayOf(f.createdAt))}</span>
+      <span>${esc(typeLabel(f.type))}</span><span>·</span><span class="scope ${esc(f.scope)}">${esc(f.scope)}</span><span>·</span><span>${esc(dayOf(f.createdAt))}</span>
+      ${f.type === 'convention' ? `<span>·</span><span>${esc((f.appliesTo || []).join(', ') || '-')}</span><span>·</span><span>ok ${Number(f.successCount || 0)} / fail ${Number(f.failCount || 0)}</span>` : ''}
       <span class="f-acts">
         ${f.status === 'proposed' ? `<button class="confirm" onclick="memConfirm(${f.id})">${t('mem.confirm')}</button>` : ''}
         <button class="forget" onclick="memForget(${f.id})">${t('mem.forget')}</button>
