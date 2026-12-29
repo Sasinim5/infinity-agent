@@ -16,14 +16,15 @@ import {
   collectChainTaskSignals,
   collectUnsteeredFailureSignals,
   planSupervisorAction,
+  shouldParkChain,
   type RunningCallSnapshot,
   type SupervisorHealthOutput,
   type SupervisorPlanConfig,
   type SupervisorSnapshot,
 } from "./supervisorPlan";
+import { computeChainUiStatus, parseMessageMeta, sessionSummaries } from "./sessionSummaries";
 import type { Hub, WsData } from "./hub";
 import type { ApprovalRegistry } from "./approvals";
-import { sessionSummaries, parseMessageMeta } from "./rest";
 
 type Socket = ServerWebSocket<WsData>;
 
@@ -409,7 +410,7 @@ function currentOpenTodos(topic: TopicRow): Array<{ content: string; status: str
   return openTodos(topic);
 }
 
-type ChainUiStatus = "running" | "advancing" | "attention" | "error" | null;
+type ChainUiStatus = "running" | "advancing" | "parked" | "attention" | "error" | null;
 
 function computeWsTopicChainStatus(
   ctx: AppContext,
@@ -424,24 +425,13 @@ function computeWsTopicChainStatus(
   if (!topic || topic.session_id !== sessionId) {
     return null;
   }
-  const openCount = currentOpenTodos(topic).length;
-  const chainActive = openCount > 0 && chain.stopped_until_user !== 1;
-  if (!chainActive && chain.supervisor_state !== "attention" && chain.supervisor_state !== "error") {
-    return null;
-  }
-  // An error state only matters while the chain is still active; a finished
-  // chain must not wear a stale error badge (health-check failures are
-  // transient and the chain's work is done).
-  if (chain.supervisor_state === "error" && chainActive) {
-    return "error";
-  }
-  if (chain.supervisor_state === "attention") {
-    return "attention";
-  }
-  if (isTopicTurnRunning(sessionId, topicId)) {
-    return "running";
-  }
-  return chainActive ? "advancing" : null;
+  return computeChainUiStatus({
+    openTodoCount: currentOpenTodos(topic).length,
+    stoppedUntilUser: chain.stopped_until_user === 1,
+    supervisorState: chain.supervisor_state,
+    runningTurn: isTopicTurnRunning(sessionId, topicId),
+    showInactiveError: false,
+  });
 }
 
 function latestSupervisorObservation(ctx: AppContext, topicId: string): string | null {
@@ -2165,15 +2155,18 @@ export function startSupervisorWatchdog(
             const abandonThresholdMinutes = ctx.config.watchdog.chainAbandonMinutes;
             const canParkAbandoned =
               !!chain &&
-              abandonThresholdMinutes > 0 &&
-              !chain.stoppedUntilUser &&
-              !hasActiveTurn &&
-              !hasTaskWork &&
-              !hasRegisteredCalls &&
-              !hasQueuedUserSend(sessionId) &&
-              !hasPendingApprovalForSession(approvals, sessionId) &&
-              currentOpenTodos(topic).length > 0 &&
-              Date.now() - lastActivityMs >= abandonThresholdMinutes * 60_000;
+              shouldParkChain({
+                idleMs: Date.now() - lastActivityMs,
+                thresholdMs: abandonThresholdMinutes * 60_000,
+                hasOpenTodos: currentOpenTodos(topic).length > 0,
+                busy:
+                  hasActiveTurn ||
+                  hasTaskWork ||
+                  hasRegisteredCalls ||
+                  hasQueuedUserSend(sessionId) ||
+                  hasPendingApprovalForSession(approvals, sessionId),
+                stoppedUntilUser: chain.stoppedUntilUser,
+              });
             if (canParkAbandoned) {
               parkSupervisorChain({
                 ctx,

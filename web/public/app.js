@@ -788,6 +788,7 @@ function chainStatusRank(status) {
   if (status === 'attention') return 3;
   if (status === 'running') return 2;
   if (status === 'advancing') return 1;
+  if (status === 'parked') return 0;
   return 0;
 }
 
@@ -824,6 +825,7 @@ function workspaceAggregateStatus(sessionId) {
 function chainStatusBadge(status) {
   if (status === 'running') return `● ${t('patrol.status.running')}`;
   if (status === 'advancing') return `◐ ${t('patrol.status.advancing')}`;
+  if (status === 'parked') return `⏸ ${t('patrol.status.parked')}`;
   if (status === 'attention') return `⚠ ${t('patrol.status.attention')}`;
   if (status === 'error') return `✕ ${t('patrol.status.error')}`;
   return '';
@@ -2555,6 +2557,7 @@ function togglePendingPanel() {
 function supervisorStateLabel(stateName) {
   if (stateName === 'running') return t('patrol.status.running');
   if (stateName === 'advancing') return t('patrol.status.advancing');
+  if (stateName === 'parked') return t('patrol.status.parked');
   if (stateName === 'attention') return t('patrol.status.attention');
   if (stateName === 'error') return t('patrol.status.error');
   return t('patrol.status.normal');
@@ -2562,6 +2565,7 @@ function supervisorStateLabel(stateName) {
 function supervisorStateEmoji(stateName) {
   if (stateName === 'running') return '●';
   if (stateName === 'advancing') return '◐';
+  if (stateName === 'parked') return '⏸';
   if (stateName === 'attention') return '⚠';
   if (stateName === 'error') return '✕';
   return '🟢';
@@ -2604,16 +2608,17 @@ function renderSupervisorChipDropdown(workspaces) {
   list.innerHTML = groups.map((ws) => `
     <div class="patrol-row-sub" style="padding:8px 10px 4px;font-weight:600">${esc(ws.workspaceName || ws.workspaceId || '')}</div>
     ${ws.topics.map((tp) => `
-      <button class="patrol-row" data-workspace-id="${esc(ws.workspaceId)}" data-topic-id="${esc(tp.topicId)}">
+      <div class="patrol-row" data-workspace-id="${esc(ws.workspaceId)}" data-topic-id="${esc(tp.topicId)}">
         <span class="patrol-row-icon st-${esc(tp.status || '')}">${esc(supervisorStateEmoji(tp.status || 'normal'))}</span>
         <span class="patrol-row-body">
           <span class="patrol-row-title">${esc(tp.topicTitle || tp.topicId)}</span>
           <span class="patrol-row-sub">${esc(tp.latestObservation || t('patrol.dropdown.noNote'))}</span>
         </span>
-      </button>
+        <button class="mini-btn" data-park-topic-id="${esc(tp.topicId)}" onclick="event.stopPropagation(); parkTopicPatrol('${esc(tp.topicId)}')">${t('patrol.stop')}</button>
+      </div>
     `).join('')}
   `).join('');
-  list.querySelectorAll('button[data-topic-id]').forEach((btn) => {
+  list.querySelectorAll('.patrol-row[data-topic-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const topicId = btn.getAttribute('data-topic-id');
       const workspaceId = btn.getAttribute('data-workspace-id');
@@ -2663,7 +2668,9 @@ function renderTopicPatrolBar(data) {
   bar.classList.toggle('compact', collapsed);
   bar.style.display = '';
   $('topicPatrolTitle').textContent = `🛡 ${t('insp.supervisor')} · ${supervisorStateLabel(status)}`;
-  $('topicPatrolSummary').textContent = `${data.progress?.done || 0}/${data.progress?.total || 0} · ${durationMin(chain.startedAt)}`;
+  $('topicPatrolSummary').textContent = status === 'parked'
+    ? t('patrol.topic.parked')
+    : `${data.progress?.done || 0}/${data.progress?.total || 0} · ${durationMin(chain.startedAt)}`;
   $('topicPatrolProgress').textContent = `${t('supervisor.progress')}: ${data.progress?.done || 0}/${data.progress?.total || 0} · ${durationMin(chain.startedAt)}`;
   const runningTasks = (data.tasks || []).filter((task) => task.status === 'running');
   $('topicPatrolTasks').textContent = runningTasks.length
@@ -2674,11 +2681,29 @@ function renderTopicPatrolBar(data) {
     ? patrolDecisions.map((d) => (d.observations || []).join(' | ') || d.mode).join(' · ')
     : t('patrol.topic.noPatrol');
   $('topicPatrolObservation').textContent = chain.latestObservation || t('patrol.dropdown.noNote');
+  if (status === 'parked') {
+    $('topicPatrolObservation').textContent = t('patrol.topic.parked');
+  }
   const amendments = Array.isArray(chain.amendments) ? chain.amendments : [];
   $('topicPatrolGoal').textContent = `${t('supervisor.goal')}: ${chain.goal || ''}${amendments.length ? ` · ${amendments.join(' / ')}` : ''}`;
   const log = (data.decisions || []).slice(0, 3).map((d) => `${timeOf(d.createdAt || '')} ${d.mode} ${d.status}`).join(' · ');
-  $('topicPatrolLog').textContent = log || t('supervisor.logEmpty');
+  const stopAction = (status === 'advancing' || status === 'attention')
+    ? ` · <button class="mini-btn" onclick="parkTopicPatrol('${esc(curTopicId() || '')}')">${t('patrol.stop')}</button>`
+    : '';
+  $('topicPatrolLog').innerHTML = `${esc(log || t('supervisor.logEmpty'))}${stopAction}`;
 }
+
+async function parkTopicPatrol(topicId) {
+  if (!topicId) return;
+  try {
+    await api(`/api/topics/${topicId}/supervisor/park`, { method: 'POST' });
+    await loadSupervisor();
+    await loadPatrolSummary();
+  } catch (e) {
+    toast(t('app.restFailed', { msg: esc(e.message) }), 'error');
+  }
+}
+window.parkTopicPatrol = parkTopicPatrol;
 
 async function loadPatrolSummary() {
   try {

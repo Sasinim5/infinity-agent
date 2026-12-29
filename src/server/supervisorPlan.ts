@@ -102,6 +102,22 @@ export interface TaskSignalRow {
   chain_id?: string | null;
 }
 
+export function shouldParkChain(input: {
+  idleMs: number;
+  thresholdMs: number;
+  hasOpenTodos: boolean;
+  busy: boolean;
+  stoppedUntilUser: boolean;
+}): boolean {
+  return (
+    input.thresholdMs > 0 &&
+    input.idleMs >= input.thresholdMs &&
+    input.hasOpenTodos &&
+    !input.busy &&
+    !input.stoppedUntilUser
+  );
+}
+
 /**
  * Task anomaly signals scoped to the current auto-continue chain.
  * - Finished-bad tasks (failed/interrupted/cancelled) only count when they

@@ -28,6 +28,14 @@ import {
   type DataDirChangeAction,
 } from "../storage/dataDirMigration";
 import { countOpenTodos } from "../topics/topics";
+import {
+  computeChainUiStatus,
+  parseMessageMeta,
+  sessionSummaries,
+  summarizePatrolWorkspaces,
+  type ChainUiStatus,
+} from "./sessionSummaries";
+import { parkSupervisorChain } from "./ws";
 
 /** In-memory quota cache (5 min) shared by /api/quotas; fingerprinted by the
     active keys so switching keys invalidates it automatically. */
@@ -68,21 +76,6 @@ function mcpServerSummaries(ctx: AppContext): Array<Record<string, unknown>> {
   }));
 }
 
-export function parseMessageMeta(metaJson: string | null): Record<string, unknown> | null {
-  if (!metaJson) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(metaJson) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
   try {
     const parsed = await req.json();
@@ -116,53 +109,6 @@ async function dataDirPayload(ctx: AppContext): Promise<Record<string, unknown>>
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-export function sessionSummaries(ctx: AppContext): Array<{
-  id: string;
-  name: string;
-  cwd: string;
-  topicCount: number;
-  lastActiveAt: string;
-  chainStatus: "running" | "advancing" | "attention" | "error" | null;
-  chainAttentionCount: number;
-}> {
-  return ctx.store.listSessions().map((session) => {
-    const topics = ctx.store.listTopics(session.id);
-    let attentionCount = 0;
-    let status: "running" | "advancing" | "attention" | "error" | null = null;
-    const rank = (v: "running" | "advancing" | "attention" | "error" | null): number =>
-      v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
-    for (const topic of topics) {
-      const chain = ctx.store.getSupervisorChain(topic.id);
-      if (!chain) {
-        continue;
-      }
-      const todos = ctx.topicService.getTopicTodos(topic.id);
-      const open = countOpenTodos(todos);
-      let topicStatus: "running" | "advancing" | "attention" | "error" | null = null;
-      if (chain.supervisor_state === "error") {
-        topicStatus = "error";
-      } else if (chain.supervisor_state === "attention") {
-        topicStatus = "attention";
-        attentionCount += 1;
-      } else if (open > 0 && chain.stopped_until_user !== 1) {
-        topicStatus = "advancing";
-      }
-      if (rank(topicStatus) > rank(status)) {
-        status = topicStatus;
-      }
-    }
-    return {
-      id: session.id,
-      name: session.title,
-      cwd: session.cwd,
-      topicCount: topics.length,
-      lastActiveAt: session.last_active_at,
-      chainStatus: status,
-      chainAttentionCount: attentionCount,
-    };
-  });
 }
 
 /** Merge a patch into config.json on disk (preserves unknown keys). */
@@ -208,8 +154,6 @@ function topicSummary(ctx: AppContext, topicId: string): Record<string, unknown>
   };
 }
 
-type ChainUiStatus = "running" | "advancing" | "attention" | "error" | null;
-
 function computeTopicChainStatus(input: {
   ctx: AppContext;
   topicId: string;
@@ -220,22 +164,13 @@ function computeTopicChainStatus(input: {
   if (!chain) {
     return null;
   }
-  const todos = ctx.topicService.getTopicTodos(topicId);
-  const open = countOpenTodos(todos);
-  const chainActive = open > 0 && chain.stopped_until_user !== 1;
-  if (!chainActive && chain.supervisor_state !== "attention" && chain.supervisor_state !== "error") {
-    return null;
-  }
-  if (chain.supervisor_state === "error") {
-    return "error";
-  }
-  if (chain.supervisor_state === "attention") {
-    return "attention";
-  }
-  if (runningTurn) {
-    return "running";
-  }
-  return chainActive ? "advancing" : null;
+  return computeChainUiStatus({
+    openTodoCount: countOpenTodos(ctx.topicService.getTopicTodos(topicId)),
+    stoppedUntilUser: chain.stopped_until_user === 1,
+    supervisorState: chain.supervisor_state,
+    runningTurn,
+    showInactiveError: true,
+  });
 }
 
 function latestSupervisorOneLine(ctx: AppContext, topicId: string): string | null {
@@ -373,7 +308,7 @@ export async function handleRest(
           })
           .filter((item): item is NonNullable<typeof item> => item !== null);
         const rank = (v: ChainUiStatus): number =>
-          v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
+          v === "error" ? 5 : v === "attention" ? 4 : v === "running" ? 3 : v === "advancing" ? 2 : v === "parked" ? 1 : 0;
         const mostSevere = topics.reduce<ChainUiStatus>(
           (best, item) => (rank(item.status) > rank(best) ? item.status : best),
           null,
@@ -385,22 +320,15 @@ export async function handleRest(
           topics,
         };
       });
-      const active = workspaces.filter((ws) => ws.topics.length > 0);
-      const rank = (v: ChainUiStatus): number =>
-        v === "error" ? 4 : v === "attention" ? 3 : v === "running" ? 2 : v === "advancing" ? 1 : 0;
-      const mostSevere = active.reduce<ChainUiStatus>(
-        (best, ws) => (rank(ws.status) > rank(best) ? ws.status : best),
-        null,
-      );
-      const attentionTopicCount = active.reduce(
-        (sum, ws) => sum + ws.topics.filter((tp) => tp.status === "attention").length,
-        0,
+      const listed = workspaces.filter((ws) => ws.topics.length > 0);
+      const { mostSevere, activeWorkspaceCount, attentionTopicCount } = summarizePatrolWorkspaces(
+        listed.map((ws) => ({ status: ws.status, topics: ws.topics })),
       );
       return json({
         mostSevere,
-        activeWorkspaceCount: active.length,
+        activeWorkspaceCount,
         attentionTopicCount,
-        workspaces: active,
+        workspaces: listed,
       });
     }
     if (path === "/api/ui-state" && method === "PUT") {
@@ -886,6 +814,23 @@ export async function handleRest(
         tasks,
         decisions,
       });
+    }
+    const topicSupervisorPark = path.match(/^\/api\/topics\/([^/]+)\/supervisor\/park$/);
+    if (topicSupervisorPark && method === "POST") {
+      const topicId = topicSupervisorPark[1];
+      const topic = ctx.store.getTopic(topicId);
+      if (!topic) {
+        return jsonError("topic not found", 404);
+      }
+      parkSupervisorChain({
+        ctx,
+        hub,
+        sessionId: topic.session_id,
+        topicId,
+        observation: "parked by user",
+        model: "user",
+      });
+      return json({ ok: true });
     }
 
     // ---- Provider quotas ----

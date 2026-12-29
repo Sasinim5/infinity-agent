@@ -3,10 +3,12 @@ import {
   collectChainTaskSignals,
   collectUnsteeredFailureSignals,
   planSupervisorAction,
+  shouldParkChain,
   type SupervisorHealthOutput,
   type SupervisorPlanConfig,
   type SupervisorSnapshot,
 } from "../src/server/supervisorPlan";
+import { computeChainUiStatus, summarizePatrolWorkspaces } from "../src/server/sessionSummaries";
 
 const cfg: SupervisorPlanConfig = {
   debounceSeconds: 30,
@@ -759,5 +761,68 @@ describe("no-todo turn end", () => {
     );
     expect(planned.continuationMessage).not.toBeNull();
     expect(planned.noticeMessage).toBeNull();
+  });
+});
+
+describe("patrol status helpers", () => {
+  test("computes parked vs advancing from chain state", () => {
+    expect(
+      computeChainUiStatus({
+        openTodoCount: 2,
+        stoppedUntilUser: false,
+        supervisorState: "ok",
+        runningTurn: false,
+      }),
+    ).toBe("advancing");
+    expect(
+      computeChainUiStatus({
+        openTodoCount: 2,
+        stoppedUntilUser: true,
+        supervisorState: "ok",
+        runningTurn: false,
+      }),
+    ).toBe("parked");
+  });
+
+  test("summary ranking excludes parked from active counts", () => {
+    const summary = summarizePatrolWorkspaces([
+      { status: "parked", topics: [{ status: "parked" }] },
+      { status: "attention", topics: [{ status: "attention" }, { status: "parked" }] },
+    ]);
+    expect(summary.activeWorkspaceCount).toBe(1);
+    expect(summary.attentionTopicCount).toBe(1);
+    expect(summary.mostSevere).toBe("attention");
+  });
+});
+
+describe("chain parking threshold helper", () => {
+  test("parks only when idle beyond threshold with open todos and no busy work", () => {
+    expect(
+      shouldParkChain({
+        idleMs: 31 * 60_000,
+        thresholdMs: 30 * 60_000,
+        hasOpenTodos: true,
+        busy: false,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldParkChain({
+        idleMs: 29 * 60_000,
+        thresholdMs: 30 * 60_000,
+        hasOpenTodos: true,
+        busy: false,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldParkChain({
+        idleMs: 31 * 60_000,
+        thresholdMs: 30 * 60_000,
+        hasOpenTodos: true,
+        busy: true,
+        stoppedUntilUser: false,
+      }),
+    ).toBe(false);
   });
 });
