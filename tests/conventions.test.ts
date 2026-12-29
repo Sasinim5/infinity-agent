@@ -8,6 +8,7 @@ import {
   matchesAppliesTo,
   normalizeConventionPathKey,
   parseAppliesToPattern,
+  renderConventionNoteLine,
   rankAndSelectConventions,
   sameAppliesToSet,
 } from "../src/memory/conventions";
@@ -115,6 +116,31 @@ describe("matchesAppliesTo", () => {
       }),
     ).toBe(false);
   });
+
+  test("matches tool and ext values case-insensitively on every platform", () => {
+    const cwd = "D:\\repo";
+    expect(
+      matchesAppliesTo(["ext:.TS"], {
+        toolName: "read_file",
+        paths: ["main.ts"],
+        cwd,
+      }),
+    ).toBe(true);
+    expect(
+      matchesAppliesTo(["ext:.TS"], {
+        toolName: "read_file",
+        paths: ["main.TS"],
+        cwd,
+      }),
+    ).toBe(true);
+    expect(
+      matchesAppliesTo(["tool:MyTool"], {
+        toolName: "mytool",
+        paths: [],
+        cwd,
+      }),
+    ).toBe(true);
+  });
 });
 
 describe("pattern parser and comparison", () => {
@@ -133,6 +159,14 @@ describe("pattern parser and comparison", () => {
   test("compares applies_to by canonical forms", () => {
     expect(sameAppliesToSet(["tool:Read_File", "Ext:.TS"], ["ext:.ts", "TOOL:read_file"])).toBe(true);
     expect(sameAppliesToSet(["ext:.ts"], ["../x/**"])).toBe(false);
+  });
+
+  test("does not treat subset as same applies_to set", () => {
+    expect(sameAppliesToSet(["ext:.ts", "ext:.js"], ["ext:.ts"])).toBe(false);
+  });
+
+  test("does not treat ext and glob as the same set", () => {
+    expect(sameAppliesToSet(["ext:.ts"], ["src/**/*.ts"])).toBe(false);
   });
 });
 
@@ -173,7 +207,13 @@ describe("rankAndSelectConventions", () => {
   });
 
   test("limits candidates with the 500-token sub-budget", () => {
-    const long = "x".repeat(780);
+    const long = "x".repeat(660);
+    const perInjectionTokenBudget = 10_000;
+    const perRunRemainingTokenBudget = 10_000;
+    const candidateLine = (id: number, suffix: string) =>
+      estimateTokens(`${renderConventionNoteLine({ id, status: "proposed", content: `${long}${suffix}` })}\n`);
+    const twoLineCost = candidateLine(32, "c") + candidateLine(31, "b");
+    const threeLineCost = twoLineCost + candidateLine(30, "a");
     const out = rankAndSelectConventions({
       candidates: [
         {
@@ -207,10 +247,14 @@ describe("rankAndSelectConventions", () => {
           failCount: 0,
         },
       ],
-      perInjectionTokenBudget: 10_000,
-      perRunRemainingTokenBudget: 10_000,
+      perInjectionTokenBudget,
+      perRunRemainingTokenBudget,
       headerTokenCost: headerCost,
     });
+    expect(twoLineCost).toBeLessThanOrEqual(500);
+    expect(threeLineCost).toBeGreaterThan(500);
+    expect(perInjectionTokenBudget - headerCost).toBeGreaterThanOrEqual(threeLineCost);
+    expect(perRunRemainingTokenBudget - headerCost).toBeGreaterThanOrEqual(threeLineCost);
     expect(out.selected.map((x) => x.id)).toEqual([32, 31]);
   });
 
@@ -247,6 +291,38 @@ describe("rankAndSelectConventions", () => {
     expect(largeLineTokens).toBeGreaterThan(headerCost + smallLineTokens);
     expect(out.selected.map((x) => x.id)).toEqual([41]);
     expect(out.usedTokens).toBe(headerCost + smallLineTokens);
+  });
+
+  test("dedupes already-injected ids and returns remaining candidates", () => {
+    const out = rankAndSelectConventions({
+      candidates: [
+        {
+          id: 50,
+          scope: "project",
+          status: "confirmed",
+          content: "highest priority",
+          appliesTo: ["tool:read_file"],
+          hits: [{ pattern: "tool:read_file", kind: "tool", toolName: "read_file" }],
+          successCount: 0,
+          failCount: 0,
+        },
+        {
+          id: 49,
+          scope: "project",
+          status: "confirmed",
+          content: "next item",
+          appliesTo: ["tool:read_file"],
+          hits: [{ pattern: "tool:read_file", kind: "tool", toolName: "read_file" }],
+          successCount: 0,
+          failCount: 0,
+        },
+      ],
+      alreadyInjectedIds: new Set([50]),
+      perInjectionTokenBudget: 10_000,
+      perRunRemainingTokenBudget: 10_000,
+      headerTokenCost: headerCost,
+    });
+    expect(out.selected.map((x) => x.id)).toEqual([49]);
   });
 });
 
