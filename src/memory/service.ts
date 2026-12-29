@@ -1280,9 +1280,6 @@ export class MemoryService {
     const toCandidate = this.store.db.query(
       "UPDATE facts SET status = 'proposed' WHERE id = ?1 AND type = 'convention' AND status = 'confirmed' AND valid_to IS NULL",
     );
-    const toConfirmed = this.store.db.query(
-      "UPDATE facts SET status = 'confirmed' WHERE id = ?1 AND type = 'convention' AND status != 'confirmed' AND valid_to IS NULL",
-    );
     this.store.db.transaction(() => {
       for (const id of cleaned) {
         increment.run(id);
@@ -1298,21 +1295,12 @@ export class MemoryService {
         }
         if (
           row.status === "confirmed" &&
-          row.fail_count >= 3 &&
-          row.fail_count > row.success_count
+          row.fail_count >= 5 &&
+          row.fail_count > 2 * row.success_count
         ) {
           toCandidate.run(id);
           console.log(`[memory] convention #${id} moved to proposed after repeated failures`);
           continue;
-        }
-        if (
-          row.scope === "project" &&
-          row.status !== "confirmed" &&
-          row.success_count >= 3 &&
-          row.fail_count === 0
-        ) {
-          toConfirmed.run(id);
-          console.log(`[memory] convention #${id} auto-confirmed from successful reuse`);
         }
       }
     })();

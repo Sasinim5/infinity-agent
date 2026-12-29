@@ -819,6 +819,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       } else if (images.length > 0) {
         output += `\n[${images.length} image(s) from this tool are attached in the following message]`;
       }
+      const outputForEvent = output;
       if (options.conventions) {
         if (isMutatingToolCall(call.function.name) && options.conventions.onOutcome) {
           const outcome = new Set<number>();
@@ -894,7 +895,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         callId: call.id,
         name: call.function.name,
         argumentsText: call.function.arguments,
-        result: output,
+        result: outputForEvent,
         isError: result.isError,
         durationMs: result.durationMs,
       });

@@ -1940,7 +1940,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           if (invalid) {
             throw new Error(`invalid applies_to pattern: ${invalid}`);
           }
-          if (!evidenceArg.trim()) {
+          if (!(evidenceArg ?? "").trim()) {
             throw new Error("type=convention requires non-empty evidence");
           }
         }
