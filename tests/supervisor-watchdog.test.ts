@@ -13,6 +13,8 @@ import {
   createSupervisorSemaphore,
   isParkSupervisorChainNoop,
   isSupervisorResultCurrent,
+  shouldStartSupervisorCheck,
+  supervisorStaleReason,
 } from "../src/server/ws";
 
 const cfg: SupervisorPlanConfig = {
@@ -878,29 +880,101 @@ describe("supervisor watchdog helpers", () => {
     let peak = 0;
     const enterOrder: number[] = [];
     const gates: Array<() => void> = [];
+    const entered: Array<{ promise: Promise<void>; resolve: () => void }> = [];
+    for (let i = 0; i < 4; i += 1) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      entered.push({ promise, resolve });
+    }
     const tasks = [0, 1, 2, 3].map((id) =>
       sem.run(async () => {
         enterOrder.push(id);
         active += 1;
         peak = Math.max(peak, active);
+        entered[id]?.resolve();
         await new Promise<void>((resolve) => {
           gates[id] = resolve;
         });
         active -= 1;
       }),
     );
-    await Promise.resolve();
+    await Promise.all([entered[0]!.promise, entered[1]!.promise]);
     expect(enterOrder).toEqual([0, 1]);
     gates[0]?.();
-    await Promise.resolve();
+    await entered[2]!.promise;
     expect(enterOrder).toEqual([0, 1, 2]);
     gates[1]?.();
-    await Promise.resolve();
+    await entered[3]!.promise;
     expect(enterOrder).toEqual([0, 1, 2, 3]);
     gates[2]?.();
     gates[3]?.();
     await Promise.all(tasks);
     expect(peak).toBe(2);
+  });
+
+  test("stale reason helper classifies mismatch cause", () => {
+    expect(
+      supervisorStaleReason({
+        capturedGeneration: 3,
+        currentGeneration: 3,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: true,
+      }),
+    ).toBeNull();
+    expect(
+      supervisorStaleReason({
+        capturedGeneration: 3,
+        currentGeneration: 4,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: true,
+      }),
+    ).toBe("generation_changed");
+    expect(
+      supervisorStaleReason({
+        capturedGeneration: 3,
+        currentGeneration: 3,
+        capturedChainId: "c1",
+        currentChainId: "c2",
+        topicExists: true,
+      }),
+    ).toBe("chain_changed");
+    expect(
+      supervisorStaleReason({
+        capturedGeneration: 3,
+        currentGeneration: 3,
+        capturedChainId: "c1",
+        currentChainId: "c1",
+        topicExists: false,
+      }),
+    ).toBe("topic_missing");
+  });
+
+  test("generation-aware reentrancy allows only newer generation to replace marker", () => {
+    expect(
+      shouldStartSupervisorCheck({
+        runningCheckId: null,
+        runningGeneration: null,
+        currentGeneration: 10,
+      }),
+    ).toBe(true);
+    expect(
+      shouldStartSupervisorCheck({
+        runningCheckId: "check:1",
+        runningGeneration: 10,
+        currentGeneration: 10,
+      }),
+    ).toBe(false);
+    expect(
+      shouldStartSupervisorCheck({
+        runningCheckId: "check:1",
+        runningGeneration: 9,
+        currentGeneration: 10,
+      }),
+    ).toBe(true);
   });
 
   test("idempotent park helper only noops when memory and store are both parked", () => {
