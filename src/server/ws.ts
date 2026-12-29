@@ -532,6 +532,35 @@ export function parkSupervisorChain(input: {
   return true;
 }
 
+export function reconcilePersistedSupervisorChainsOnBoot(
+  ctx: AppContext,
+  hub: Hub,
+): void {
+  for (const row of ctx.store.listSupervisorChains()) {
+    if (row.stopped_until_user === 1) {
+      continue;
+    }
+    const key = chainKey(row.session_id, row.topic_id);
+    if (autoContinueChains.has(key)) {
+      continue;
+    }
+    const topic = ctx.store.getTopic(row.topic_id);
+    if (!topic || topic.session_id !== row.session_id) {
+      continue;
+    }
+    if (currentOpenTodos(topic).length === 0) {
+      continue;
+    }
+    parkSupervisorChain({
+      ctx,
+      hub,
+      sessionId: row.session_id,
+      topicId: row.topic_id,
+      observation: "server restarted; chain parked — send a message in this topic to resume",
+    });
+  }
+}
+
 function estimateTokenCount(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }

@@ -8,7 +8,7 @@ import { ToolRegistry } from "../tools";
 import { Hub, type WsData } from "./hub";
 import { ApprovalRegistry } from "./approvals";
 import { handleRest } from "./rest";
-import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot, tryAutoTaskVerifyTurn, startSupervisorWatchdog } from "./ws";
+import { bindApprovals, buildHello, handleWsMessage, activeTurnSnapshot, tryAutoTaskVerifyTurn, startSupervisorWatchdog, reconcilePersistedSupervisorChainsOnBoot } from "./ws";
 
 /**
  * Local-server auth (Jupyter-style): a random token gates the WS upgrade and
@@ -154,6 +154,7 @@ async function main(): Promise<void> {
   const approvals = new ApprovalRegistry(hub);
   bindApprovals(approvals);
   startSupervisorWatchdog(ctx, hub, approvals);
+  reconcilePersistedSupervisorChainsOnBoot(ctx, hub);
   ctx.emitConfigChanged = (keys) => {
     hub.broadcast({ type: "config.changed", keys });
   };

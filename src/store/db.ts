@@ -1651,6 +1651,12 @@ LIMIT ?3
       .get(topicId) as SupervisorChainRow | null);
   }
 
+  listSupervisorChains(): SupervisorChainRow[] {
+    return this.db
+      .query("SELECT * FROM supervisor_chains")
+      .all() as SupervisorChainRow[];
+  }
+
   upsertSupervisorChain(input: {
     topicId: string;
     sessionId: string;
