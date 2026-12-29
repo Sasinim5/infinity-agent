@@ -1500,6 +1500,7 @@ export class TaskService {
           }
         },
         conventions: {
+          cwd: taskCwd,
           lookup: ({ toolName, paths }) =>
             this.memoryService.lookupConventions({
               sessionCwd: taskCwd,

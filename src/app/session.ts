@@ -1204,6 +1204,7 @@ export class SessionRuntime {
             }
           },
           conventions: {
+            cwd: session.cwd,
             lookup: ({ toolName, paths }) =>
               memoryService.lookupConventions({
                 sessionCwd: session.cwd,

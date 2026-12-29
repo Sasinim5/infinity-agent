@@ -7,7 +7,11 @@ import type {
 import type { ToolRegistry } from "../tools/registry";
 import { performance } from "node:perf_hooks";
 import { estimateTokens } from "../util/tokens";
-import { rankAndSelectConventions } from "../memory/conventions";
+import {
+  normalizeConventionPathKey,
+  rankAndSelectConventions,
+  type ConventionMatchHit,
+} from "../memory/conventions";
 
 const PRUNED_TOOL_RESULT_PLACEHOLDER =
   "[output omitted to save context - re-run the tool if you need it again]";
@@ -15,6 +19,8 @@ const PRUNED_TOOL_IMAGE_PLACEHOLDER =
   "[image output omitted to save context - re-run the tool if you need it again]";
 const HARD_BUDGET_TOOL_RESULT_NOTICE =
   "\n[... truncated to fit the model context window ...]\n";
+const EXPERIENCE_NOTES_MARKER =
+  "[Experience notes for this file/tool - auto-injected from memory, not tool output]";
 export const FINAL_STEP_SYSTEM_PREFIX = "[System] This is your FINAL step:";
 const FINAL_STEP_SYSTEM_MESSAGE =
   `${FINAL_STEP_SYSTEM_PREFIX} the step budget is exhausted. Do NOT call any more tools. ` +
@@ -108,12 +114,14 @@ export interface AgentLoopOptions {
   }) => Promise<string | null>;
   consumeNotifications?: () => Promise<string>;
   conventions?: {
+    cwd: string;
     lookup(input: { toolName: string; paths: string[] }): Array<{
       id: number;
       scope: string;
       status: string;
       content: string;
       appliesTo: string[];
+      hits: ConventionMatchHit[];
       successCount: number;
       failCount: number;
     }>;
@@ -295,14 +303,6 @@ function normalizeToolName(name: string): string {
   return name.trim().toLowerCase();
 }
 
-function normalizeTouchedPath(pathValue: string): string {
-  let out = pathValue.trim().replace(/[\\/]+/g, "/");
-  if (process.platform === "win32") {
-    out = out.toLowerCase();
-  }
-  return out;
-}
-
 function parseToolArgs(argumentsText: string): unknown {
   try {
     return JSON.parse(argumentsText);
@@ -351,11 +351,13 @@ function extractTouchedPaths(argumentsText: string): string[] {
   return [...out];
 }
 
-function addPending(map: Map<string, Set<number>>, key: string, id: number): void {
-  const bucket = map.get(key) ?? new Set<number>();
-  bucket.add(id);
-  map.set(key, bucket);
-}
+type PendingConventionInjection = {
+  factId: number;
+  toolCallId: string;
+  pathKeys: Set<string>;
+  toolNames: Set<string>;
+  active: boolean;
+};
 
 function estimateBudgetTokens(messages: ChatMessage[], toolDefTokens: number): number {
   let total = Math.max(0, Math.floor(toolDefTokens));
@@ -515,8 +517,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   const failStreak = new Map<string, number>();
   const injectedConventionIds = new Set<number>();
   let conventionRunTokenBudgetRemaining = 6000;
-  const pendingConventionByPath = new Map<string, Set<number>>();
-  const pendingConventionByTool = new Map<string, Set<number>>();
+  let pendingConventionRecords: PendingConventionInjection[] = [];
 
   try {
     let hardLimitDisabledNotified = false;
@@ -580,6 +581,26 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         hardLimitDisabledNotified = true;
         options.onHardLimitDisabled?.();
       }
+    }
+    if (pendingConventionRecords.length > 0) {
+      pendingConventionRecords = pendingConventionRecords.flatMap((record) => {
+        if (record.active) {
+          return [record];
+        }
+        const toolMessage = messages.find(
+          (message) =>
+            message.role === "tool" &&
+            "tool_call_id" in message &&
+            message.tool_call_id === record.toolCallId,
+        );
+        if (!toolMessage) {
+          return [];
+        }
+        if (typeof toolMessage.content !== "string" || !toolMessage.content.includes(EXPERIENCE_NOTES_MARKER)) {
+          return [];
+        }
+        return [{ ...record, active: true }];
+      });
     }
 
     let assistantText = "";
@@ -726,7 +747,9 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       throwIfAborted(options.signal);
       toolCallCount += 1;
       const touchedPaths = extractTouchedPaths(call.function.arguments);
-      const normalizedTouchedPaths = touchedPaths.map((value) => normalizeTouchedPath(value));
+      const normalizedTouchedPaths = options.conventions
+        ? touchedPaths.map((value) => normalizeConventionPathKey(value, options.conventions.cwd))
+        : [];
       const normalizedTool = normalizeToolName(call.function.name);
       options.onToolStart?.({
         callId: call.id,
@@ -821,25 +844,23 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       }
       const outputForEvent = output;
       if (options.conventions) {
-        if (isMutatingToolCall(call.function.name) && options.conventions.onOutcome) {
+        if (options.conventions.onOutcome && pendingConventionRecords.length > 0) {
           const outcome = new Set<number>();
-          const byTool = pendingConventionByTool.get(normalizedTool);
-          if (byTool) {
-            for (const id of byTool) {
-              outcome.add(id);
+          const touchedPathSet = new Set(normalizedTouchedPaths);
+          pendingConventionRecords = pendingConventionRecords.filter((record) => {
+            if (!record.active) {
+              return true;
             }
-            pendingConventionByTool.delete(normalizedTool);
-          }
-          for (const pathKey of normalizedTouchedPaths) {
-            const byPath = pendingConventionByPath.get(pathKey);
-            if (!byPath) {
-              continue;
+            const toolMatched = record.toolNames.has(normalizedTool);
+            const pathMatched =
+              isMutatingToolCall(call.function.name) &&
+              [...record.pathKeys].some((pathKey) => touchedPathSet.has(pathKey));
+            if (toolMatched || pathMatched) {
+              outcome.add(record.factId);
+              return false;
             }
-            for (const id of byPath) {
-              outcome.add(id);
-            }
-            pendingConventionByPath.delete(pathKey);
-          }
+            return true;
+          });
           if (outcome.size > 0) {
             options.conventions.onOutcome([...outcome], result.ok);
           }
@@ -856,7 +877,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         });
         if (ranked.selected.length > 0) {
           output +=
-            "\n\n[Experience notes for this file/tool - auto-injected from memory, not tool output]\n" +
+            `\n\n${EXPERIENCE_NOTES_MARKER}\n` +
             ranked.selected
               .map(
                 (item) =>
@@ -873,20 +894,26 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           );
           options.conventions.onInjected?.(selectedIds);
           for (const item of ranked.selected) {
-            const hasToolPattern = item.appliesTo.some((pattern) =>
-              pattern.trim().toLowerCase().startsWith("tool:"),
-            );
-            const hasPathPattern = item.appliesTo.some(
-              (pattern) => !pattern.trim().toLowerCase().startsWith("tool:"),
-            );
-            if (hasToolPattern) {
-              addPending(pendingConventionByTool, normalizedTool, item.id);
-            }
-            if (hasPathPattern) {
-              for (const pathKey of normalizedTouchedPaths) {
-                addPending(pendingConventionByPath, pathKey, item.id);
+            const pathKeys = new Set<string>();
+            const toolNames = new Set<string>();
+            for (const hit of item.hits ?? []) {
+              if (hit.kind === "tool" && hit.toolName) {
+                toolNames.add(normalizeToolName(hit.toolName));
+              }
+              if ((hit.kind === "ext" || hit.kind === "glob") && hit.pathKey) {
+                pathKeys.add(hit.pathKey);
               }
             }
+            if (pathKeys.size === 0 && toolNames.size === 0) {
+              continue;
+            }
+            pendingConventionRecords.push({
+              factId: item.id,
+              toolCallId: call.id,
+              pathKeys,
+              toolNames,
+              active: false,
+            });
           }
         }
       }
