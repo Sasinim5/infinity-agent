@@ -106,16 +106,6 @@ export function matchesAppliesTo(patterns: string[], input: ConventionMatchInput
   if (patterns.length === 0) {
     return false;
   }
-
-  export function overlapsAppliesTo(left: string[], right: string[]): boolean {
-    const leftSet = new Set(left.map((item) => normalizeCase(item.trim())));
-    for (const item of right) {
-      if (leftSet.has(normalizeCase(item.trim()))) {
-        return true;
-      }
-    }
-    return false;
-  }
   const normalizedTool = normalizeCase(input.toolName.trim());
   const relPaths = input.paths.map((pathValue) => toWorkspaceRelativePath(pathValue, input.cwd));
   for (const rawPattern of patterns) {
@@ -143,6 +133,16 @@ export function matchesAppliesTo(patterns: string[], input: ConventionMatchInput
     }
     const matcher = globToRegex(normalizeSlashes(pattern));
     if (relPaths.some((pathValue) => matcher.test(normalizeSlashes(pathValue)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function overlapsAppliesTo(left: string[], right: string[]): boolean {
+  const leftSet = new Set(left.map((item) => normalizeCase(item.trim())));
+  for (const item of right) {
+    if (leftSet.has(normalizeCase(item.trim()))) {
       return true;
     }
   }
