@@ -2439,30 +2439,34 @@ async function runTurn(
   hub.broadcast({ type: "memory.changed", sessionId });
   hub.broadcast({ type: "kb.changed", sessionId });
 
-  const topic = forceTopic ?? runtime.state.currentTopic;
-  if (!topic) {
+  const turnTopicId = forceTopic?.id ?? resolvedTopicIdThisTurn;
+  if (!turnTopicId) {
     return;
   }
-  markChainActivity(sessionId, topic.id);
-  broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
+  const turnTopic = ctx.store.getTopic(turnTopicId);
+  if (!turnTopic || turnTopic.session_id !== sessionId) {
+    return;
+  }
+  markChainActivity(sessionId, turnTopicId);
+  broadcastSupervisorChanged(ctx, hub, sessionId, turnTopicId);
   // Auto-verify fallback: a task that finished while this topic was busy had
   // its auto-verify turn refused (tryAutoTaskVerifyTurn → busy). Its inbox
   // notice is injected mid-turn when possible; if it is still pending_review
   // once the turn ends, start the verification turn now. Once per task id so
   // a verify turn that skips task_verify can never loop. Not after a user Stop.
   if (!endedByUserStop && ctx.config.tasks.autoVerify) {
-    scheduleAutoVerifyFallback(ctx, hub, approvals, sessionId, topic.id);
+    scheduleAutoVerifyFallback(ctx, hub, approvals, sessionId, turnTopicId);
   }
-  const chainK = chainKey(sessionId, topic.id);
-  const turnUserMessageId = ctx.store.getLastUserMessageId(topic.id);
-  const progressSummary = summarizeTurnProgress(ctx, topic.id, turnUserMessageId);
+  const chainK = chainKey(sessionId, turnTopicId);
+  const turnUserMessageId = ctx.store.getLastUserMessageId(turnTopicId);
+  const progressSummary = summarizeTurnProgress(ctx, turnTopicId, turnUserMessageId);
   const abnormalTurn = endedByWatchdog || endedByUserStop;
   if (abnormalTurn && progressSummary) {
     const header = endedByWatchdog
       ? "[Watchdog] The previous turn was ended after a stalled model request."
       : "[System] The previous turn was stopped.";
     const noticeText = `${header} Work already done in that turn: ${progressSummary}`;
-    appendSupervisorNotice(ctx, hub, topic, noticeText, {
+    appendSupervisorNotice(ctx, hub, turnTopic, noticeText, {
       watchdogEnded: endedByWatchdog,
       userStopped: endedByUserStop,
       turnId,
@@ -2471,7 +2475,7 @@ async function runTurn(
   }
   // Fallback: the topic was only resolved during the turn (new/switched
   // topic), so no chain was opened up front — open it now.
-  const fallbackTopicId = forceTopic?.id ?? resolvedTopicIdThisTurn;
+  const fallbackTopicId = turnTopicId;
   if (
     !errorText &&
     origin === "user" &&
@@ -2488,19 +2492,19 @@ async function runTurn(
   // Manual Stop means stop: the user-origin reset above must not re-arm the
   // chain, and the supervisor must not auto-continue into the next todo.
   if (active?.userStopped) {
-    stopChainUntilNextUser(sessionId, topic.id);
-    cancelCountdown(sessionId, topic.id);
-    ctx.store.patchSupervisorChain(topic.id, { stoppedUntilUser: true });
-    broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
+    stopChainUntilNextUser(sessionId, turnTopicId);
+    cancelCountdown(sessionId, turnTopicId);
+    ctx.store.patchSupervisorChain(turnTopicId, { stoppedUntilUser: true });
+    broadcastSupervisorChanged(ctx, hub, sessionId, turnTopicId);
     return;
   }
 
-  const chain = getOrCreateChain(sessionId, topic.id);
-  const progress = buildTodoProgressSnapshot(parseTopicTodos(topic));
-  const afterTodos = ctx.topicService.getTopicTodos(topic.id);
+  const chain = getOrCreateChain(sessionId, turnTopicId);
+  const progress = buildTodoProgressSnapshot(parseTopicTodos(turnTopic));
+  const afterTodos = ctx.topicService.getTopicTodos(turnTopicId);
   const afterTodoFingerprint = todoStatusFingerprint(afterTodos);
   const todoChanged =
-    beforeTopicId === topic.id &&
+    beforeTopicId === turnTopicId &&
     beforeTodoFingerprint !== null &&
     beforeTodoFingerprint !== afterTodoFingerprint;
   const todoCountProgressed =
@@ -2508,15 +2512,15 @@ async function runTurn(
     (progress.completed !== autoContinueMeta.before.completed ||
       progress.total !== autoContinueMeta.before.total);
   const progressMade = successfulToolCalls >= 1 || todoChanged || todoCountProgressed;
-  const chainRowAfterTurn = ctx.store.getSupervisorChain(topic.id);
+  const chainRowAfterTurn = ctx.store.getSupervisorChain(turnTopicId);
   if (chainRowAfterTurn && chainRowAfterTurn.supervisor_state === "attention" && progressMade) {
-    ctx.store.patchSupervisorChain(topic.id, {
+    ctx.store.patchSupervisorChain(turnTopicId, {
       supervisorState: "ok",
       supervisorError: null,
     });
     ctx.store.addSupervisorDecision({
       sessionId,
-      topicId: topic.id,
+      topicId: turnTopicId,
       chainId: chainRowAfterTurn.chain_id,
       mode: "status_clear",
       status: "normal",
@@ -2527,14 +2531,14 @@ async function runTurn(
       inputTokens: null,
       outputTokens: null,
     });
-    broadcastSupervisorChanged(ctx, hub, sessionId, topic.id);
+    broadcastSupervisorChanged(ctx, hub, sessionId, turnTopicId);
   }
   if (!ctx.config.agent.autoContinue) {
     return;
   }
-  const currentChainId = ctx.store.getSupervisorChain(topic.id)?.chain_id ?? null;
+  const currentChainId = ctx.store.getSupervisorChain(turnTopicId)?.chain_id ?? null;
   const taskSignals = collectChainTaskSignals(
-    ctx.taskService.listTasks(sessionId).filter((task) => task.parent_topic_id === topic.id),
+    ctx.taskService.listTasks(sessionId).filter((task) => task.parent_topic_id === turnTopicId),
     currentChainId,
   );
   // No todos and nothing from the current chain to report: skip (no model call).
@@ -2553,7 +2557,7 @@ async function runTurn(
       ctx,
       hub,
       sessionId,
-      topicId: topic.id,
+      topicId: turnTopicId,
       observation: `auto-continue budget exhausted (${reason}); send a message to resume`,
       model: "system",
     });
@@ -2568,7 +2572,7 @@ async function runTurn(
     hub,
     approvals,
     session: runtime.session,
-    topic,
+    topic: turnTopic,
     chain,
     trigger: "turn_end",
     turnJustEnded: origin === "user" || origin === "system",
