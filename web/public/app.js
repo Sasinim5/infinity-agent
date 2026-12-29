@@ -1121,15 +1121,8 @@ function toggleSysTopics() {
 window.toggleSysTopics = toggleSysTopics;
 async function deleteTopic(ev, topicId, status) {
   ev.stopPropagation();
-  const stopFirstMsg = t('topics.stopFirst');
   if (status === 'running') {
-    const activeCurrent = topicId === curTopicId() && (hasActiveTurn(state.currentSessionId) || !!state.busy[state.currentSessionId]);
-    if (activeCurrent) {
-      abortTurn();
-      toast(stopFirstMsg, 'warn');
-      return;
-    }
-    toast(stopFirstMsg, 'warn');
+    toast(t('topics.stopFirst'), 'warn');
     return;
   }
   if (!confirm(t('topics.deleteConfirm'))) return;
