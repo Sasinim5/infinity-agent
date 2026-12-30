@@ -349,6 +349,30 @@ export function setSupervisorLongCallsForTest(
   }
   supervisorLongCalls.set(key, rows);
 }
+
+export function shouldPreserveParkedChainForAutoRoute(input: {
+  explicitTopic: boolean;
+  routerMode: "off" | "auto";
+  routeAction: "stay" | "create" | "switch";
+  stoppedUntilUser: boolean;
+}): boolean {
+  return (
+    !input.explicitTopic &&
+    input.routerMode === "auto" &&
+    input.routeAction !== "create" &&
+    input.stoppedUntilUser
+  );
+}
+
+export function setSupervisorQueuedUserMessageForTest(sessionId: string, queued: boolean): void {
+  if (queued) {
+    pendingSends.set(sessionId, [
+      { text: "test queued user input", topicId: null, origin: "user" },
+    ]);
+  } else {
+    pendingSends.delete(sessionId);
+  }
+}
 const chainLastActivityAt = new Map<string, number>();
 const supervisorCpuSamples = new Map<string, { sampledAtMs: number; totalCpuMs: number }>();
 const pendingProgressSummaries = new Map<string, string>();
@@ -1510,6 +1534,9 @@ function runSupervisorLocalPhase(input: {
       key,
       action: { id: action.id, reason: action.reason },
     });
+    // A target that vanished during synchronous revalidation is also handled
+    // for this check; the result phase must not probe it a second time.
+    handledCallIds.add(action.id);
     if (!termination.attempted) {
       if (termination.reason === "target_gone") {
         void ctx.logger.log("supervisor_terminate_skipped", {
@@ -1521,7 +1548,6 @@ function runSupervisorLocalPhase(input: {
       }
       continue;
     }
-    handledCallIds.add(action.id);
     if (termination.issued) {
       appendSupervisorNotice(ctx, hub, topic, `[巡查员] 已发出终止请求 ${action.id}: ${action.reason}`, {
         supervisorTermination: true,
@@ -1634,7 +1660,7 @@ export function runSupervisorLocalPhaseForTest(
   return runSupervisorLocalPhase(input);
 }
 
-async function runSupervisorHealthCheck(input: {
+export async function runSupervisorHealthCheck(input: {
   ctx: AppContext;
   hub: Hub;
   approvals: ApprovalRegistry;
@@ -2172,21 +2198,35 @@ async function runTurn(
   const startedToolCalls: Array<{ callId: string; name: string }> = [];
   const failureCounter = new Map<string, number>();
   const repeatedFailureSignals: string[] = [];
-  let chainOpenedForTopicId: string | null = null;
+  let chainResolvedForTopicId: string | null = null;
   let resolvedTopicIdThisTurn: string | null = forceTopic?.id ?? null;
-  const ensureUserChainOpenedForTopic = (resolvedTopicId: string | null): void => {
+  const ensureUserChainOpenedForTopic = (
+    resolvedTopicId: string | null,
+    routeAction: "stay" | "create" | "switch",
+  ): void => {
     if (resolvedTopicId) {
       resolvedTopicIdThisTurn = resolvedTopicId;
     }
-    if (origin !== "user" || !resolvedTopicId || resolvedTopicId === chainOpenedForTopicId) {
+    if (origin !== "user" || !resolvedTopicId || resolvedTopicId === chainResolvedForTopicId) {
       return;
     }
     const resolvedTopic = ctx.store.getTopic(resolvedTopicId);
     if (!resolvedTopic || resolvedTopic.session_id !== sessionId) {
       return;
     }
-    openSupervisorChainForTopic(ctx, sessionId, resolvedTopic.id, text);
-    chainOpenedForTopicId = resolvedTopic.id;
+    const parkedChain = ctx.store.getSupervisorChain(resolvedTopic.id);
+    const preserveParked = shouldPreserveParkedChainForAutoRoute({
+      explicitTopic: forceTopic !== null,
+      routerMode: ctx.config.router.mode,
+      routeAction,
+      stoppedUntilUser: parkedChain?.stopped_until_user === 1,
+    });
+    if (!preserveParked) {
+      openSupervisorChainForTopic(ctx, sessionId, resolvedTopic.id, text);
+    }
+    // Mark the resolved chain handled even when auto-routing intentionally
+    // preserves its parked state; the after-turn fallback must not reopen it.
+    chainResolvedForTopicId = resolvedTopic.id;
     remapActiveTurnTopic(sessionId, turnId, resolvedTopic.id);
     broadcastSupervisorChanged(ctx, hub, sessionId, resolvedTopic.id);
   };
@@ -2321,7 +2361,7 @@ async function runTurn(
       hub.broadcast({ type: "topics.changed", sessionId });
     },
     onTopicResolved: (info) => {
-      ensureUserChainOpenedForTopic(info.topicId);
+      ensureUserChainOpenedForTopic(info.topicId, info.action);
     },
     onMemoryInjected: (info) => {
       memoryItemCount = info.items.length;
@@ -2460,7 +2500,7 @@ async function runTurn(
 
   // Explicit-topic user turns open the chain before execution.
   if (origin === "user" && forceTopic) {
-    chainOpenedForTopicId = forceTopic.id;
+    chainResolvedForTopicId = forceTopic.id;
     resolvedTopicIdThisTurn = forceTopic.id;
     openSupervisorChainForTopic(ctx, sessionId, forceTopic.id, text);
   }
@@ -2582,13 +2622,13 @@ async function runTurn(
     !errorText &&
     origin === "user" &&
     fallbackTopicId &&
-    chainOpenedForTopicId !== fallbackTopicId &&
+    chainResolvedForTopicId !== fallbackTopicId &&
     !active?.userStopped
   ) {
     const fallbackTopic = ctx.store.getTopic(fallbackTopicId);
     if (fallbackTopic && fallbackTopic.session_id === sessionId) {
       openSupervisorChainForTopic(ctx, sessionId, fallbackTopic.id, text);
-      chainOpenedForTopicId = fallbackTopic.id;
+      chainResolvedForTopicId = fallbackTopic.id;
     }
   }
   // Manual Stop means stop: the user-origin reset above must not re-arm the

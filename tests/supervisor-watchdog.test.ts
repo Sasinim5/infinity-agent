@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   collectChainTaskSignals,
   collectUnsteeredFailureSignals,
@@ -15,19 +15,26 @@ import {
   createSupervisorSemaphore,
   isParkSupervisorChainNoop,
   isSupervisorResultCurrent,
+  parkSupervisorChain,
+  runSupervisorHealthCheck,
   runSupervisorLocalPhaseForTest,
   runSupervisorWatchdogScan,
   setSupervisorLongCallsForTest,
+  setSupervisorQueuedUserMessageForTest,
+  shouldPreserveParkedChainForAutoRoute,
   shouldStartSupervisorCheck,
   supervisorStaleReason,
   teardownSupervisorChainMemory,
 } from "../src/server/ws";
 import { parseTopicTodos } from "../src/topics/topics";
+import { ToolRegistry } from "../src/tools";
 
 const supervisorKeysToReset = new Set<string>();
+const supervisorSessionsToReset = new Set<string>();
 
 function trackSupervisorKey(sessionId: string, topicId: string): void {
   supervisorKeysToReset.add(`${sessionId}:${topicId}`);
+  supervisorSessionsToReset.add(sessionId);
 }
 
 afterEach(() => {
@@ -37,7 +44,12 @@ afterEach(() => {
       teardownSupervisorChainMemory(sessionId, topicId);
     }
   }
+  for (const sessionId of supervisorSessionsToReset) {
+    setSupervisorQueuedUserMessageForTest(sessionId, false);
+  }
   supervisorKeysToReset.clear();
+  supervisorSessionsToReset.clear();
+  mock.restore();
 });
 
 const cfg: SupervisorPlanConfig = {
@@ -1008,54 +1020,156 @@ describe("supervisor watchdog helpers", () => {
   });
 });
 
+describe("auto-routed parked chains", () => {
+  test("preserves existing parked topics without changing explicit or new-topic resumes", () => {
+    const base = {
+      explicitTopic: false,
+      routerMode: "auto" as const,
+      stoppedUntilUser: true,
+    };
+    expect(shouldPreserveParkedChainForAutoRoute({ ...base, routeAction: "stay" })).toBe(true);
+    expect(shouldPreserveParkedChainForAutoRoute({ ...base, routeAction: "switch" })).toBe(true);
+    expect(shouldPreserveParkedChainForAutoRoute({ ...base, routeAction: "create" })).toBe(false);
+    expect(
+      shouldPreserveParkedChainForAutoRoute({ ...base, routerMode: "off", routeAction: "stay" }),
+    ).toBe(false);
+    expect(
+      shouldPreserveParkedChainForAutoRoute({ ...base, explicitTopic: true, routeAction: "stay" }),
+    ).toBe(false);
+    expect(
+      shouldPreserveParkedChainForAutoRoute({ ...base, stoppedUntilUser: false, routeAction: "stay" }),
+    ).toBe(false);
+  });
+});
+
 function createLocalPhaseHarness(input?: {
+  idSuffix?: string;
   supervisorState?: "ok" | "attention" | "error";
   chainAbandonMinutes?: number;
+  openTodoCount?: number;
   taskCallIds?: string[];
+  taskCalls?: SupervisorSnapshot["runningCalls"];
   taskTerminateIssued?: boolean;
   includeRuntime?: boolean;
   runtimeAbortIssued?: boolean;
 }) {
-  const session = { id: "s1" } as unknown as { id: string };
-  const topic = { id: "t1", session_id: "s1", content: "- [ ] keep running" } as unknown as {
+  const suffix = input?.idSuffix ?? "";
+  const session = { id: `s1${suffix}` } as unknown as { id: string };
+  const openTodoCount = input?.openTodoCount ?? 1;
+  const topic = {
+    id: `t1${suffix}`,
+    session_id: session.id,
+    content: "",
+    todos_json: JSON.stringify(
+      Array.from({ length: openTodoCount }, (_, index) => ({
+        content: `keep running ${index + 1}`,
+        status: "pending",
+      })),
+    ),
+  } as unknown as {
     id: string;
     session_id: string;
     content: string;
+    todos_json: string;
   };
+  const key = `${session.id}:${topic.id}`;
+  trackSupervisorKey(session.id, topic.id);
   const chainRow = {
     chain_id: "c1",
     stopped_until_user: 0,
     supervisor_state: input?.supervisorState ?? "ok",
+    supervisor_error: null as string | null,
     goal_text: "goal",
   };
   const decisionModes: string[] = [];
+  const decisions: any[] = [];
   const terminationOrder: string[] = [];
+  const runtimeAbortCalls: string[] = [];
   const notices: string[] = [];
+  const broadcasts: any[] = [];
   const logs: Array<{ event: string; payload: Record<string, unknown> }> = [];
-  const taskCalls = (input?.taskCallIds ?? []).map((id) => ({ id }));
+  const metrics = { modelCalls: 0 };
+  let pendingApproval = false;
+  let runningTaskCount = 0;
+  let taskActivityTs: string | null = null;
+  let taskCalls: any[] = input?.taskCalls
+    ? [...input.taskCalls]
+    : (input?.taskCallIds ?? []).map((id) => ({ id }));
   const store = {
-    getSupervisorChain: () => chainRow,
+    getSession: () => session,
     getTopic: () => topic,
-    patchSupervisorChain: (_topicId: string, patch: { stoppedUntilUser?: boolean; supervisorState?: string }) => {
+    getSupervisorChain: () => chainRow,
+    patchSupervisorChain: (
+      _topicId: string,
+      patch: { stoppedUntilUser?: boolean; supervisorState?: string; supervisorError?: string | null },
+    ) => {
       if (typeof patch.stoppedUntilUser === "boolean") {
         chainRow.stopped_until_user = patch.stoppedUntilUser ? 1 : 0;
       }
       if (patch.supervisorState) {
         chainRow.supervisor_state = patch.supervisorState;
       }
+      if (patch.supervisorError !== undefined) {
+        chainRow.supervisor_error = patch.supervisorError;
+      }
     },
-    addSupervisorDecision: (decision: { mode: string }) => {
+    addSupervisorDecision: (decision: { mode: string; observations?: string[]; chainId?: string }) => {
       decisionModes.push(decision.mode);
+      decisions.push({
+        ...decision,
+        chain_id: decision.chainId ?? chainRow.chain_id,
+        observations_json: JSON.stringify(decision.observations ?? []),
+      });
     },
-    listSupervisorDecisions: () => [],
+    listSupervisorDecisions: (_topicId: string, limit = 50) =>
+      [...decisions].reverse().slice(0, limit),
     addMessage: (msg: { content: string }) => {
       notices.push(msg.content);
     },
+    db: {
+      query: (sql: string) => {
+        if (sql.includes("MAX(updated_at)")) {
+          return { get: () => ({ ts: taskActivityTs }) };
+        }
+        if (sql.includes("COUNT(*)") && sql.includes("FROM tasks")) {
+          return { get: () => ({ n: runningTaskCount }) };
+        }
+        if (sql.includes("SELECT DISTINCT") && sql.includes("FROM tasks")) {
+          return { all: () => [] };
+        }
+        throw new Error(`unexpected test query: ${sql}`);
+      },
+    },
   };
   const ctx = {
+    currentMainModel: "main",
+    getModel: () => ({
+      complete: async () => ({
+        text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}",
+      }),
+    }),
+    getSupervisorModel: () => ({
+      model: {
+        complete: async () => {
+          metrics.modelCalls += 1;
+          return {
+            text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}",
+          };
+        },
+      },
+      name: "supervisor",
+    }),
     store,
     config: {
-      watchdog: { chainAbandonMinutes: input?.chainAbandonMinutes ?? 2 },
+      watchdog: {
+        chainIdleSeconds: 120,
+        chainAbandonMinutes: input?.chainAbandonMinutes ?? 2,
+        patrolStartSeconds: 300,
+        modelHardMaxMinutes: 30,
+        modelSuspectSeconds: 180,
+        toolSuspectSeconds: 600,
+      },
+      agent: { autoContinueMaxMinutes: 360, autoContinueHardMaxTurns: 100 },
     },
     taskService: {
       listPatrolCalls: () => taskCalls,
@@ -1069,9 +1183,12 @@ function createLocalPhaseHarness(input?: {
         ? new Map<string, { abortModelRequest: (_topicId: string) => boolean }>()
         : new Map<string, { abortModelRequest: (_topicId: string) => boolean }>([
             [
-              "s1",
+              session.id,
               {
-                abortModelRequest: () => input?.runtimeAbortIssued ?? true,
+                abortModelRequest: (topicId: string) => {
+                  runtimeAbortCalls.push(topicId);
+                  return input?.runtimeAbortIssued ?? true;
+                },
               },
             ],
           ]),
@@ -1081,14 +1198,52 @@ function createLocalPhaseHarness(input?: {
         return Promise.resolve();
       },
     },
-  } as unknown as Parameters<typeof runSupervisorLocalPhaseForTest>[0]["ctx"];
+  } as any;
   const hub = {
-    broadcast: () => {},
+    broadcast: (event: any) => {
+      broadcasts.push(event);
+    },
   } as unknown as Parameters<typeof runSupervisorLocalPhaseForTest>[0]["hub"];
   const approvals = {
-    list: () => [],
+    list: () => (pendingApproval ? [{ sessionId: session.id }] : []),
   } as unknown as Parameters<typeof runSupervisorLocalPhaseForTest>[0]["approvals"];
-  return { ctx, hub, approvals, session, topic, chainRow, decisionModes, terminationOrder, notices, logs };
+  return {
+    ctx,
+    hub,
+    approvals,
+    session,
+    topic,
+    key,
+    chainRow,
+    decisionModes,
+    decisions,
+    terminationOrder,
+    runtimeAbortCalls,
+    notices,
+    broadcasts,
+    logs,
+    metrics,
+    setPendingApproval: (value: boolean) => {
+      pendingApproval = value;
+    },
+    setRunningTaskCount: (value: number) => {
+      runningTaskCount = value;
+    },
+    setTaskActivityTs: (value: string | null) => {
+      taskActivityTs = value;
+    },
+    setTaskCalls: (value: any[]) => {
+      taskCalls = value;
+    },
+  };
+}
+
+function expectNoSupervisorErrors(harness: { logs: Array<{ event: string }> }): void {
+  expect(
+    harness.logs.filter(
+      (entry) => entry.event === "supervisor_check_error" || entry.event === "supervisor_error",
+    ),
+  ).toEqual([]);
 }
 
 describe("watchdog entry regressions", () => {
@@ -1374,47 +1529,29 @@ describe("watchdog entry regressions", () => {
 
   test("watchdog scan blocks idle-progress checks while approvals/input/tasks are pending", async () => {
     const calls: any[] = [];
-    const session = { id: "s1_watchdog_gate" } as any;
-    const topic = {
-      id: "t1_watchdog_gate",
-      session_id: "s1_watchdog_gate",
-      content: "",
-      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
-    } as any;
-    trackSupervisorKey(session.id, topic.id);
-    expect(parseTopicTodos(topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
-    const baseCtx = {
-      store: {
-        getSession: () => session,
-        getTopic: () => topic,
-        getSupervisorChain: () => ({ chain_id: "c1", supervisor_state: "ok", goal_text: "goal", stopped_until_user: 0 }),
-      },
-      config: { watchdog: { chainIdleSeconds: 120 } },
-      taskService: { listPatrolCalls: () => [] },
-    } as any;
-    const hub = { broadcast: () => {} } as any;
-    const approvals = { list: () => [] } as any;
+    const harness = createLocalPhaseHarness({ idSuffix: "_watchdog_gate" });
+    expect(parseTopicTodos(harness.topic).filter((todo) => todo.status === "pending")).toHaveLength(1);
     const depsBase = {
       nowMs: () => 1_000_000,
-      candidateKeys: [`${session.id}:${topic.id}`],
-      chainByKey: () => ({ startedAt: 1_000_000 - 200_000, continuationTurns: 0, stoppedUntilUser: false }),
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 800_000, continuationTurns: 0, stoppedUntilUser: false }),
       runHealthCheck: async (input: any) => {
         calls.push(input);
       },
     };
-    await runSupervisorWatchdogScan(baseCtx, hub, approvals, {
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
       ...depsBase,
       hasPendingApproval: () => true,
       hasQueuedUserMessage: () => false,
       hasRunningOrQueuedTask: () => false,
     });
-    await runSupervisorWatchdogScan(baseCtx, hub, approvals, {
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
       ...depsBase,
       hasPendingApproval: () => false,
       hasQueuedUserMessage: () => true,
       hasRunningOrQueuedTask: () => false,
     });
-    await runSupervisorWatchdogScan(baseCtx, hub, approvals, {
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
       ...depsBase,
       hasPendingApproval: () => false,
       hasQueuedUserMessage: () => false,
@@ -1422,323 +1559,360 @@ describe("watchdog entry regressions", () => {
     });
     expect(calls.length).toBe(3);
     expect(calls.every((input) => input.trigger === "patrol" && input.idleProgressAllowed === false)).toBe(true);
+    expectNoSupervisorErrors(harness);
   });
 
   test("completed attention chain clears once through watchdog scan entry", async () => {
-    const chainRow = {
-      chain_id: "c1",
-      stopped_until_user: 0,
-      supervisor_state: "attention",
-      goal_text: "goal",
-      supervisor_error: null,
+    const harness = createLocalPhaseHarness({
+      idSuffix: "_status_clear",
+      supervisorState: "attention",
+      openTodoCount: 0,
+    });
+    const deps = {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
     };
-    const decisionModes: string[] = [];
-    const session = { id: "s1_status_clear" } as any;
-    const topic = { id: "t1_status_clear", session_id: "s1_status_clear", content: "" } as any;
-    trackSupervisorKey(session.id, topic.id);
-    const ctx = {
-      store: {
-        getSession: () => session,
-        getTopic: () => topic,
-        getSupervisorChain: () => chainRow,
-        patchSupervisorChain: (_topicId: string, patch: { supervisorState?: "ok" }) => {
-          if (patch.supervisorState) {
-            chainRow.supervisor_state = patch.supervisorState;
-          }
-        },
-        addSupervisorDecision: (decision: { mode: string }) => {
-          decisionModes.push(decision.mode);
-        },
-        db: {
-          query: () => ({
-            get: () => ({ n: 0 }),
-          }),
-        },
-      },
-      config: {
-        watchdog: {
-          chainIdleSeconds: 120,
-          chainAbandonMinutes: 2,
-          patrolStartSeconds: 300,
-          modelHardMaxMinutes: 30,
-          modelSuspectSeconds: 180,
-          toolSuspectSeconds: 600,
-        },
-        agent: { autoContinueMaxMinutes: 360, autoContinueHardMaxTurns: 100 },
-      },
-      taskService: { listPatrolCalls: () => [] },
-      logger: { log: async () => {} },
-      runtimes: new Map<string, { abortModelRequest: () => boolean }>(),
-    } as any;
-    const hub = { broadcast: () => {} } as any;
-    const approvals = { list: () => [] } as any;
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      nowMs: () => 1_000_000,
-      candidateKeys: [`${session.id}:${topic.id}`],
-      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
-    });
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      nowMs: () => 1_000_000,
-      candidateKeys: [`${session.id}:${topic.id}`],
-      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
-    });
-    expect(chainRow.supervisor_state).toBe("ok");
-    expect(decisionModes.filter((mode) => mode === "status_clear").length).toBe(1);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    expect(harness.chainRow.supervisor_state).toBe("ok");
+    expect(harness.decisionModes.filter((mode) => mode === "status_clear")).toHaveLength(1);
+    expect(
+      harness.broadcasts.filter(
+        (event) => event.type === "supervisor.changed" && event.topicId === harness.topic.id,
+      ),
+    ).toHaveLength(1);
+    expect(harness.metrics.modelCalls).toBe(0);
+    expectNoSupervisorErrors(harness);
   });
 
   test("long-call patrol still triggers one model check while idle-progress is blocked", async () => {
-    let modelCalls = 0;
-    const session = { id: "s1_long_call_blocked" } as any;
-    const topic = {
-      id: "t1_long_call_blocked",
-      session_id: "s1_long_call_blocked",
-      content: "",
-      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
-    } as any;
-    trackSupervisorKey(session.id, topic.id);
-    const ctx = {
-      currentMainModel: "main",
-      getModel: () => ({
-        complete: async () => ({ text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" }),
-      }),
-      getSupervisorModel: () => ({
-        model: {
-          complete: async () => {
-            modelCalls += 1;
-            return { text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" };
-          },
-        },
-        name: "supervisor",
-      }),
-      logger: { log: async () => {} },
-      store: {
-        getSession: () => session,
-        getTopic: () => topic,
-        getSupervisorChain: () => ({
-          chain_id: "c1",
-          stopped_until_user: 0,
-          supervisor_state: "ok",
-          goal_text: "goal",
-        }),
-        patchSupervisorChain: () => {},
-        addSupervisorDecision: () => {},
-        listSupervisorDecisions: () => [],
-        db: {
-          query: () => ({
-            get: () => ({ n: 0 }),
-          }),
-        },
+    const harness = createLocalPhaseHarness({ idSuffix: "_long_call_blocked" });
+    harness.setTaskCalls([
+      {
+        id: "task:1:model:slow",
+        kind: "model",
+        elapsedSeconds: 900,
+        secondsSinceOutput: 400,
+        startedAtMs: 1_000_000 - 900_000,
+        lastOutputAtMs: 1_000_000 - 400_000,
+        nextPatrolAt: null,
       },
-      config: {
-        watchdog: {
-          chainIdleSeconds: 120,
-          chainAbandonMinutes: 2,
-          patrolStartSeconds: 300,
-          modelHardMaxMinutes: 30,
-          modelSuspectSeconds: 180,
-          toolSuspectSeconds: 600,
-        },
-        agent: { autoContinueMaxMinutes: 360, autoContinueHardMaxTurns: 100 },
-      },
-      taskService: {
-        listPatrolCalls: () => [
-          {
-            id: "task:1:model:slow",
-            kind: "model",
-            elapsedSeconds: 900,
-            secondsSinceOutput: 400,
-            startedAtMs: 1_000_000 - 900_000,
-            lastOutputAtMs: 1_000_000 - 400_000,
-            nextPatrolAt: null,
-          },
-        ],
-      },
-      runtimes: new Map<string, { abortModelRequest: () => boolean }>(),
-    } as any;
-    const hub = { broadcast: () => {} } as any;
-    const approvals = { list: () => [{ sessionId: session.id }] } as any;
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
+    ]);
+    harness.setPendingApproval(true);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
       nowMs: () => 1_000_000,
-      candidateKeys: [`${session.id}:${topic.id}`],
+      candidateKeys: [harness.key],
       chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
-      hasPendingApproval: () => true,
-      hasQueuedUserMessage: () => false,
-      hasRunningOrQueuedTask: () => false,
     });
-    expect(modelCalls).toBe(1);
+    expect(harness.metrics.modelCalls).toBe(1);
+    expect(harness.chainRow.stopped_until_user).toBe(0);
+    expect(harness.decisionModes).not.toContain("parked");
+    expectNoSupervisorErrors(harness);
   });
 
-  test("idle checks with pending approval, queued input, or healthy sub-task do not call model", async () => {
-    let modelCalls = 0;
-    const session = { id: "s1_idle_dedupe" } as any;
-    const topic = {
-      id: "t1_idle_dedupe",
-      session_id: "s1_idle_dedupe",
-      content: "",
-      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
-    } as any;
-    trackSupervisorKey(session.id, topic.id);
-    expect(parseTopicTodos(topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
-    const ctx = {
-      currentMainModel: "main",
-      getModel: () => ({
-        complete: async () => ({ text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" }),
-      }),
-      getSupervisorModel: () => ({
-        model: {
-          complete: async () => {
-            modelCalls += 1;
-            return { text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" };
-          },
-        },
-        name: "supervisor",
-      }),
-      logger: { log: async () => {} },
-      store: {
-        getSession: () => session,
-        getTopic: () => topic,
-        getSupervisorChain: () => ({
-          chain_id: "c1",
-          stopped_until_user: 0,
-          supervisor_state: "ok",
-          goal_text: "goal",
-        }),
-        patchSupervisorChain: () => {},
-        addSupervisorDecision: () => {},
-        listSupervisorDecisions: () => [],
-        db: {
-          query: () => ({
-            get: () => ({ n: 0 }),
-          }),
-        },
-      },
-      config: {
-        watchdog: {
-          chainIdleSeconds: 120,
-          chainAbandonMinutes: 30,
-          patrolStartSeconds: 300,
-          modelHardMaxMinutes: 30,
-          modelSuspectSeconds: 180,
-          toolSuspectSeconds: 600,
-        },
-        agent: { autoContinueMaxMinutes: 360, autoContinueHardMaxTurns: 100 },
-      },
-      taskService: { listPatrolCalls: () => [] },
-      runtimes: new Map<string, { abortModelRequest: () => boolean }>(),
-    } as any;
-    const hub = { broadcast: () => {} } as any;
-    const approvals = { list: () => [] } as any;
-    const makeDeps = (overrides: {
-      hasPendingApproval: boolean;
-      hasQueuedUserMessage: boolean;
-      hasRunningOrQueuedTask: boolean;
-    }) => ({
+  test("idle checks use real approval, queued-input and task sources without parking or continuing", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_idle_dedupe", chainAbandonMinutes: 2 });
+    expect(parseTopicTodos(harness.topic).filter((todo) => todo.status !== "done")).toHaveLength(1);
+    const deps = {
       nowMs: () => 1_000_000,
-      candidateKeys: [`${session.id}:${topic.id}`],
+      candidateKeys: [harness.key],
       chainByKey: () => ({ startedAt: 800_000, continuationTurns: 0, stoppedUntilUser: false }),
-      hasPendingApproval: () => overrides.hasPendingApproval,
-      hasQueuedUserMessage: () => overrides.hasQueuedUserMessage,
-      hasRunningOrQueuedTask: () => overrides.hasRunningOrQueuedTask,
-    });
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      ...makeDeps({
-        hasPendingApproval: true,
-        hasQueuedUserMessage: false,
-        hasRunningOrQueuedTask: false,
-      }),
-    });
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      ...makeDeps({
-        hasPendingApproval: false,
-        hasQueuedUserMessage: true,
-        hasRunningOrQueuedTask: false,
-      }),
-    });
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      ...makeDeps({
-        hasPendingApproval: false,
-        hasQueuedUserMessage: false,
-        hasRunningOrQueuedTask: true,
-      }),
-    });
-    expect(modelCalls).toBe(0);
-    await runSupervisorWatchdogScan(ctx, hub, approvals, {
-      ...makeDeps({
-        hasPendingApproval: false,
-        hasQueuedUserMessage: false,
-        hasRunningOrQueuedTask: false,
-      }),
-    });
-    expect(modelCalls).toBe(1);
+    };
+    const assertBusyScan = () => {
+      expect(harness.metrics.modelCalls).toBe(0);
+      expect(harness.chainRow.stopped_until_user).toBe(0);
+      expect(harness.decisionModes).not.toContain("parked");
+      expect(harness.broadcasts.filter((event) => event.type === "autocontinue.pending")).toEqual([]);
+      expectNoSupervisorErrors(harness);
+    };
+
+    harness.setPendingApproval(true);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    assertBusyScan();
+    harness.setPendingApproval(false);
+
+    setSupervisorQueuedUserMessageForTest(harness.session.id, true);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    assertBusyScan();
+    setSupervisorQueuedUserMessageForTest(harness.session.id, false);
+
+    harness.setRunningTaskCount(1);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    assertBusyScan();
+    harness.setRunningTaskCount(0);
+
+    // Positive control: with all three real busy sources clear, the idle check runs.
+    harness.ctx.config.watchdog.chainAbandonMinutes = 30;
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    expect(harness.metrics.modelCalls).toBe(1);
+    expect(harness.chainRow.stopped_until_user).toBe(0);
+    expectNoSupervisorErrors(harness);
   });
 
   test("same topic scan within cooldown skips second model call", async () => {
-    let modelCalls = 0;
-    const session = { id: "s1_scan_cooldown" } as any;
-    const topic = {
-      id: "t1_scan_cooldown",
-      session_id: "s1_scan_cooldown",
-      content: "",
-      todos_json: JSON.stringify([{ content: "keep running", status: "pending" }]),
-    } as any;
-    trackSupervisorKey(session.id, topic.id);
-    const ctx = {
-      currentMainModel: "main",
-      getModel: () => ({
-        complete: async () => ({ text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" }),
-      }),
-      getSupervisorModel: () => ({
-        model: {
-          complete: async () => {
-            modelCalls += 1;
-            return { text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" };
-          },
-        },
-        name: "supervisor",
-      }),
-      logger: { log: async () => {} },
-      store: {
-        getSession: () => session,
-        getTopic: () => topic,
-        getSupervisorChain: () => ({
-          chain_id: "c1",
-          stopped_until_user: 0,
-          supervisor_state: "ok",
-          goal_text: "goal",
-        }),
-        patchSupervisorChain: () => {},
-        addSupervisorDecision: () => {},
-        listSupervisorDecisions: () => [],
-        db: {
-          query: () => ({
-            get: () => ({ n: 0 }),
-          }),
-        },
-      },
-      config: {
-        watchdog: {
-          chainIdleSeconds: 120,
-          chainAbandonMinutes: 30,
-          patrolStartSeconds: 300,
-          modelHardMaxMinutes: 30,
-          modelSuspectSeconds: 180,
-          toolSuspectSeconds: 600,
-        },
-        agent: { autoContinueMaxMinutes: 360, autoContinueHardMaxTurns: 100 },
-      },
-      taskService: { listPatrolCalls: () => [] },
-      runtimes: new Map<string, { abortModelRequest: () => boolean }>(),
-    } as any;
-    const hub = { broadcast: () => {} } as any;
-    const approvals = { list: () => [] } as any;
+    const harness = createLocalPhaseHarness({ idSuffix: "_scan_cooldown", chainAbandonMinutes: 30 });
     const deps = {
       nowMs: () => 1_000_000,
-      candidateKeys: [`${session.id}:${topic.id}`],
+      candidateKeys: [harness.key],
       chainByKey: () => ({ startedAt: 800_000, continuationTurns: 0, stoppedUntilUser: false }),
     };
-    await runSupervisorWatchdogScan(ctx, hub, approvals, deps);
-    await runSupervisorWatchdogScan(ctx, hub, approvals, deps);
-    expect(modelCalls).toBe(1);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, deps);
+    expect(harness.metrics.modelCalls).toBe(1);
+    expectNoSupervisorErrors(harness);
+  });
+
+  test("one topic exception is logged with its stage and does not block the next topic", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_isolation_a" });
+    const otherSession = { id: "s1_isolation_b" };
+    const otherTopic = { id: "t1_isolation_b", session_id: otherSession.id };
+    const otherKey = `${otherSession.id}:${otherTopic.id}`;
+    trackSupervisorKey(otherSession.id, otherTopic.id);
+    harness.ctx.store.getSession = (id: string) =>
+      id === harness.session.id ? harness.session : otherSession;
+    harness.ctx.store.getTopic = (id: string) =>
+      id === harness.topic.id ? harness.topic : otherTopic;
+    const completed: string[] = [];
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key, otherKey],
+      chainByKey: () => ({ startedAt: 900_000, continuationTurns: 0, stoppedUntilUser: false }),
+      runHealthCheck: async (input: any) => {
+        if (input.session.id === harness.session.id) {
+          throw new Error("topic A model failure");
+        }
+        completed.push(input.topic.id);
+      },
+    });
+    expect(completed).toEqual([otherTopic.id]);
+    const failures = harness.logs.filter((entry) => entry.event === "supervisor_check_error");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.payload.topic_id).toBe(harness.topic.id);
+    expect(failures[0]?.payload.phase).toBe("model");
+    expect(harness.logs.filter((entry) => entry.event === "supervisor_error")).toEqual([]);
+  });
+
+  test("full scan hard-timeout shell terminate issued=true notifies once and never retries in apply phase", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_shell_terminate_ok" });
+    const call = {
+      id: "tool:shell-hard-ok",
+      kind: "tool" as const,
+      elapsedSeconds: 20,
+      secondsSinceOutput: 20,
+      hasOutputStream: false,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: 10,
+      nextPatrolAt: null,
+    };
+    setSupervisorLongCallsForTest(harness.key, [call]);
+    const kill = spyOn(ToolRegistry, "killLiveShellByCallId").mockReturnValue(true);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    });
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(kill).toHaveBeenCalledWith("shell-hard-ok");
+    expect(harness.metrics.modelCalls).toBe(0);
+    expect(harness.notices).toHaveLength(1);
+    expect(harness.notices[0]).toContain("已发出终止请求");
+    expectNoSupervisorErrors(harness);
+  });
+
+  test("full scan hard-timeout shell terminate issued=false records no success notice", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_shell_terminate_no" });
+    const call = {
+      id: "tool:shell-hard-no",
+      kind: "tool" as const,
+      elapsedSeconds: 20,
+      secondsSinceOutput: 20,
+      hasOutputStream: false,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: 10,
+      nextPatrolAt: null,
+    };
+    setSupervisorLongCallsForTest(harness.key, [call]);
+    const kill = spyOn(ToolRegistry, "killLiveShellByCallId").mockReturnValue(false);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    });
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(harness.metrics.modelCalls).toBe(0);
+    expect(harness.notices).toEqual([]);
+    expect(
+      harness.logs.some(
+        (entry) =>
+          entry.event === "supervisor_terminate_not_issued" &&
+          entry.payload.call_id === call.id &&
+          entry.payload.reason === "tool_call_not_found",
+      ),
+    ).toBe(true);
+    expectNoSupervisorErrors(harness);
+  });
+
+  test("full scan hard-timeout main-model abort issued=true notifies once without supervisor model", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_model_abort_ok", runtimeAbortIssued: true });
+    const call = {
+      id: "model:main-hard-ok",
+      kind: "model" as const,
+      elapsedSeconds: 31 * 60,
+      secondsSinceOutput: 400,
+      hasOutputStream: true,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: null,
+      nextPatrolAt: null,
+    };
+    setSupervisorLongCallsForTest(harness.key, [call]);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    });
+    expect(harness.runtimeAbortCalls).toEqual([harness.topic.id]);
+    expect(harness.metrics.modelCalls).toBe(0);
+    expect(harness.notices).toHaveLength(1);
+    expect(harness.notices[0]).toContain("已发出终止请求");
+    expectNoSupervisorErrors(harness);
+  });
+
+  test("full scan hard-timeout main-model abort issued=false logs without success notice", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_model_abort_no", runtimeAbortIssued: false });
+    const call = {
+      id: "model:main-hard-no",
+      kind: "model" as const,
+      elapsedSeconds: 31 * 60,
+      secondsSinceOutput: 400,
+      hasOutputStream: true,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: null,
+      nextPatrolAt: null,
+    };
+    setSupervisorLongCallsForTest(harness.key, [call]);
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    });
+    expect(harness.runtimeAbortCalls).toEqual([harness.topic.id]);
+    expect(harness.metrics.modelCalls).toBe(0);
+    expect(harness.notices).toEqual([]);
+    expect(
+      harness.logs.some(
+        (entry) =>
+          entry.event === "supervisor_terminate_not_issued" &&
+          entry.payload.call_id === call.id &&
+          entry.payload.reason === "model_abort_not_found",
+      ),
+    ).toBe(true);
+    expectNoSupervisorErrors(harness);
+  });
+
+  test("termination target disappearing before synchronous revalidation records target_gone", async () => {
+    const call = {
+      id: "task:9:tool:gone",
+      kind: "tool" as const,
+      elapsedSeconds: 20,
+      secondsSinceOutput: 20,
+      hasOutputStream: false,
+      outputTailLines: ["stalled"],
+      cpuBusy: false,
+      ownTimeoutSeconds: 10,
+      nextPatrolAt: null,
+    };
+    const harness = createLocalPhaseHarness({ idSuffix: "_target_gone", taskCalls: [call] });
+    const initialList = harness.ctx.taskService.listPatrolCalls;
+    harness.ctx.taskService.listPatrolCalls = () => {
+      const calls = initialList();
+      harness.setTaskCalls([]);
+      return calls;
+    };
+    await runSupervisorWatchdogScan(harness.ctx, harness.hub, harness.approvals, {
+      nowMs: () => 1_000_000,
+      candidateKeys: [harness.key],
+      chainByKey: () => ({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    });
+    expect(harness.terminationOrder).toEqual([]);
+    expect(harness.metrics.modelCalls).toBe(0);
+    expect(harness.notices).toEqual([]);
+    const skipped = harness.logs.filter(
+      (entry) =>
+        entry.event === "supervisor_terminate_skipped" &&
+        entry.payload.call_id === call.id &&
+        entry.payload.reason === "target_gone",
+    );
+    expect(skipped).toHaveLength(1);
+    expectNoSupervisorErrors(harness);
+  });
+
+  test("real turn-end entry resolves a newer generation while the old model result is in flight", async () => {
+    const harness = createLocalPhaseHarness({ idSuffix: "_turn_end_generation" });
+    const resolvers: Array<(value: { text: string }) => void> = [];
+    const entered: Array<() => void> = [];
+    const firstEntered = new Promise<void>((resolve) => entered.push(resolve));
+    const secondEntered = new Promise<void>((resolve) => entered.push(resolve));
+    harness.ctx.getSupervisorModel = () => ({
+      name: "supervisor",
+      model: {
+        complete: async () =>
+          new Promise<{ text: string }>((resolve) => {
+            resolvers.push(resolve);
+            entered[resolvers.length - 1]?.();
+          }),
+      },
+    });
+    const makeInput = (chain: any) => ({
+      ctx: harness.ctx,
+      hub: harness.hub,
+      approvals: harness.approvals,
+      session: harness.session,
+      topic: harness.topic,
+      chain,
+      trigger: "turn_end" as const,
+      turnJustEnded: true,
+      repeatedFailureSignals: [],
+      taskAnomalySignals: [],
+      nowMs: 1_000_000,
+      now: () => 1_000_000,
+    });
+    const oldCheck = runSupervisorHealthCheck(
+      makeInput({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    );
+    await firstEntered;
+    parkSupervisorChain({
+      ctx: harness.ctx,
+      hub: harness.hub,
+      sessionId: harness.session.id,
+      topicId: harness.topic.id,
+      observation: "manual park invalidates old turn-end check",
+    });
+    harness.chainRow.chain_id = "c2";
+    harness.chainRow.stopped_until_user = 0;
+    harness.chainRow.supervisor_state = "ok";
+    const newCheck = runSupervisorHealthCheck(
+      makeInput({ startedAt: 995_000, continuationTurns: 0, stoppedUntilUser: false }),
+    );
+    await secondEntered;
+    const healthy = { text: "{\"observations_for_main\":[],\"calls\":[],\"next_check_seconds\":null}" };
+    resolvers[1]?.(healthy);
+    await newCheck;
+    const decisionsAfterNew = harness.decisions.length;
+    resolvers[0]?.(healthy);
+    await oldCheck;
+    expect(harness.decisions).toHaveLength(decisionsAfterNew);
+    expect(
+      harness.logs.some(
+        (entry) =>
+          entry.event === "supervisor_stale_result_dropped" && entry.payload.reason === "generation_changed",
+      ),
+    ).toBe(true);
+    expectNoSupervisorErrors(harness);
   });
 
   test("supervisor prompt uses real newlines", () => {
