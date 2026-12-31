@@ -543,7 +543,7 @@ function normalizeModelSelection(
   };
 }
 
-function mergeConfig(partial: unknown): AgentConfig {
+export function mergeConfig(partial: unknown): AgentConfig {
   if (!isObject(partial)) {
     return structuredClone(defaults);
   }
@@ -571,8 +571,15 @@ function mergeConfig(partial: unknown): AgentConfig {
   for (const selection of [mainSelection, auxSelection, supervisorSelection].filter((s): s is ModelSelectionConfig => !!s)) {
     const provider = resolveProviderConfig(selection.provider, providerMap);
     if (!provider) {
-      selection.provider = defaults.models.main.provider;
-      selection.model = defaults.models.main.model;
+      // The models.dev catalog is loaded only AFTER config parsing, in
+      // createAppContext(). An aux provider supplied exclusively by that catalog
+      // is therefore valid even though it is absent from providers + presets here.
+      // Preserve it for the later providerState lookup instead of silently
+      // replacing the user's saved choice with the built-in default on reboot.
+      if (selection !== auxSelection) {
+        selection.provider = defaults.models.main.provider;
+        selection.model = defaults.models.main.model;
+      }
       continue;
     }
     providerMap[selection.provider] = provider;

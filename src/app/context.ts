@@ -429,9 +429,26 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
   // runtime-state restore), not the raw config main - otherwise switching the
   // main model leaves aux (card updates, compaction, routing LLM) behind on a
   // possibly-dead provider.
-  const auxModelInfo = config.models.aux
-    ? createModel("aux", config, undefined, modelRuntime)
-    : createModel("aux", config, { ...mainSelection }, modelRuntime);
+  let auxModelInfo: ReturnType<typeof createModel>;
+  if (config.models.aux) {
+    try {
+      // Catalog-only providers become resolvable here, after buildProviderState
+      // has merged the models.dev cache. mergeConfig deliberately preserves them.
+      auxModelInfo = createModel("aux", config, undefined, modelRuntime);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const selection = `${config.models.aux.provider}/${config.models.aux.model}`;
+      process.stdout.write(`[warn] aux model ${selection} unavailable: ${message}; using main model\n`);
+      void logger.log("warning", {
+        source: "model-config",
+        message: `Aux model ${selection} unavailable; using main model`,
+        error: message,
+      });
+      auxModelInfo = createModel("aux", config, { ...mainSelection }, modelRuntime);
+    }
+  } else {
+    auxModelInfo = createModel("aux", config, { ...mainSelection }, modelRuntime);
+  }
   let model = initialMainModelInfo.model;
   const auxModel = auxModelInfo.model;
   const similarity = await createSimilarityBackend({
