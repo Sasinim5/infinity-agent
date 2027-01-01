@@ -47,6 +47,8 @@ const DEFAULT_LOOP_PRUNE_FALLBACK = {
 } as const;
 const TASK_TRANSCRIPT_IMAGE_NOTE =
   "[image output omitted in stored transcript - re-run the tool if you need it again]";
+const TASK_MISSING_TOOL_RESULT_NOTE =
+  "error: no result was recorded for this call (the run stopped first); it may or may not have executed";
 const TASK_RESUME_FALLBACK_NOTE =
   "[Note: the full transcript of your previous run is unavailable; the context below is partial. Re-check the relevant files and your earlier report before changing anything.]";
 
@@ -132,13 +134,53 @@ function parseStoredTaskTranscript(raw: string | null): ChatMessage[] | null {
   }
 }
 
+/** Stored transcripts can break the "every tool call is immediately followed by
+    its result" rule (run failed mid-batch, or images were interleaved by older
+    versions). Providers reject those, so restore the pairing before resuming. */
+function repairToolResultPairing(messages: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const message = messages[i]!;
+    i += 1;
+    out.push(message);
+    if (message.role !== "assistant" || !message.tool_calls?.length) {
+      continue;
+    }
+    const results = new Map<string, ChatMessage>();
+    const others: ChatMessage[] = [];
+    while (i < messages.length && messages[i]!.role !== "assistant") {
+      const next = messages[i]!;
+      i += 1;
+      if (next.role === "tool") {
+        results.set(next.tool_call_id, next);
+      } else {
+        others.push(next);
+      }
+    }
+    for (const call of message.tool_calls) {
+      out.push(
+        results.get(call.id) ?? {
+          role: "tool",
+          tool_call_id: call.id,
+          content: TASK_MISSING_TOOL_RESULT_NOTE,
+        },
+      );
+    }
+    out.push(...others);
+  }
+  return out;
+}
+
 export function buildTaskResumeMessages(
   contextMessages: ChatMessage[],
   transcriptMessages: ChatMessage[],
   revisionUserMessage: string,
 ): ChatMessage[] {
   const systemHead = contextMessages.filter((message) => message.role === "system");
-  const transcript = transcriptMessages.filter((message) => message.role !== "system");
+  const transcript = repairToolResultPairing(
+    transcriptMessages.filter((message) => message.role !== "system"),
+  );
   return [
     ...systemHead,
     ...transcript,

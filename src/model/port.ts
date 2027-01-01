@@ -39,6 +39,8 @@ export type ChatMessage =
       content: string;
       /** Attached images (vision); adapters map them to each API's format. */
       images?: ImageContent[];
+      /** Internal: the tool call that produced `images`; never sent to providers. */
+      image_tool_call_id?: string;
     }
   | {
       role: "assistant";

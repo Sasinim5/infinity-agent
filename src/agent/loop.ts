@@ -161,6 +161,25 @@ function isPrunedToolResult(message: ChatMessage): boolean {
   return message.role === "tool" && message.content === PRUNED_TOOL_RESULT_PLACEHOLDER;
 }
 
+/** Tool images follow the whole batch of tool results, so look ahead within
+    the batch only (some providers reuse call ids across steps). */
+function findToolImageIndex(messages: ChatMessage[], toolIndex: number, toolCallId: string): number {
+  for (let i = toolIndex + 1; i < messages.length; i += 1) {
+    const message = messages[i];
+    if (!message || message.role === "assistant") {
+      break;
+    }
+    if (
+      message.role === "user" &&
+      message.image_tool_call_id === toolCallId &&
+      message.images?.length
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 export function pruneToolResults(
   messages: ChatMessage[],
   opts: {
@@ -229,24 +248,16 @@ export function pruneToolResults(
     tokenByIndex[index] = nextToolTokens;
     prunedCount += 1;
 
-    const imageMessage = nextMessages[index + 1];
-    if (
-      imageMessage &&
-      imageMessage.role === "user" &&
-      "images" in imageMessage &&
-      Array.isArray(imageMessage.images) &&
-      imageMessage.images.length > 0 &&
-      typeof imageMessage.content === "string" &&
-      imageMessage.content.startsWith("[Image output from tool ")
-    ) {
+    const imageIndex = findToolImageIndex(nextMessages, index, message.tool_call_id);
+    if (imageIndex >= 0) {
       const nextImageMessage: ChatMessage = {
         role: "user",
         content: PRUNED_TOOL_IMAGE_PLACEHOLDER,
       };
-      nextMessages[index + 1] = nextImageMessage;
+      nextMessages[imageIndex] = nextImageMessage;
       const nextImageTokens = estimateMessageTokens(nextImageMessage);
-      totalTokens += nextImageTokens - tokenByIndex[index + 1];
-      tokenByIndex[index + 1] = nextImageTokens;
+      totalTokens += nextImageTokens - tokenByIndex[imageIndex];
+      tokenByIndex[imageIndex] = nextImageTokens;
     }
 
     if (totalTokens <= opts.targetTokens) {
@@ -773,6 +784,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       anthropic_content: assistantProviderData?.anthropic_content,
     });
 
+    const imageMessages: ChatMessage[] = [];
     for (const call of toolCalls) {
       throwIfAborted(options.signal);
       toolCallCount += 1;
@@ -864,14 +876,15 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         }
       }
       // Tool-returned images (e.g. MCP screenshots): ride in a follow-up user
-      // message — the one shape every vision API accepts. Non-vision models
-      // get a text note instead so the turn never breaks.
+      // message — the one shape every vision API accepts. It must come after
+      // ALL results of this batch: Claude rejects anything between a tool_use
+      // and its tool_result. Non-vision models get a text note instead.
       const images = result.images ?? [];
       const visionOk = options.model.supportsVision === true;
       if (images.length > 0 && !visionOk) {
         output += `\n[${images.length} image(s) omitted: the current model has no vision support]`;
       } else if (images.length > 0) {
-        output += `\n[${images.length} image(s) from this tool are attached in the following message]`;
+        output += `\n[${images.length} image(s) from this tool are attached after this batch of tool results]`;
       }
       const outputForEvent = output;
       if (options.conventions) {
@@ -965,13 +978,15 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         content: stringifyToolResult(result.ok, output),
       });
       if (images.length > 0 && visionOk) {
-        messages.push({
+        imageMessages.push({
           role: "user",
           content: `[Image output from tool "${call.function.name}" — ${images.length} image(s)]`,
           images,
+          image_tool_call_id: call.id,
         });
       }
     }
+    messages.push(...imageMessages);
     }
 
     return {

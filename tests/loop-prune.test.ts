@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { enforceHardBudget, pruneToolResults } from "../src/agent/loop";
-import type { ChatMessage } from "../src/model/port";
+import { enforceHardBudget, pruneToolResults, runAgentLoop } from "../src/agent/loop";
+import type { ChatMessage, ModelPort } from "../src/model/port";
+import type { ToolRegistry } from "../src/tools/registry";
 
 const OMITTED = "[output omitted to save context - re-run the tool if you need it again]";
 
@@ -104,6 +105,79 @@ describe("pruneToolResults", () => {
       .filter((m): m is Extract<ChatMessage, { role: "tool" }> => m.role === "tool")
       .map((m) => m.tool_call_id);
     expect(toolIds).toEqual(["t1", "t2"]);
+  });
+
+  test("prunes the image belonging to the pruned tool result", () => {
+    const image = (id: string): ChatMessage => ({
+      role: "user",
+      content: `image ${id}`,
+      images: [{ data: "x", mimeType: "image/png" }],
+      image_tool_call_id: id,
+    });
+    const messages: ChatMessage[] = [
+      { role: "tool", tool_call_id: "t1", content: "x".repeat(900) },
+      { role: "tool", tool_call_id: "t2", content: "y".repeat(900) },
+      image("t1"),
+      image("t2"),
+    ];
+    const out = pruneToolResults(messages, {
+      triggerTokens: 100,
+      targetTokens: 1,
+      keepRecentToolResults: 1,
+    });
+    expect("images" in out.messages[2]!).toBe(false);
+    expect(out.messages[3]).toEqual(messages[3]);
+  });
+});
+
+describe("runAgentLoop tool images", () => {
+  test("keeps parallel tool results contiguous and appends images after them", async () => {
+    const requests: ChatMessage[][] = [];
+    const model: ModelPort = {
+      modelName: "fake",
+      available: true,
+      supportsVision: true,
+      async *chat(messages) {
+        requests.push([...messages]);
+        if (requests.length === 1) {
+          for (const id of ["shot1", "shot2", "text"]) {
+            yield { type: "tool_call", id, name: id, arguments: "{}" };
+          }
+        } else {
+          yield { type: "content", text: "done" };
+        }
+        yield { type: "done" };
+      },
+      complete: async () => ({ text: "" }),
+    };
+    const tools = {
+      getSchemas: () => [],
+      run: async ({ name }: { name: string }) => ({
+        ok: true,
+        output: name,
+        durationMs: 0,
+        isError: false,
+        images: name.startsWith("shot") ? [{ data: name, mimeType: "image/png" }] : undefined,
+      }),
+    } as unknown as ToolRegistry;
+
+    await runAgentLoop({
+      model,
+      tools,
+      baseMessages: [{ role: "user", content: "go" }],
+      maxSteps: 5,
+      showReasoning: false,
+      onContent: () => {},
+      onReasoning: () => {},
+      onToolTrace: () => {},
+      onToolEvent: async () => {},
+    });
+
+    expect(
+      requests[1]!.slice(2).map((m) =>
+        m.role === "tool" ? m.tool_call_id : "images" in m ? `image:${m.images?.[0]?.data}` : m.role,
+      ),
+    ).toEqual(["shot1", "shot2", "text", "image:shot1", "image:shot2"]);
   });
 });
 

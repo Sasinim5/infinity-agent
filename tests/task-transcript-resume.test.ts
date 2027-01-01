@@ -37,4 +37,32 @@ describe("buildTaskResumeMessages", () => {
     expect((out[3] as Extract<ChatMessage, { role: "tool" }>).tool_call_id).toBe("c1");
     expect(out[out.length - 1]).toEqual({ role: "user", content: "REVIEW FEEDBACK..." });
   });
+
+  test("restores tool call/result pairing in broken stored transcripts", () => {
+    const call = (id: string) => ({
+      id,
+      type: "function" as const,
+      function: { name: "shell", arguments: "{}" },
+    });
+    const out = buildTaskResumeMessages(
+      [],
+      [
+        { role: "user", content: "prompt" },
+        { role: "assistant", content: "", tool_calls: [call("a"), call("b"), call("c")] },
+        { role: "tool", tool_call_id: "a", content: "A" },
+        { role: "user", content: "image note" },
+        { role: "tool", tool_call_id: "b", content: "B" },
+      ],
+      "retry",
+    );
+
+    expect(out.slice(2).map((m) => (m.role === "tool" ? m.tool_call_id : m.content))).toEqual([
+      "a",
+      "b",
+      "c",
+      "image note",
+      "retry",
+    ]);
+    expect(out[4]?.content).toContain("no result was recorded");
+  });
 });
