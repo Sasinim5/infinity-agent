@@ -159,6 +159,11 @@ const state = {
   lastPreview: null,
   lastRouteDecision: {}, // sessionId -> {routeDecisionId, topicId}
   liveFinal: {},     // sessionId -> {topicId, root} — completed live turn owning the stream
+  topicLoadToken: {}, // topicId -> latest history-load token
+  topicLoading: {},   // topicId -> token currently loading
+  topicLoadStartedAt: {}, // topicId -> epoch ms for current non-before load
+  taskLive: {},       // topicId -> {taskId, runId, attemptId, seq, phase, segments, ...dom}
+  taskLiveBuffered: {}, // topicId -> queued task live events during history load
   tasks: {},         // sessionId -> []
   modelsData: null,
   mcpServers: [],
@@ -191,6 +196,7 @@ function queueUiStateSave(payload = {}) {
 }
 
 const runningShellCards = new Map(); // callId -> {elapsedEl, actionEl, startedAt}
+const taskPhaseBadges = new Map(); // topicId -> {elapsedEl, phase}
 let runningShellTicker = null;
 
 function updateRunningShellElapsed() {
@@ -203,7 +209,17 @@ function updateRunningShellElapsed() {
     const secs = Math.max(0, Math.floor((now - info.startedAt) / 1000));
     info.elapsedEl.textContent = t('tool.elapsed', { n: secs });
   }
-  if (runningShellCards.size === 0 && runningShellTicker) {
+  for (const [topicId, info] of taskPhaseBadges.entries()) {
+    if (!info.elapsedEl || !info.elapsedEl.isConnected) {
+      taskPhaseBadges.delete(topicId);
+      continue;
+    }
+    const secs = Math.max(0, Math.floor((now - info.startedAt) / 1000));
+    info.elapsedEl.textContent = info.phase === 'verifying'
+      ? t('task.liveVerifyingElapsed', { n: secs })
+      : t('task.liveThinkingElapsed', { n: secs });
+  }
+  if (runningShellCards.size === 0 && taskPhaseBadges.size === 0 && runningShellTicker) {
     clearInterval(runningShellTicker);
     runningShellTicker = null;
   }
@@ -228,7 +244,26 @@ function unbindRunningShellCard(callId) {
   if (info.actionEl && info.actionEl.isConnected) {
     info.actionEl.style.display = 'none';
   }
-  if (runningShellCards.size === 0 && runningShellTicker) {
+  if (runningShellCards.size === 0 && taskPhaseBadges.size === 0 && runningShellTicker) {
+    clearInterval(runningShellTicker);
+    runningShellTicker = null;
+  }
+}
+
+function bindTaskPhaseBadge(topicId, elapsedEl, phase, startedAt) {
+  if (!elapsedEl) return;
+  taskPhaseBadges.set(topicId, {
+    elapsedEl,
+    phase: phase === 'verifying' ? 'verifying' : 'thinking',
+    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+  });
+  updateRunningShellElapsed();
+  if (!runningShellTicker) runningShellTicker = setInterval(updateRunningShellElapsed, 1000);
+}
+
+function unbindTaskPhaseBadge(topicId) {
+  taskPhaseBadges.delete(topicId);
+  if (runningShellCards.size === 0 && taskPhaseBadges.size === 0 && runningShellTicker) {
     clearInterval(runningShellTicker);
     runningShellTicker = null;
   }
@@ -474,9 +509,11 @@ function bootInit() {
 
 const curTopics = () => state.topics[state.currentSessionId] || [];
 const curTopicId = () => state.viewTopic[state.currentSessionId] || null;
+const topicById = (id) => curTopics().find((x) => x.id === id) || null;
+const topicHasRunningTask = (topicId) => (state.tasks[state.currentSessionId] || []).some((tk) => tk.topicId === topicId && (tk.status === 'running' || tk.status === 'queued'));
 const topicTitle = (id) => {
   if (!id) return t('route.newTopic');
-  const tp = curTopics().find((x) => x.id === id);
+  const tp = topicById(id);
   return tp ? tp.title : id;
 };
 
@@ -618,6 +655,7 @@ function dispatch(msg) {
       return;
     case 'task.tool.start': return onTaskToolStart(msg);
     case 'task.tool.end': return onTaskToolEnd(msg);
+    case 'task.phase': return onTaskPhase(msg);
     case 'shell.kill.result': return onShellKillResult(msg);
     case 'todos.changed': {
       if (msg.topicId && msg.topicId === curTopicId()) {
@@ -1174,7 +1212,8 @@ async function selectTopic(topicId, opts = {}) {
   renderTopics();
   updateChatHead();
   if (!topicId) { renderStreamEmpty(curTopics().length ? t('empty.pickTopic') : t('sidebar.noTopics')); mountLiveTurn(); return; }
-  if (opts.forceHistory || !state.msgCache[topicId]) await loadMessages(topicId);
+  const forceHistory = !!opts.forceHistory || !!topicById(topicId)?.isTaskTopic || topicHasRunningTask(topicId);
+  if (forceHistory || !state.msgCache[topicId]) await loadMessages(topicId);
   else renderHistory(topicId);
   loadTodos();
   loadPendingItems();
@@ -1182,8 +1221,15 @@ async function selectTopic(topicId, opts = {}) {
   mountLiveTurn();
 }
 async function loadMessages(topicId, before) {
+  const token = (state.topicLoadToken[topicId] || 0) + 1;
+  if (!before) {
+    state.topicLoadToken[topicId] = token;
+    state.topicLoading[topicId] = token;
+    state.topicLoadStartedAt[topicId] = Date.now();
+  }
   try {
     const data = await apiQ(`/api/topics/${topicId}/messages`, { limit: 50, before });
+    if (!before && state.topicLoadToken[topicId] !== token) return;
     // Server returns id-ascending pages; sort defensively so same-second
     // messages never render out of order (id is the stable key).
     data.messages.sort((a, b) => a.id - b.id);
@@ -1192,9 +1238,26 @@ async function loadMessages(topicId, before) {
       state.msgCache[topicId].hasMore = data.hasMore;
     } else {
       state.msgCache[topicId] = { messages: data.messages, hasMore: data.hasMore };
+      syncTaskLiveSnapshot(topicId, data.live || null);
+      flushBufferedTaskLive(topicId);
+      const lf = state.liveFinal && state.liveFinal[state.currentSessionId];
+      if (lf && lf.topicId === topicId && lf.messageId != null && data.messages.some((m) => m.id === lf.messageId)) {
+        delete state.liveFinal[state.currentSessionId];
+      }
     }
-  } catch (e) { toast(t('app.restFailed', { msg: esc(e.message) }), 'error'); return; }
+  } catch (e) {
+    if (!before) flushBufferedTaskLive(topicId);
+    toast(t('app.restFailed', { msg: esc(e.message) }), 'error');
+    return;
+  }
+  finally {
+    if (!before && state.topicLoading[topicId] === token) delete state.topicLoading[topicId];
+  }
   if (topicId === curTopicId()) renderHistory(topicId);
+}
+
+function invalidateTopicLoad(topicId) {
+  state.topicLoadToken[topicId] = (state.topicLoadToken[topicId] || 0) + 1;
 }
 function updateChatHead() {
   const tp = curTopics().find((x) => x.id === curTopicId());
@@ -1215,6 +1278,7 @@ function renderHistory(topicId) {
   const eph = (state.ephemeral && state.ephemeral[topicId]) || [];
   if (!cache || !cache.messages.length) {
     inner.innerHTML = eph.length ? eph.join('') : `<div class="empty"><div class="big">∞</div>${t('empty.noMessages')}</div>`;
+    restoreLiveAfterHistoryRender(topicId);
     return;
   }
   let html = '';
@@ -1257,7 +1321,28 @@ function renderHistory(topicId) {
   flushPendingTools();
   html += eph.join('');
   inner.innerHTML = html;
+  restoreLiveAfterHistoryRender(topicId);
   scrollStream(true);
+}
+
+function restoreLiveAfterHistoryRender(topicId) {
+  if (!topicId || topicId !== curTopicId()) return;
+  const sessionId = state.currentSessionId;
+  const lf = state.liveFinal && state.liveFinal[sessionId];
+  const cache = state.msgCache[topicId];
+  const loadStartedAt = Number(state.topicLoadStartedAt[topicId] || 0);
+  const hasFinalMessage = !!(lf && lf.messageId != null && cache && (cache.messages || []).some((m) => m.id === lf.messageId));
+  const nullIdAndPostEndFetch = !!(lf && lf.messageId == null && Number.isFinite(lf.endedAtMs) && loadStartedAt >= lf.endedAtMs);
+  if (lf && lf.topicId === topicId && (hasFinalMessage || nullIdAndPostEndFetch)) {
+    if (lf.root && lf.root.isConnected) lf.root.remove();
+    delete state.liveFinal[sessionId];
+  }
+  const activeFinal = state.liveFinal && state.liveFinal[sessionId];
+  if (activeFinal && activeFinal.topicId === topicId && activeFinal.root && !activeFinal.root.isConnected) {
+    $('streamInner').appendChild(activeFinal.root);
+  }
+  mountLiveTurn();
+  renderTaskLive(topicId);
 }
 /* history toolEvents carry {step, tool, ok} only — same collapsed group
    visual as live turns, but cards are header-only (no output to expand).
@@ -1888,8 +1973,20 @@ function onTurnEnd(msg) {
     const finalTopic = msg.topicId || ts.topicId;
     if (finalTopic) {
       if (!state.liveFinal) state.liveFinal = {};
-      state.liveFinal[msg.sessionId] = { topicId: finalTopic, root: ts.root };
+      state.liveFinal[msg.sessionId] = {
+        topicId: finalTopic,
+        root: ts.root,
+        messageId: msg.messageId ?? null,
+        endedAtMs: Date.now(),
+      };
       delete state.msgCache[finalTopic];
+      // Refetch only when a response predating the final message is in flight;
+      // otherwise keep the live DOM (scroll position, expanded cards) as is.
+      const loadInFlight = !!state.topicLoading[finalTopic];
+      invalidateTopicLoad(finalTopic);
+      if (loadInFlight && msg.sessionId === state.currentSessionId && curTopicId() === finalTopic) {
+        void loadMessages(finalTopic);
+      }
     }
     delete state.turns[msg.turnId];
   }
@@ -1949,6 +2046,7 @@ function onTopicsChanged(sessionId) {
   if (sessionId === state.currentSessionId && !hasActiveTurn(sessionId)) {
     clearTimeout(topicsChangedTimer);
     topicsChangedTimer = setTimeout(() => {
+      if (sessionId !== state.currentSessionId || hasActiveTurn(sessionId)) return;
       const tp = curTopicId();
       if (!tp) return;
       /* skip topics currently rendered by a completed live turn */
@@ -2841,102 +2939,431 @@ function cancelTask(taskId) {
   wsSend({ type: 'task.cancel', sessionId: state.currentSessionId, taskId });
 }
 function onTaskEvent(msg) {
+  const taskTopicId = typeof msg.topicId === 'string'
+    ? msg.topicId
+    : ((state.tasks[msg.sessionId] || []).find((tk) => tk.id === msg.taskId)?.topicId || null);
   if (msg.sessionId === state.currentSessionId) {
     loadTasks();
     loadKbSuggestions(); // build_state transitions (building -> built)
-    if (msg.state === 'done' || msg.state === 'failed') {
-      // task finished: drop the live buffer and reload persisted history
-      let viewingTaskTopic = false;
-      if (state.taskLive) {
-        for (const key of Object.keys(state.taskLive)) {
-          if (state.taskLive[key].taskId === msg.taskId) {
-            if (key === curTopicId()) viewingTaskTopic = true;
-            delete state.taskLive[key];
-          }
-        }
+  }
+  if (msg.state === 'done' || msg.state === 'failed' || msg.state === 'canceled') {
+    for (const key of Object.keys(state.taskLive || {})) {
+      if (state.taskLive[key].taskId === msg.taskId) {
+        delete state.taskLive[key];
+        delete state.taskLiveBuffered[key];
+        unbindTaskPhaseBadge(key);
+        if (curTopicId() === key) renderTaskLive(key);
       }
+    }
+    if (taskTopicId) {
+      delete state.taskLive[taskTopicId];
+      delete state.taskLiveBuffered[taskTopicId];
+      unbindTaskPhaseBadge(taskTopicId);
+      invalidateTopicLoad(taskTopicId);
+      if (msg.sessionId === state.currentSessionId && curTopicId() === taskTopicId) {
+        void loadMessages(taskTopicId);
+      }
+    }
+    if (msg.sessionId === state.currentSessionId) {
       loadTopics(msg.sessionId);
-      const lf = state.liveFinal && state.liveFinal[msg.sessionId];
-      const lfHolds = lf && lf.topicId === curTopicId() && lf.root && lf.root.isConnected;
-      // The task topic never hosts the main turn, so it can always reload —
-      // otherwise the live buffer is dropped and the final report never shows.
-      if (curTopicId() && (viewingTaskTopic || (!hasActiveTurn(msg.sessionId) && !lfHolds))) loadMessages(curTopicId());
     }
   }
   if (msg.summary) toast(esc(msg.summary), msg.state === 'failed' ? 'error' : undefined);
 }
 
 /* ---------------- live task progress (tool calls + streaming text) ---------------- */
-/* Events carry topicId; we render only when that topic is on screen. The buffer
-   is ephemeral: history reloads wipe it and the persisted result replaces it. */
-function taskLiveFor(msg) {
-  if (msg.topicId !== curTopicId()) return null;
-  if (!state.taskLive) state.taskLive = {};
-  let tl = state.taskLive[msg.topicId];
-  if (tl && !tl.wrap.isConnected) {
-    $('streamInner').appendChild(tl.wrap); // re-attach after a history reload
+function normalizeTaskLiveSegment(seg) {
+  if (!seg || typeof seg !== 'object') return null;
+  if (seg.type === 'text' && typeof seg.text === 'string') {
+    return { type: 'text', text: seg.text, segId: seg.segId || `t:${Math.random().toString(36).slice(2, 8)}` };
   }
-  if (!tl) {
-    const inner = $('streamInner');
-    const empty = inner.querySelector('.empty');
-    if (empty) empty.remove();
-    const wrap = document.createElement('div');
-    wrap.className = 'task-live';
-    wrap.innerHTML = `<div class="task-live-head"><span class="pulse-dot"></span><span>task #${msg.taskId} live</span></div>
-      <div class="task-live-tools"></div>
-      <div class="task-live-stream md"></div>`;
-    inner.appendChild(wrap);
-    tl = { taskId: msg.taskId, wrap, toolsEl: wrap.querySelector('.task-live-tools'), streamEl: wrap.querySelector('.task-live-stream'), streamText: '', toolEls: new Map() };
-    state.taskLive[msg.topicId] = tl;
+  if (seg.type === 'tool' && typeof seg.callId === 'string') {
+    return {
+      type: 'tool',
+      callId: seg.callId,
+      tool: seg.tool || '',
+      argsSummary: seg.argsSummary || '',
+      startedAt: Number(seg.startedAt) || Date.now(),
+      ok: seg.ok,
+      outputPreview: seg.outputPreview || '',
+      durationMs: Number(seg.durationMs) || null,
+      inHistory: seg.ok !== undefined,
+    };
   }
-  return tl;
+  return null;
 }
-function onTaskToolStart(msg) {
-  const tl = taskLiveFor(msg); if (!tl) return;
-  const shellCtl = msg.tool === 'shell'
-    ? `<span class="tool-shell-ctl" data-callid="${esc(msg.callId)}" onclick="event.stopPropagation();requestKillShell(this.dataset.callid, this)">${t('tool.kill')}</span><span class="tool-shell-elapsed mono"></span>`
+
+const TASK_LIVE_MAX_SEGMENTS = 220;
+const TASK_LIVE_MAX_TEXT_CHARS = 24000;
+
+function classHas(el, cls) {
+  return new Set(String(el.className || '').split(/\s+/).filter(Boolean)).has(cls);
+}
+function classAdd(el, cls) {
+  const set = new Set(String(el.className || '').split(/\s+/).filter(Boolean));
+  set.add(cls);
+  el.className = [...set].join(' ');
+}
+function classRemove(el, cls) {
+  const set = new Set(String(el.className || '').split(/\s+/).filter(Boolean));
+  set.delete(cls);
+  el.className = [...set].join(' ');
+}
+function classToggle(el, cls, force) {
+  const on = force != null ? !!force : !classHas(el, cls);
+  if (on) classAdd(el, cls); else classRemove(el, cls);
+  return on;
+}
+
+function taskLiveToggleToolCard(headEl) {
+  const card = headEl && headEl.parentElement;
+  if (!card) return;
+  const callId = card.dataset ? card.dataset.callid : '';
+  const topicId = card.dataset ? card.dataset.topicid : '';
+  const open = classToggle(card, 'open');
+  if (topicId && callId && state.taskLive[topicId]) {
+    if (!state.taskLive[topicId].expandedByCallId) state.taskLive[topicId].expandedByCallId = new Set();
+    if (open) state.taskLive[topicId].expandedByCallId.add(callId);
+    else state.taskLive[topicId].expandedByCallId.delete(callId);
+  }
+}
+window.taskLiveToggleToolCard = taskLiveToggleToolCard;
+
+function newTaskLiveState(topicId, input) {
+  return {
+    topicId,
+    taskId: input.taskId,
+    runId: input.runId,
+    attemptId: input.attemptId || 0,
+    seq: Number(input.seq) || 0,
+    phase: input.phase || null,
+    segments: input.segments || [],
+    expandedByCallId: new Set(),
+    dom: null,
+  };
+}
+
+function trimTaskLiveSegments(tl) {
+  const removableIndex = () => tl.segments.findIndex((seg) => seg.type === 'text' || (seg.type === 'tool' && seg.ok !== undefined));
+  while (tl.segments.length > TASK_LIVE_MAX_SEGMENTS) {
+    const idx = removableIndex();
+    if (idx < 0) break;
+    tl.segments.splice(idx, 1);
+  }
+  let textChars = tl.segments.reduce((sum, seg) => sum + (seg.type === 'text' ? seg.text.length : 0), 0);
+  if (textChars <= TASK_LIVE_MAX_TEXT_CHARS) return;
+  for (let i = 0; i < tl.segments.length && textChars > TASK_LIVE_MAX_TEXT_CHARS; i++) {
+    const seg = tl.segments[i];
+    if (seg.type !== 'text') continue;
+    const overflow = textChars - TASK_LIVE_MAX_TEXT_CHARS;
+    if (seg.text.length <= overflow) {
+      textChars -= seg.text.length;
+      tl.segments.splice(i, 1);
+      i--;
+      continue;
+    }
+    seg.text = seg.text.slice(overflow);
+    textChars -= overflow;
+    break;
+  }
+}
+
+function taskLiveVisibleSegment(seg) {
+  return !(seg.type === 'tool' && seg.ok !== undefined && seg.inHistory);
+}
+
+function buildTaskToolCard(topicId, seg, expanded) {
+  const shellCtl = seg.tool === 'shell' && seg.ok === undefined
+    ? `<span class="tool-shell-ctl" data-callid="${esc(seg.callId)}" onclick="event.stopPropagation();requestKillShell(this.dataset.callid, this)">${t('tool.kill')}</span><span class="tool-shell-elapsed mono"></span>`
     : '';
   const card = document.createElement('div');
-  card.className = 'tool';
-  card.innerHTML = `<button class="tool-head" onclick="this.parentElement.classList.toggle('open')">
-    <span class="chev">▶</span>
-    <span class="tool-ico ${TOOL_CLASS[msg.tool] || 'read'}">${TOOL_ICON[msg.tool] || '⚙'}</span>
-    <span class="tool-name">${esc(msg.tool || '')}</span>
-    <span class="tool-arg">${esc((msg.argsSummary || '').slice(0, 90))}</span>
-    ${shellCtl}
-    <span class="tool-dur"></span></button>
-    <div class="tool-body"><div class="out-slot"></div></div>`;
-  tl.toolsEl.appendChild(card);
-  tl.toolEls.set(msg.callId, card);
-  if (msg.tool === 'shell') {
-    bindRunningShellCard(
-      msg.callId,
-      card.querySelector('.tool-shell-ctl'),
-      card.querySelector('.tool-shell-elapsed'),
-      msg.startedAt,
-    );
+  card.className = `tool${expanded ? ' open' : ''}`;
+  if (card.dataset) {
+    card.dataset.callid = seg.callId;
+    card.dataset.topicid = topicId;
   }
+  card.innerHTML = `<button class="tool-head" onclick="taskLiveToggleToolCard(this)">
+      <span class="chev">▶</span>
+      <span class="tool-ico ${TOOL_CLASS[seg.tool] || 'read'}">${TOOL_ICON[seg.tool] || '⚙'}</span>
+      <span class="tool-name">${esc(seg.tool || '')}</span>
+      <span class="tool-arg">${esc((seg.argsSummary || '').slice(0, 90))}</span>
+      ${shellCtl}
+      <span class="tool-dur">${seg.durationMs != null ? `${seg.durationMs}ms` : ''}</span></button>
+      <div class="tool-body"><div class="out-slot"></div></div>`;
+  const outEl = card.querySelector('.out-slot');
+  if (seg.ok !== undefined) {
+    if (seg.ok && seg.tool === 'log_for_user') {
+      const payload = parseLogForUserPayload(seg.outputPreview || '');
+      outEl.innerHTML = payload ? pendingCardHtml(payload) : `<pre>${esc(seg.outputPreview || '')}</pre>`;
+    } else {
+      outEl.innerHTML = `<pre>${esc(seg.outputPreview || '')}</pre>`;
+    }
+    if (seg.ok === false) card.querySelector('.tool-name').style.color = 'var(--red)';
+  }
+  return card;
+}
+
+function renderTaskPhase(topicId) {
+  const tl = state.taskLive[topicId];
+  if (!tl || !tl.dom || !tl.dom.phaseEl) return;
+  if (!tl.phase || (tl.phase.kind !== 'thinking' && tl.phase.kind !== 'verifying')) {
+    tl.dom.phaseEl.style.display = 'none';
+    unbindTaskPhaseBadge(topicId);
+    return;
+  }
+  tl.dom.phaseEl.style.display = '';
+  tl.dom.phaseTextEl.textContent = tl.phase.kind === 'verifying' ? t('task.liveVerifying') : t('task.liveThinking');
+  bindTaskPhaseBadge(topicId, tl.dom.phaseElapsedEl, tl.phase.kind, tl.phase.startedAt);
+}
+
+function syncTaskLiveSnapshot(topicId, live) {
+  if (!live || !live.runId) {
+    delete state.taskLive[topicId];
+    unbindTaskPhaseBadge(topicId);
+    return;
+  }
+  const segments = (Array.isArray(live.segments) ? live.segments : [])
+    .map(normalizeTaskLiveSegment)
+    .filter(Boolean);
+  const old = state.taskLive[topicId];
+  const tl = newTaskLiveState(topicId, {
+    taskId: live.taskId,
+    runId: live.runId,
+    attemptId: live.attemptId,
+    seq: Number(live.seq) || 0,
+    phase: live.phase && typeof live.phase.kind === 'string'
+      ? { kind: live.phase.kind, startedAt: Number(live.phase.startedAt) || Date.now() }
+      : null,
+    segments,
+  });
+  if (old && old.expandedByCallId) {
+    tl.expandedByCallId = old.expandedByCallId;
+  }
+  trimTaskLiveSegments(tl);
+  state.taskLive[topicId] = tl;
+}
+
+function flushBufferedTaskLive(topicId) {
+  const list = state.taskLiveBuffered[topicId];
+  if (!list || !list.length) return;
+  delete state.taskLiveBuffered[topicId];
+  for (const event of list) applyTaskLiveEvent(event);
+}
+
+function queueTaskLiveEvent(msg, kind) {
+  const topicId = msg.topicId;
+  if (!topicId) return;
+  if (state.topicLoading[topicId]) {
+    if (!state.taskLiveBuffered[topicId]) state.taskLiveBuffered[topicId] = [];
+    state.taskLiveBuffered[topicId].push({ ...msg, __kind: kind });
+    return;
+  }
+  applyTaskLiveEvent({ ...msg, __kind: kind });
+}
+
+function applyTaskLiveEvent(event) {
+  const topicId = event.topicId;
+  if (!topicId) return;
+  const kind = event.__kind;
+  const runId = event.runId || `task:${event.taskId}`;
+  const seq = Number(event.seq) || 0;
+  let rebuildNeeded = false;
+  let tl = state.taskLive[topicId];
+  if (!tl || tl.runId !== runId) {
+    if (!tl && seq > 1 && topicId === curTopicId() && !state.topicLoading[topicId]) {
+      if (!state.taskLiveBuffered[topicId]) state.taskLiveBuffered[topicId] = [];
+      state.taskLiveBuffered[topicId].push(event);
+      void loadMessages(topicId);
+      return;
+    }
+    tl = newTaskLiveState(topicId, { taskId: event.taskId, runId, attemptId: event.attemptId || 0, seq: 0, phase: null, segments: [] });
+    state.taskLive[topicId] = tl;
+  }
+  if (seq <= (tl.seq || 0)) return;
+  if (tl.seq && seq > tl.seq + 1 && topicId === curTopicId() && !state.topicLoading[topicId]) {
+    if (!state.taskLiveBuffered[topicId]) state.taskLiveBuffered[topicId] = [];
+    state.taskLiveBuffered[topicId].push(event);
+    void loadMessages(topicId);
+    return;
+  }
+  tl.seq = seq;
+  const visible = topicId === curTopicId();
+  if (kind === 'task.phase') {
+    tl.phase = { kind: event.phase || 'thinking', startedAt: Number(event.startedAt) || Date.now() };
+    if (visible) renderTaskPhase(topicId);
+  } else if (kind === 'task.stream.delta') {
+    const text = event.text || '';
+    const last = tl.segments[tl.segments.length - 1];
+    if (last && last.type === 'text') {
+      last.text += text;
+      if (visible && tl.dom && tl.dom.textNodeBySegId && tl.dom.textNodeBySegId[last.segId]) {
+        tl.dom.textNodeBySegId[last.segId].innerHTML = md(last.text) + '<span class="cursor"></span>';
+      } else if (visible) {
+        rebuildNeeded = true;
+      }
+    } else {
+      const seg = { type: 'text', text, segId: `t:${Date.now()}:${tl.segments.length}` };
+      tl.segments.push(seg);
+      if (visible && tl.dom && tl.dom.bodyEl) {
+        const node = document.createElement('div');
+        node.className = 'task-live-text md';
+        node.innerHTML = md(seg.text) + '<span class="cursor"></span>';
+        tl.dom.bodyEl.appendChild(node);
+        if (!tl.dom.textNodeBySegId) tl.dom.textNodeBySegId = {};
+        tl.dom.textNodeBySegId[seg.segId] = node;
+      }
+    }
+  } else if (kind === 'task.tool.start') {
+    tl.phase = { kind: 'tool_running', startedAt: Number(event.startedAt) || Date.now() };
+    const seg = {
+      type: 'tool',
+      callId: event.callId,
+      tool: event.tool || '',
+      argsSummary: event.argsSummary || '',
+      startedAt: Number(event.startedAt) || Date.now(),
+      ok: undefined,
+      outputPreview: '',
+      durationMs: null,
+      inHistory: false,
+    };
+    tl.segments.push(seg);
+    if (visible) {
+      renderTaskPhase(topicId);
+      renderTaskLive(topicId, { appendTool: seg });
+    }
+  } else if (kind === 'task.tool.end') {
+    const seg = tl.segments.find((x) => x.type === 'tool' && x.callId === event.callId);
+    if (seg) {
+      seg.ok = event.ok !== false;
+      seg.outputPreview = event.outputPreview || '';
+      seg.durationMs = event.durationMs != null ? event.durationMs : null;
+      seg.inHistory = false;
+      if (visible && tl.dom && tl.dom.toolNodeByCallId && tl.dom.toolNodeByCallId[seg.callId]) {
+        const card = tl.dom.toolNodeByCallId[seg.callId];
+        const outEl = card.querySelector('.out-slot');
+        card.querySelector('.tool-dur').textContent = seg.durationMs != null ? `${seg.durationMs}ms` : '';
+        if (seg.ok && seg.tool === 'log_for_user') {
+          const payload = parseLogForUserPayload(seg.outputPreview || '');
+          outEl.innerHTML = payload ? pendingCardHtml(payload) : `<pre>${esc(seg.outputPreview || '')}</pre>`;
+        } else {
+          outEl.innerHTML = `<pre>${esc(seg.outputPreview || '')}</pre>`;
+        }
+        if (seg.ok === false) card.querySelector('.tool-name').style.color = 'var(--red)';
+      } else if (visible) {
+        rebuildNeeded = true;
+      }
+    }
+    if (!tl.segments.some((x) => x.type === 'tool' && x.ok === undefined)) {
+      tl.phase = { kind: 'thinking', startedAt: Date.now() };
+      if (visible) renderTaskPhase(topicId);
+    }
+  }
+  const lenBeforeTrim = tl.segments.length;
+  trimTaskLiveSegments(tl);
+  if (tl.segments.length !== lenBeforeTrim) rebuildNeeded = true;
+  if (visible) {
+    if (!tl.dom || rebuildNeeded) renderTaskLive(topicId, { rebuild: true });
+    scrollStream();
+  }
+}
+
+function renderTaskLive(topicId, opts = {}) {
+  const live = state.taskLive[topicId];
+  const current = curTopicId();
+  const oldWrap = $('streamInner').querySelector('.task-live');
+  if (!live || topicId !== current) {
+    if (oldWrap) oldWrap.remove();
+    unbindTaskPhaseBadge(topicId);
+    return;
+  }
+  if (!opts.rebuild && opts.appendTool && live.dom && live.dom.bodyEl) {
+    const expanded = !!(live.expandedByCallId && live.expandedByCallId.has(opts.appendTool.callId));
+    const card = buildTaskToolCard(topicId, opts.appendTool, expanded);
+    live.dom.bodyEl.appendChild(card);
+    if (!live.dom.toolNodeByCallId) live.dom.toolNodeByCallId = {};
+    live.dom.toolNodeByCallId[opts.appendTool.callId] = card;
+    if (opts.appendTool.tool === 'shell') {
+      bindRunningShellCard(
+        opts.appendTool.callId,
+        card.querySelector('.tool-shell-ctl'),
+        card.querySelector('.tool-shell-elapsed'),
+        opts.appendTool.startedAt,
+      );
+    }
+    renderTaskPhase(topicId);
+    return;
+  }
+  const expandedNow = new Set();
+  if (oldWrap) {
+    oldWrap.querySelectorAll('.tool').forEach((el) => {
+      const callId = el.dataset ? el.dataset.callid : '';
+      if (callId && classHas(el, 'open')) expandedNow.add(callId);
+    });
+    oldWrap.remove();
+  }
+  if (live.expandedByCallId) {
+    for (const callId of expandedNow) live.expandedByCallId.add(callId);
+  }
+  const inner = $('streamInner');
+  const empty = inner.querySelector('.empty');
+  if (empty) empty.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'task-live';
+  wrap.innerHTML = `<div class="task-live-head"><span class="pulse-dot"></span><span>${t('task.liveHeader', { id: live.taskId })}</span></div>
+      <div class="task-live-body"></div>
+      <div class="task-live-thinking" style="display:none"><span class="task-live-phase-text"></span> <span class="task-live-phase-elapsed mono"></span></div>`;
+  const bodyEl = wrap.querySelector('.task-live-body');
+  const toolNodeByCallId = {};
+  const textNodeBySegId = {};
+  for (const seg of live.segments) {
+    if (!taskLiveVisibleSegment(seg)) continue;
+    if (seg.type === 'text') {
+      const node = document.createElement('div');
+      node.className = 'task-live-text md';
+      node.innerHTML = md(seg.text) + '<span class="cursor"></span>';
+      bodyEl.appendChild(node);
+      textNodeBySegId[seg.segId] = node;
+      continue;
+    }
+    const expanded = !!(live.expandedByCallId && live.expandedByCallId.has(seg.callId));
+    const card = buildTaskToolCard(topicId, seg, expanded);
+    bodyEl.appendChild(card);
+    toolNodeByCallId[seg.callId] = card;
+    if (seg.tool === 'shell' && seg.ok === undefined) {
+      bindRunningShellCard(
+        seg.callId,
+        card.querySelector('.tool-shell-ctl'),
+        card.querySelector('.tool-shell-elapsed'),
+        seg.startedAt,
+      );
+    }
+  }
+  live.dom = {
+    wrap,
+    bodyEl,
+    phaseEl: wrap.querySelector('.task-live-thinking'),
+    phaseTextEl: wrap.querySelector('.task-live-phase-text'),
+    phaseElapsedEl: wrap.querySelector('.task-live-phase-elapsed'),
+    toolNodeByCallId,
+    textNodeBySegId,
+  };
+  renderTaskPhase(topicId);
+  inner.appendChild(wrap);
   scrollStream();
+}
+
+function onTaskPhase(msg) {
+  queueTaskLiveEvent(msg, 'task.phase');
+}
+function onTaskToolStart(msg) {
+  queueTaskLiveEvent(msg, 'task.tool.start');
 }
 function onTaskToolEnd(msg) {
-  const tl = taskLiveFor(msg); if (!tl) return;
-  const card = tl.toolEls.get(msg.callId); if (!card) return;
-  unbindRunningShellCard(msg.callId);
-  card.querySelector('.tool-dur').textContent = msg.durationMs != null ? `${msg.durationMs}ms` : '';
-  if (msg.ok && msg.tool === 'log_for_user') {
-    const payload = parseLogForUserPayload(msg.outputPreview || '');
-    card.querySelector('.out-slot').innerHTML = payload ? pendingCardHtml(payload) : `<pre>${esc(msg.outputPreview || '')}</pre>`;
-  } else {
-    card.querySelector('.out-slot').innerHTML = `<pre>${esc(msg.outputPreview || '')}</pre>`;
-  }
-  if (msg.ok === false) card.querySelector('.tool-name').style.color = 'var(--red)';
-  scrollStream();
+  if (msg.callId) unbindRunningShellCard(msg.callId);
+  queueTaskLiveEvent(msg, 'task.tool.end');
 }
 function onTaskStreamDelta(msg) {
-  const tl = taskLiveFor(msg); if (!tl) return;
-  tl.streamText += msg.text || '';
-  tl.streamEl.innerHTML = md(tl.streamText) + '<span class="cursor"></span>';
-  scrollStream();
+  queueTaskLiveEvent(msg, 'task.stream.delta');
 }
 
 /* rules */

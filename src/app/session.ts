@@ -8,13 +8,14 @@ import type { SessionRow, TopicRow } from "../store/db";
 import { estimateTokens } from "../util/tokens";
 import { createHash } from "node:crypto";
 import { redactSecrets } from "../util/redact";
-import { endsWithQuestion, extractFirstJsonObject, normalizeText } from "../util/text";
+import { endsWithQuestion, extractFirstJsonObject, normalizeText, tokenizeHybrid } from "../util/text";
 import { formatStatusLine } from "../cli/status";
 import { parseTopicTodos } from "../topics/topics";
 import { ToolRegistry, type ConfirmDecision } from "../tools";
 import { KbService } from "../kb/service";
 import { WebClient } from "../tools/web";
 import { runAgentLoop } from "../agent/loop";
+import { parseAppliesToPattern } from "../memory/conventions";
 import { TurnTimingCollector, type TurnTimingSummary } from "../util/turnTiming";
 import {
   compactTurnSegments,
@@ -530,19 +531,210 @@ export class SessionRuntime {
     if (ids.length > 6) {
       quotes.push(`- [note] ${ids.length - 6} further referenced user message(s) not inlined (ids: ${ids.slice(6).join(", ")}) — read them from the messages table if needed.`);
     }
-    let decisions: string[] = [];
+    let decisions: Array<{ id: number; line: string }> = [];
+    let experienceLines: string[] = [];
     try {
-      const facts = memoryService.listFacts(
-        topicId,
-        sessionCwd,
-        prompt.replace(/\s+/g, " ").trim().slice(0, 120),
-        5,
-      );
+      const query = prompt.replace(/\s+/g, " ").trim();
+      const queryTokens = tokenizeHybrid(query.toLowerCase());
+      const overlapScore = (text: string): number => {
+        const contentTokens = new Set(tokenizeHybrid(text.toLowerCase()));
+        if (contentTokens.size === 0 || queryTokens.length === 0) {
+          return 0;
+        }
+        let overlap = 0;
+        for (const token of queryTokens) {
+          if (contentTokens.has(token)) {
+            overlap += 1;
+          }
+        }
+        return overlap / Math.max(1, queryTokens.length);
+      };
+      const facts = memoryService.listFacts(topicId, sessionCwd, query, 60);
       decisions = facts
         .filter((f) => f.status === "confirmed")
-        .map((f) => `- ${f.content.replace(/\s+/g, " ").trim().slice(0, 200)}`);
+        .map((f) => ({
+          id: f.id,
+          score: overlapScore(f.content),
+          line: `- ${f.content.replace(/\s+/g, " ").trim().slice(0, 200)}`,
+        }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map(({ id, line }) => ({ id, line }));
+      const decisionIds = new Set(decisions.map((item) => item.id));
+
+      const wantsShellKnowHow =
+        /\b(test|tests|debug|build|compile|run|launch|script|command|powershell|bash|bun)\b|测试|运行|启动|调试|构建|编译|截图/i.test(
+          query,
+        );
+      const conventions = memoryService.listConventions({
+        sessionCwd,
+        query,
+        limit: 30,
+      });
+      const scopeRank = (scope: string): number => (scope === "project" ? 2 : scope === "user" ? 1 : 0);
+      const normalizedText = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
+      const candidateRows: Array<{
+        id: number;
+        status: string;
+        type: "convention" | "fact";
+        scope: string;
+        content: string;
+        appliesTo: string[];
+        successCount: number;
+        failCount: number;
+        score: number;
+      }> = [];
+      const dedupeKeys = new Set<string>();
+      const addCandidate = (row: {
+        id: number;
+        status: string;
+        type: "convention" | "fact";
+        scope: string;
+        content: string;
+        appliesTo: string[];
+        successCount: number;
+        failCount: number;
+        score: number;
+      }) => {
+        if (row.status === "rejected") {
+          return;
+        }
+        if (row.status !== "confirmed" && row.status !== "proposed") {
+          return;
+        }
+        if (row.type === "convention" && row.failCount >= 5 && row.failCount > 2 * row.successCount) {
+          return;
+        }
+        const cleaned = row.content.replace(/\s+/g, " ").trim();
+        if (!cleaned) {
+          return;
+        }
+        if (cleaned.startsWith("In this project, `") && cleaned.includes(" failed with:")) {
+          return;
+        }
+        const key = `${row.type}:${row.scope}:${normalizedText(cleaned)}:${row.appliesTo
+          .slice()
+          .sort()
+          .join("|")}`;
+        if (dedupeKeys.has(key)) {
+          return;
+        }
+        dedupeKeys.add(key);
+        candidateRows.push({ ...row, content: cleaned });
+      };
+      for (const fact of facts) {
+        if (fact.type !== "convention" && fact.type !== "fact") {
+          continue;
+        }
+        addCandidate({
+          id: fact.id,
+          status: fact.status,
+          type: fact.type as "convention" | "fact",
+          scope: fact.scope,
+          content: fact.content,
+          appliesTo: fact.appliesTo,
+          successCount: fact.successCount,
+          failCount: fact.failCount,
+          score:
+            overlapScore(fact.content) * 8 +
+            (fact.status === "confirmed" ? 4 : 2) +
+            (fact.type === "convention" ? 2 : 1) +
+            scopeRank(fact.scope),
+        });
+      }
+      if (wantsShellKnowHow) {
+        for (const convention of memoryService.listConventions({ sessionCwd, limit: 60 })) {
+          const hasShellPattern = convention.appliesTo.some((pattern) => {
+            const parsed = parseAppliesToPattern(pattern);
+            return parsed?.kind === "tool" && parsed.name === "shell";
+          });
+          if (!hasShellPattern) {
+            continue;
+          }
+          addCandidate({
+            id: convention.id,
+            status: convention.status,
+            type: "convention",
+            scope: convention.scope,
+            content: convention.content,
+            appliesTo: convention.appliesTo,
+            successCount: convention.successCount,
+            failCount: convention.failCount,
+            score:
+              overlapScore(convention.content) * 8 +
+              (convention.status === "confirmed" ? 8 : 5) +
+              scopeRank(convention.scope),
+          });
+        }
+      }
+      for (const convention of conventions) {
+        addCandidate({
+          id: convention.id,
+          status: convention.status,
+          type: "convention",
+          scope: convention.scope,
+          content: convention.content,
+          appliesTo: convention.appliesTo,
+          successCount: convention.successCount,
+          failCount: convention.failCount,
+          score:
+            overlapScore(convention.content) * 8 +
+            (convention.status === "confirmed" ? 7 : 4) +
+            scopeRank(convention.scope),
+        });
+      }
+      const selected = candidateRows.sort((a, b) => {
+        if (b.score !== a.score) {
+          return b.score - a.score;
+        }
+        const aConfirmed = a.status === "confirmed" ? 1 : 0;
+        const bConfirmed = b.status === "confirmed" ? 1 : 0;
+        if (bConfirmed !== aConfirmed) {
+          return bConfirmed - aConfirmed;
+        }
+        return b.id - a.id;
+      });
+      const pickedIds: number[] = [];
+      let usedTokens = 0;
+      for (const row of selected) {
+        if (decisionIds.has(row.id)) {
+          continue;
+        }
+        const statusLabel = row.status === "confirmed" ? "confirmed" : "unverified";
+        const hint =
+          row.status === "confirmed"
+            ? ""
+            : " (unverified hint — verify in repo/tool output before relying on it)";
+        const appliesToPart =
+          row.type === "convention" && row.appliesTo.length > 0
+            ? ` applies_to=${row.appliesTo.join(", ")}`
+            : "";
+        const line = `- [${statusLabel}/${row.type}/${row.scope}] ${row.content}${hint}${appliesToPart} [#${row.id}]`;
+        const lineTokens = estimateTokens(`${line}\n`);
+        if (experienceLines.length >= 6 || usedTokens + lineTokens > 800) {
+          continue;
+        }
+        experienceLines.push(line);
+        pickedIds.push(row.id);
+        usedTokens += lineTokens;
+      }
+      if (pickedIds.length > 0) {
+        const pickedSet = new Set(pickedIds);
+        const pickedConventions = selected
+          .filter((row) => row.type === "convention" && pickedSet.has(row.id))
+          .map((row) => row.id);
+        const pickedConventionSet = new Set(pickedConventions);
+        const pickedFacts = pickedIds.filter((id) => !pickedConventionSet.has(id));
+        if (pickedConventions.length > 0) {
+          memoryService.markConventionsInjected(pickedConventions);
+        }
+        if (pickedFacts.length > 0) {
+          memoryService.markFactsUsed(pickedFacts);
+        }
+      }
     } catch {
       decisions = [];
+      experienceLines = [];
     }
     const parts: string[] = [];
     if (quotes.length > 0) {
@@ -554,7 +746,13 @@ export class SessionRuntime {
     if (decisions.length > 0) {
       parts.push(
         "CONFIRMED DECISIONS (relevant — do not contradict without reporting why):\n" +
-          decisions.join("\n"),
+          decisions.map((item) => item.line).join("\n"),
+      );
+    }
+    if (experienceLines.length > 0) {
+      parts.push(
+        "RELEVANT PROJECT/USER EXPERIENCE (conventions + reusable facts):\n" +
+          experienceLines.join("\n"),
       );
     }
     parts.push(prompt);

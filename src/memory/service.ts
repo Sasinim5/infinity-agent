@@ -1414,6 +1414,20 @@ export class MemoryService {
     }
   }
 
+  markFactsUsed(ids: number[]): void {
+    const cleaned = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+    if (cleaned.length === 0) {
+      return;
+    }
+    const ts = nowIso();
+    const stmt = this.store.db.query(
+      "UPDATE facts SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2 AND valid_to IS NULL",
+    );
+    for (const id of cleaned) {
+      stmt.run(ts, id);
+    }
+  }
+
   recordConventionOutcome(ids: number[], ok: boolean): void {
     const cleaned = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
     if (cleaned.length === 0) {

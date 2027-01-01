@@ -173,6 +173,7 @@ async function main(): Promise<void> {
       sessionId: event.sessionId,
       taskId: event.taskId,
       state: event.state,
+      ...(event.topicId ? { topicId: event.topicId } : {}),
       ...(event.inboxTopicId ? { inboxTopicId: event.inboxTopicId } : {}),
       ...(event.summary ? { summary: event.summary } : {}),
     });
@@ -233,11 +234,49 @@ async function main(): Promise<void> {
   ctx.taskService.onTaskLive = (event) => {
     const base = { sessionId: event.sessionId, taskId: event.taskId, topicId: event.topicId };
     if (event.kind === "tool.start") {
-      hub.broadcast({ type: "task.tool.start", ...base, callId: event.callId, tool: event.tool, argsSummary: event.argsSummary });
+      hub.broadcast({
+        type: "task.tool.start",
+        ...base,
+        runId: event.runId,
+        attemptId: event.attemptId,
+        seq: event.seq,
+        callId: event.callId,
+        tool: event.tool,
+        argsSummary: event.argsSummary,
+        startedAt: event.startedAt,
+      });
     } else if (event.kind === "tool.end") {
-      hub.broadcast({ type: "task.tool.end", ...base, callId: event.callId, tool: event.tool, ok: event.ok, outputPreview: event.outputPreview, durationMs: event.durationMs });
+      hub.broadcast({
+        type: "task.tool.end",
+        ...base,
+        runId: event.runId,
+        attemptId: event.attemptId,
+        seq: event.seq,
+        callId: event.callId,
+        tool: event.tool,
+        ok: event.ok,
+        outputPreview: event.outputPreview,
+        durationMs: event.durationMs,
+      });
+    } else if (event.kind === "phase") {
+      hub.broadcast({
+        type: "task.phase",
+        ...base,
+        runId: event.runId,
+        attemptId: event.attemptId,
+        seq: event.seq,
+        phase: event.phase,
+        startedAt: event.startedAt,
+      });
     } else {
-      hub.broadcast({ type: "task.stream.delta", ...base, text: event.text });
+      hub.broadcast({
+        type: "task.stream.delta",
+        ...base,
+        runId: event.runId,
+        attemptId: event.attemptId,
+        seq: event.seq,
+        text: event.text,
+      });
     }
   };
   ctx.taskService.onUserPendingChanged = (event) => {

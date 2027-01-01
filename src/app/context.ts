@@ -737,6 +737,7 @@ export async function createAppContext(startupCwd: string): Promise<AppContext> 
     onTaskLog: (event, data) => {
       void logger.log(event, data);
     },
+    auxModel,
   });
   taskService.start();
 

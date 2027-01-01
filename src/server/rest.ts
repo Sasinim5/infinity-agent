@@ -515,6 +515,9 @@ export async function handleRest(
       }>;
       const hasMore = rows.length > limit;
       const page = rows.slice(0, limit).reverse();
+      const live = Number.isInteger(before) && before > 0
+        ? null
+        : ctx.taskService.getLiveSnapshot(topicId);
       const messageIds = page.map((row) => row.id);
       const toolEventsByMessage = new Map<number, Array<Record<string, unknown>>>();
       if (messageIds.length > 0) {
@@ -589,6 +592,7 @@ export async function handleRest(
           route: routeByMessage.get(row.id) ?? null,
         })),
         hasMore,
+        live,
       });
     }
     const topicCompact = path.match(/^\/api\/topics\/([^/]+)\/compact$/);
