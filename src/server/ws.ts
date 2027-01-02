@@ -251,8 +251,11 @@ export async function tryAutoTaskVerifyTurn(
   return true;
 }
 
-/** Task ids whose turn-end auto-verify fallback already fired (once per task). */
-const autoVerifyFallbackFired = new Set<number>();
+/** Turn-end auto-verify fallbacks fired per task attempt. Plain verification
+    gets one; an unreviewed error report is mandatory and gets more, still
+    bounded so a model that ignores it cannot loop forever. */
+const autoVerifyFallbackFired = new Map<string, number>();
+const MAX_ERROR_REVIEW_FALLBACKS = 3;
 
 function scheduleAutoVerifyFallback(
   ctx: AppContext,
@@ -261,13 +264,16 @@ function scheduleAutoVerifyFallback(
   sessionId: string,
   topicId: string,
 ): void {
+  const fallbackKey = (task: { id: number; attempt_id: number }) => `${task.id}:${task.attempt_id}`;
+  const reviewIds = new Set(ctx.taskService.listPendingErrorReviews(sessionId, topicId).map((task) => task.id));
   const pending = ctx.taskService
     .listTasks(sessionId)
     .filter(
       (task) =>
         task.parent_topic_id === topicId &&
-        task.status === "pending_review" &&
-        !autoVerifyFallbackFired.has(task.id),
+        (task.status === "pending_review" || reviewIds.has(task.id)) &&
+        (autoVerifyFallbackFired.get(fallbackKey(task)) ?? 0) <
+          (reviewIds.has(task.id) ? MAX_ERROR_REVIEW_FALLBACKS : 1),
     );
   for (const task of pending) {
     const verifyText = ctx.taskService.batchVerificationText({ taskId: task.id, sessionId });
@@ -275,17 +281,22 @@ function scheduleAutoVerifyFallback(
       // batchmates still running — the batch's own completion event verifies it.
       continue;
     }
-    autoVerifyFallbackFired.add(task.id);
+    const key = fallbackKey(task);
+    const firedBefore = autoVerifyFallbackFired.get(key) ?? 0;
+    autoVerifyFallbackFired.set(key, firedBefore + 1);
     // Defer one tick so this turn's lock/queue drain fully settles first.
     setTimeout(() => {
       const fresh = ctx.taskService.getTask(task.id, sessionId);
-      if (fresh?.status !== "pending_review") {
+      const reviewPending = ctx.taskService
+        .listPendingErrorReviews(sessionId, topicId)
+        .some((entry) => entry.id === task.id);
+      if (fresh?.status !== "pending_review" && !reviewPending) {
         return;
       }
       void tryAutoTaskVerifyTurn(ctx, hub, approvals, sessionId, topicId, verifyText).then((started) => {
         if (!started) {
           // Still busy (e.g. a queued message started) — allow a later turn end to retry.
-          autoVerifyFallbackFired.delete(task.id);
+          autoVerifyFallbackFired.set(key, firedBefore);
         }
       });
     }, 0);

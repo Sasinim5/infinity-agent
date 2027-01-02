@@ -1,3 +1,4 @@
+import type { TaskErrorReviewItem } from "../tasks/service";
 import { constants as fsConstants } from "node:fs";
 import {
   access,
@@ -99,6 +100,7 @@ export interface ToolRegistryOptions {
   /** Persist a researched capability note for a "provider/model" spec. */
   onModelNoteSave?: (spec: string, note: string) => string;
   onTaskVerify?: (id: number, verdict: "accept" | "revise" | "continue", feedback?: string) => string;
+  onTaskErrorReview?: (id: number, reviews?: TaskErrorReviewItem[]) => string;
   onSendTo?: (input: {
     target: string;
     content: string;
@@ -467,6 +469,7 @@ export class ToolRegistry {
   private readonly tasksAllowWrite: boolean;
   private readonly onModelNoteSave?: (spec: string, note: string) => string;
   private readonly onTaskVerify?: (id: number, verdict: "accept" | "revise" | "continue", feedback?: string) => string;
+  private readonly onTaskErrorReview?: (id: number, reviews?: TaskErrorReviewItem[]) => string;
   private readonly onSendTo?: (input: {
     target: string;
     content: string;
@@ -519,6 +522,7 @@ export class ToolRegistry {
     this.tasksAllowWrite = options.tasksAllowWrite === true;
     this.onModelNoteSave = options.onModelNoteSave;
     this.onTaskVerify = options.onTaskVerify;
+    this.onTaskErrorReview = options.onTaskErrorReview;
     this.onSendTo = options.onSendTo;
     this.onTodoRead = options.onTodoRead;
     this.onTodoWrite = options.onTodoWrite;
@@ -563,6 +567,7 @@ export class ToolRegistry {
     this.autoApproved.add("todo_write");
     this.autoApproved.add("log_for_user");
     this.autoApproved.add("task_verify");
+    this.autoApproved.add("task_error_review");
     this.autoApproved.add("send_to");
     this.autoApproved.add("model_note_save");
     this.registerBuiltins();
@@ -1680,6 +1685,64 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
             throw new Error("id and verdict (accept|revise|continue) are required");
           }
           return this.onTaskVerify!(id, verdict, this.readString(args, "feedback") ?? undefined);
+        },
+      });
+    }
+
+    if (this.onTaskErrorReview) {
+      this.register({
+        schema: {
+          type: "function",
+          function: {
+            name: "task_error_review",
+            description:
+              "Mandatory review of the ERRORS a background task reported. Omit reviews to read every recorded error. Otherwise cover EVERY error number exactly once (group errors sharing a root cause): 'saved' = you stored a new convention with memory_save (fact_id required); 'already_covered' = an existing convention covers it (fact_id required); 'not_saved' = not worth keeping. Each needs a concrete reason. Until this is recorded, task_verify is refused for the task, and a failed task blocks spawn_task.",
+            parameters: {
+              type: "object",
+              properties: {
+                id: { type: "integer", description: "Task id" },
+                reviews: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      errors: { type: "array", items: { type: "integer" }, description: "Error numbers, e.g. [1,3] for E1 and E3" },
+                      decision: { type: "string", enum: ["saved", "already_covered", "not_saved"] },
+                      fact_id: { type: "integer", description: "Required for saved and already_covered" },
+                      reason: { type: "string", description: "Root cause and why it is or is not worth keeping" },
+                    },
+                    required: ["errors", "decision", "reason"],
+                  },
+                },
+              },
+              required: ["id"],
+            },
+          },
+        },
+        requiresPermission: false,
+        run: async (args) => {
+          const id = this.readInteger(args, "id");
+          if (!id) {
+            throw new Error("id is required");
+          }
+          const raw = (args as Record<string, unknown>).reviews;
+          if (raw !== undefined && !Array.isArray(raw)) {
+            throw new Error("reviews must be an array");
+          }
+          const reviews = (raw as unknown[] | undefined)?.map((entry): TaskErrorReviewItem => {
+            const item = (entry ?? {}) as Record<string, unknown>;
+            const decision = item.decision;
+            if (decision !== "saved" && decision !== "already_covered" && decision !== "not_saved") {
+              throw new Error("decision must be saved, already_covered or not_saved");
+            }
+            return {
+              errors: Array.isArray(item.errors) ? item.errors.map(Number) : [],
+              decision,
+              ...(typeof item.fact_id === "number" ? { factId: item.fact_id } : {}),
+              reason: typeof item.reason === "string" ? item.reason : "",
+            };
+          });
+          return this.onTaskErrorReview!(id, reviews);
         },
       });
     }

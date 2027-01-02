@@ -325,7 +325,7 @@ describe("task error report", () => {
     expect(errors[0].laterSuccess).toBeNull();
   });
 
-  test("caps distinct errors and reports how many were hidden", async () => {
+  test("keeps every error for review but caps how many the report prints", async () => {
     const store = await makeStore();
     const memory = makeMemory(store);
     const { sessionId, topicId } = seed(store);
@@ -335,8 +335,8 @@ describe("task error report", () => {
     }
     const service = makeTaskService({ store, memory }) as any;
     const { errors, omitted } = service.collectTaskErrors(topicId, userMessageId);
-    expect(errors).toHaveLength(10);
-    expect(omitted).toBe(4);
+    expect(errors).toHaveLength(14);
+    expect(omitted).toBe(0);
     const text = service.renderTaskErrors({ errors, errorsOmitted: omitted }).join("\n");
     expect(text.length).toBeLessThan(7000);
     const shown = (text.match(/\[event /g) ?? []).length;
@@ -362,6 +362,10 @@ describe("task error report", () => {
     expect(model.seenPrompt).toContain("error text copied verbatim");
     expect(model.seenPrompt).not.toContain("its root cause");
     expect(model.seenTools).not.toContain("memory_forget");
+    // Reviewing is the dispatcher's job; executors only report.
+    expect(model.seenTools).not.toContain("task_error_review");
+    expect(service.getTask(taskId, seeded.sessionId)!.error_review_state).toBe("required");
+    expect(() => service.verifyTask(taskId, seeded.sessionId, "accept")).toThrow("unreviewed error");
     expect(conventionCount(store)).toBe(0);
     const text = service.batchVerificationText({ taskId, sessionId: seeded.sessionId })!;
     expect(text).toContain("Identifier not found: AppContext");
@@ -396,6 +400,14 @@ describe("task error report", () => {
     const failedText = failing.batchVerificationText({ taskId: failedId, sessionId: seeded.sessionId })!;
     expect(failedText).toContain("ERRORS (program-recorded");
     expect(failedText).toContain("EXPERIENCE REVIEW");
+    // Failed tasks skip task_verify, so they block new dispatches instead.
+    expect(failing.errorReviewDispatchBlock(seeded.sessionId, seeded.topicId)).toContain(`#${failedId}`);
+    expect(failing.buildPendingVerificationBlock(seeded.sessionId)).toContain(`task #${failedId}`);
+    const count = JSON.parse(failing.getTask(failedId, seeded.sessionId)!.facts_json!).errors.length;
+    failing.reviewTaskErrors(failedId, seeded.sessionId, [
+      { errors: Array.from({ length: count }, (_, i) => i + 1), decision: "not_saved", reason: "artificial failure in a test fixture" },
+    ]);
+    expect(failing.errorReviewDispatchBlock(seeded.sessionId, seeded.topicId)).toBeNull();
 
     const clean = makeTaskService({ store, memory, model: new ScriptedModel([{ content: "done" }]) });
     const cleanId = clean.createTask(seeded.sessionId, seeded.topicId, "say done");
@@ -460,6 +472,72 @@ describe("task error report", () => {
     store.db.query("UPDATE facts SET status = 'rejected', valid_to = '2027-01-01' WHERE type = 'convention'").run();
     expect((await tools.run(saveCall())).output).toContain("already rejected");
     expect(conventionCount(store)).toBe(2);
+  });
+
+  test("the gate refuses every verdict until each error has a valid decision", async () => {
+    const store = await makeStore();
+    const memory = makeMemory(store);
+    const seeded = seed(store);
+    const { sessionId, topicId } = seeded;
+    const service = makeTaskService({ store, memory });
+    const { task } = await seedTaskAttempt(store, sessionId, topicId);
+    const error = (message: string) => ({ eventIds: [1], tool: "shell", occurrences: 1, invocation: "bun test", diagnostics: message, laterSuccess: null });
+    store.db
+      .query("UPDATE tasks SET status = 'pending_review', error_review_state = 'required', facts_json = ?1 WHERE id = ?2")
+      .run(JSON.stringify({ files: [], claimRefusals: [], observations: null, errors: [error("alpha"), error("beta")], builtAt: "" }), task.id);
+    const reason = "one-off typo in a throwaway command";
+    for (const verdict of ["accept", "revise", "continue"] as const) {
+      expect(() => service.verifyTask(task.id, sessionId, verdict, "x")).toThrow("unreviewed error");
+    }
+    expect(service.reviewTaskErrors(task.id, sessionId)).toContain("beta");
+    const review = (items: any[]) => () => service.reviewTaskErrors(task.id, sessionId, items);
+    expect(review([{ errors: [1], decision: "not_saved", reason }])).toThrow("still missing:\nE2");
+    expect(review([{ errors: [1, 3], decision: "not_saved", reason }])).toThrow("unknown error E3");
+    expect(review([{ errors: [1, 1], decision: "not_saved", reason }])).toThrow("reviewed twice");
+    expect(review([{ errors: [1, 2], decision: "not_saved", reason: " " }])).toThrow("concrete reason");
+    expect(review([{ errors: [1, 2], decision: "saved", factId: 9999, reason }])).toThrow("existing, valid convention");
+    expect(service.getTask(task.id, sessionId)!.error_review_state).toBe("required");
+
+    const saved = await makeRegistry(memory, seeded).run(saveCall());
+    const factId = Number(/#(\d+)/.exec(saved.output)![1]);
+    store.db.query("UPDATE facts SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1").run(factId);
+    expect(review([{ errors: [1, 2], decision: "saved", factId, reason }])).toThrow("use already_covered");
+    review([
+      { errors: [1], decision: "already_covered", factId, reason },
+      { errors: [2], decision: "not_saved", reason },
+    ])();
+    const row = service.getTask(task.id, sessionId)!;
+    expect(row.error_review_state).toBe("done");
+    expect(JSON.parse(row.error_review_json!)[0].reviews).toHaveLength(2);
+    expect(service.verifyTask(task.id, sessionId, "accept")).toBe(`task #${task.id} accepted`);
+  });
+
+  test("the review tool passes decisions through and reports refusals as failures", async () => {
+    const store = await makeStore();
+    const memory = makeMemory(store);
+    const seeded = seed(store);
+    const seen: unknown[] = [];
+    const tools = new ToolRegistry({
+      cwd: seeded.cwd,
+      maxOutputChars: 3000,
+      autoApprove: [],
+      search: { autoApprove: false },
+      confirm: async () => "no",
+      memoryService: memory,
+      onTaskErrorReview: (id: number, reviews: unknown) => {
+        seen.push([id, reviews]);
+        return "recorded";
+      },
+      onTaskVerify: () => {
+        throw new Error("refused: unreviewed");
+      },
+    } as never);
+    const call = (name: string, args: unknown) => tools.run({ id: "c", name, arguments: JSON.stringify(args) });
+    const ok = await call("task_error_review", { id: 7, reviews: [{ errors: [1], decision: "saved", fact_id: 3, reason: "r" }] });
+    expect(ok.output).toContain("recorded");
+    expect(seen).toEqual([[7, [{ errors: [1], decision: "saved", factId: 3, reason: "r" }]]]);
+    expect((await call("task_error_review", { id: 7, reviews: [{ errors: [1], decision: "skip", reason: "r" }] })).ok).toBe(false);
+    expect((await call("task_verify", { id: 7, verdict: "accept" })).ok).toBe(false);
   });
 
   test("disabled tools are hidden and refused even with approve-all", async () => {

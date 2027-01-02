@@ -833,6 +833,14 @@ function applyMigrations(db: Database): void {
   if (!hasColumn(db, "tasks", "todo_ref")) {
     db.exec("ALTER TABLE tasks ADD COLUMN todo_ref TEXT NULL");
   }
+  // Mandatory error review: state is NULL (nothing to review / legacy row),
+  // 'required' or 'done'; the JSON keeps the dispatcher's decisions per attempt.
+  if (!hasColumn(db, "tasks", "error_review_state")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN error_review_state TEXT NULL");
+  }
+  if (!hasColumn(db, "tasks", "error_review_json")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN error_review_json TEXT NULL");
+  }
   if (!hasColumn(db, "kb_domains", "build_state")) {
     db.exec("ALTER TABLE kb_domains ADD COLUMN build_state TEXT NOT NULL DEFAULT 'none'");
   }

@@ -314,6 +314,10 @@ export class SessionRuntime {
         if (!topic) {
           return "cannot spawn task without active topic";
         }
+        const reviewBlock = taskService.errorReviewDispatchBlock(session.id, topic.id);
+        if (reviewBlock) {
+          throw new Error(reviewBlock);
+        }
         const enriched = this.buildTaskContract(session.id, session.cwd, topic.id, prompt, batchKey, extra);
         const taskId = taskService.createTask(
           session.id,
@@ -326,6 +330,7 @@ export class SessionRuntime {
         return `queued task #${taskId}`;
       },
       onTaskVerify: (id, verdict, feedback) => taskService.verifyTask(id, session.id, verdict, feedback),
+      onTaskErrorReview: (id, reviews) => taskService.reviewTaskErrors(id, session.id, reviews),
       onSendTo: async ({ target, content, session: sessionNeedle, priority }) => {
         let targetSession = session;
         if (sessionNeedle) {
