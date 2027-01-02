@@ -361,6 +361,12 @@ describe("task error report", () => {
     // Executors copy raw errors; diagnosing them is the dispatcher's job.
     expect(model.seenPrompt).toContain("error text copied verbatim");
     expect(model.seenPrompt).not.toContain("its root cause");
+    // Dispatcher leads are advice; they must not turn into a file boundary.
+    expect(model.seenPrompt).toContain("is advice from the dispatcher, not a requirement");
+    expect(model.seenPrompt).not.toContain("strictly within the files your contract names");
+    // Parallel executors test their own change; the dispatcher runs the full suite.
+    expect(model.seenPrompt).toContain("Test only what you changed");
+    expect(model.seenPrompt).toContain("If no existing test covers your change, that is not a pass");
     expect(model.seenTools).not.toContain("memory_forget");
     // Reviewing is the dispatcher's job; executors only report.
     expect(model.seenTools).not.toContain("task_error_review");
@@ -439,6 +445,11 @@ describe("task error report", () => {
     expect(text).toContain("first failure");
     expect(text).toContain("second failure");
     expect(text.split("EXPERIENCE REVIEW").length - 1).toBe(1);
+    // The full suite is run once per batch by the dispatcher, not per task.
+    expect(text.split("FULL TEST SUITE").length - 1).toBe(1);
+    // An unattributed failure must not be pinned on one task.
+    expect(text).toContain("do not assume a single task is at fault");
+    expect(text).toContain("UNVERIFIED BEHAVIOR");
     // A cancelled member must not surface errors of an earlier attempt.
     store.db.query("UPDATE tasks SET status = 'cancelled' WHERE batch_id = 'b1'").run();
     expect(service.batchVerificationText({ taskId: taskIds[0], sessionId })).not.toContain("first failure");

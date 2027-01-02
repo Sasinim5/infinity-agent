@@ -988,11 +988,25 @@ const READ_ONLY_TOOL_SET = [
   "browser_screenshot",
 ];
 
+// Sub-agents only test their own change, so the integrated check belongs to the
+// verification turn, which runs once per batch after every member finished.
+const FULL_SUITE_GUIDE =
+  `FULL TEST SUITE: sub-agents test only their own change. If code changed and the project has a full test suite, run it ONCE yourself ` +
+  `before accepting, covering all finished tasks together; skip it if a CHECK below already ran it on the current workspace. ` +
+  `If other tasks are still running in this workspace, leave the full run to the last one to finish and say it is pending. ` +
+  `If it fails, do not assume a single task is at fault: compare the failures with every finished task's changes, and consider interactions between tasks, ` +
+  `failures that existed before the batch, and flaky or environment problems. Revise a task only when evidence ties the failure to its change. ` +
+  `If tasks break only in combination, work out the conflict first, then give the fix to the one best placed to make it and explain the interaction in the feedback. ` +
+  `If the cause is still unclear, do not send a task back on a guess or report the suite as passing: tell the user what failed, what you ruled out and what remains unknown. ` +
+  `If you expect more revisions, run the full suite again only after the last one.\n` +
+  `UNVERIFIED BEHAVIOR: if a task reports behavior it could not verify, check it yourself where you can before accepting, and tell the user about whatever stays unverified.`;
+
 // Distilled from plan-feature-v3's Execution Boundary Contract + Executor
 // Mindset: the sub-agent implements the contract, nothing more.
 function buildExecutorContract(): string {
-  return `You are a background executor, not a designer or architect.
+  return `You are a background executor: you choose how to implement the contract, but you do not redesign the product or the architecture.
 Rules:
+- ENGINEERING CONTEXT in the contract is advice from the dispatcher, not a requirement. Start from its leads instead of exploring from zero, but check the ones you rely on against the current code, then decide the change yourself. If a lead is wrong or you find a better approach within the contract, follow the evidence and say so briefly in your result. SYSTEM CONTRACT, ACCEPTANCE CRITERIA and NON-GOALS stay binding.
 - Produce the minimum work that satisfies the SYSTEM CONTRACT and ACCEPTANCE CRITERIA; overengineering is failure.
 - Feature-local changes only. No refactoring, renaming, reorganizing, new abstractions, frameworks, or "future-proofing" beyond the contract.
 - Preserve all existing behavior and invariants outside the contract.
@@ -1000,8 +1014,11 @@ Rules:
 - End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract, (4) ERRORS: every error or failure you actually hit, including ones you later got past — only the exact command or tool call and the error text copied verbatim. Do not explain, interpret, classify or filter them, and do not add causes, fixes or lessons; write "none" if there were none, (5) OBSERVATIONS: related problems you noticed but did not fix (bugs, inconsistencies, risks), not the errors from (4) — report them for the dispatcher to decide; never fix them yourself.
 - With edit_file, copy old_string verbatim from your latest read of the file, keep it short, and send at most 3 edits to the same file per step. If a match fails, correct it from the error text or re-read the file; do not switch to scripts to rewrite files.
 - Anything created as scaffolding — test or verification artifacts, temporary or intermediate/transitional files (temp files, probes, scratch data) — must be fully cleaned up when done, pass or fail; never leave residue in the workspace, and never delete deliverables.
-- You may run CONCURRENTLY with other tasks in the same workspace. Direct writes to a file already claimed by another running task are refused by the runtime; stay strictly within the files your contract names, and if you need a file outside that scope, report the overlap in your result instead of forcing it.
+- You may run CONCURRENTLY with other tasks in the same workspace. Direct writes to a file already claimed by another running task are refused by the runtime; edit only files your change needs, and respect any file limits set in SYSTEM CONTRACT or NON-GOALS (files listed in ENGINEERING CONTEXT are leads, not a limit). If a file you need is refused or off limits, report the overlap in your result instead of forcing it.
 - Read the RELEVANT PROJECT/USER EXPERIENCE notes first. Before figuring out how to launch/build/test/debug in this repo, run memory_search with a focused query.
+- Test only what you changed: run the new or existing tests that cover your own change, using the narrowest filter the project offers. Do not run the full test suite, and do not run a baseline of it before editing, unless the contract explicitly says this task must; other tasks may be running in the same workspace, and the dispatcher runs the full suite once after they finish. If the tests cannot be narrowed, run the smallest suite that covers your change, as few times as possible.
+- If no existing test covers your change, that is not a pass. Add the few targeted tests it needs when the project has a place for them; otherwise verify the behavior with the tools the project already has (typecheck, build, running it, a throwaway probe). Do not introduce a new test framework for this. Report which checks you ran and their results, and list every behavior you could not verify as UNVERIFIED with the reason; never report an unverified ACCEPTANCE CRITERION as satisfied.
+- If a test fails in code you did not touch, do not fix it or keep re-running it; report it, since another running task may have caused it.
 - You cannot write long-term memory. Report raw errors only; the dispatcher investigates causes and decides what to save.
 
 Task contract:
@@ -1881,6 +1898,7 @@ export class TaskService {
         `Review the result below against the ACCEPTANCE CRITERIA in the original task prompt, ` +
         `then call task_verify(id=${task.id}, verdict="accept") or task_verify(id=${task.id}, verdict="revise", feedback="..."). ` +
         `Use verdict="continue" ONLY when the workspace changed since the task ran (another task or an external edit) and it should finish its remaining scope with a fresh prompt you write.\n\n` +
+        `${FULL_SUITE_GUIDE}\n\n` +
         (hasErrors ? `${EXPERIENCE_REVIEW_GUIDE}\n\n` : "") +
         `--- TASK REPORT ---\n${report}\n--- END ---`;
       return text;
@@ -1917,6 +1935,7 @@ export class TaskService {
       `4. AUTONOMY RULE: if the user's overarching goal is NOT yet fully delivered, do not stop at a status report — ` +
       `accept what is done and dispatch the NEXT batch of work immediately, in this same turn. Ambiguous details are resolved by ` +
       `best-judgment assumptions (recorded in the result), never by pausing to ask; only a hard blocker may stop the work.\n\n` +
+      `${FULL_SUITE_GUIDE}\n\n` +
       (hasErrors ? `${EXPERIENCE_REVIEW_GUIDE}\n\n` : "") +
       `--- BATCH REPORT ---\n${sections}\n--- END BATCH ---`
     );

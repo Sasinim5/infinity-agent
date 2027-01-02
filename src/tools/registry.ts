@@ -1606,9 +1606,11 @@ Sub-agent toolset right now: ${this.tasksAllowWrite
 
 The prompt MUST be a self-contained contract (the sub-agent sees nothing else):
 - SYSTEM CONTRACT: what "done" means, in observable behavior, not implementation.
-- EXECUTION PLAN: 3-6 goal-level steps. No file paths, no code, no function names.
+- ENGINEERING CONTEXT (advisory): what you already know that saves the sub-agent from starting at zero — framework/stack and relevant architecture, likely files/functions/entry points, existing patterns to reuse, suggested direction, pitfalls, how to run the relevant tests. Mark each item as confirmed (say where you saw it) or a guess. Share what this conversation already established; do not research just to fill this in, and write "none" if you know nothing useful. No finished code or line-by-line instructions: the sub-agent verifies these leads and chooses the solution itself. Anything that is truly mandatory (user requirements, project rules) belongs in SYSTEM CONTRACT or NON-GOALS, not here.
+- EXECUTION PLAN: 3-6 goal-level steps. Keep file paths, function names and implementation ideas in ENGINEERING CONTEXT.
 - ACCEPTANCE CRITERIA: binary observable checks the caller can verify afterwards.
 - NON-GOALS: explicit out-of-scope items.
+TESTS: ask the sub-agent only for tests covering its own change, sized to that change. Do not put the full test suite in ACCEPTANCE CRITERIA or verification_commands: parallel tasks would each run it against the others' half-finished edits. You run the full suite once, after the whole batch finishes.
 For bug fixes, prepend ROOT CAUSE: the single most likely failure mechanism with evidence, at least one alternative cause and why it is ruled out; the plan must be ONE minimal fix, not a redesign.
 
 When the task completes, verify the result against its ACCEPTANCE CRITERIA before reporting to the user.`,
@@ -1631,7 +1633,7 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
                   type: "array",
                   items: { type: "string" },
                   description:
-                    "Optional: project-existing check commands (typecheck/build/tests) the RUNTIME executes after the task finishes; results become objective facts for your verification — the sub-agent's own claims stay self-reported.",
+                    "Optional: quick project-existing check commands (typecheck, or tests targeted at this task's change; not the full suite) the RUNTIME executes as soon as THIS task finishes, while batchmates may still be running; results become objective facts for your verification — the sub-agent's own claims stay self-reported.",
                 },
               },
               required: this.subagentModels && this.subagentModels().length > 0
