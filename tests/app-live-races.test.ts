@@ -385,3 +385,73 @@ describe("app.js live/history races", () => {
     expect(String(state.taskLive["task-1"].dom.phaseTextEl.textContent)).toContain("task.liveThinking");
   });
 });
+
+describe("opening a topic switches the chat pane immediately", () => {
+  function openSetup() {
+    const h = createHarness();
+    const { state } = h.app;
+    state.currentSessionId = "s1";
+    state.viewTopic.s1 = "main";
+    state.topics.s1 = [
+      { id: "main", title: "Main", isTaskTopic: false },
+      { id: "task-1", title: "Task", isTaskTopic: true },
+    ];
+    h.app.setRenderMessage((m: { content: string }) => "<div class='msg'>" + m.content + "</div>");
+    h.getEl("streamInner").innerHTML = "OLD MAIN CHAT";
+    return h;
+  }
+  const page = (content: string) => makeJsonResponse({
+    messages: [{ id: 1, role: "user", content, createdAt: "2027-01-01T00:00:00.000Z" }],
+    hasMore: false,
+    live: null,
+  });
+
+  test("old chat is replaced before the history response arrives", async () => {
+    const h = openSetup();
+    const pending = makeDeferred<unknown>();
+    h.setFetch(async () => pending.promise);
+    const opening = h.app.selectTopic("task-1", { forceHistory: true });
+    expect(h.getEl("streamInner").innerHTML).not.toContain("OLD MAIN CHAT");
+    expect(h.getEl("streamInner").innerHTML).toContain("empty.loadingTopic");
+    pending.resolve(page("task prompt"));
+    await opening;
+    expect(h.getEl("streamInner").innerHTML).toContain("task prompt");
+  });
+
+  test("cached history shows at once while the refresh is pending", async () => {
+    const h = openSetup();
+    h.app.state.msgCache["task-1"] = {
+      messages: [{ id: 1, role: "user", content: "cached prompt", createdAt: "2027-01-01T00:00:00.000Z" }],
+      hasMore: false,
+    };
+    const pending = makeDeferred<unknown>();
+    h.setFetch(async () => pending.promise);
+    const opening = h.app.selectTopic("task-1", { forceHistory: true });
+    expect(h.getEl("streamInner").innerHTML).toContain("cached prompt");
+    pending.resolve(page("fresh prompt"));
+    await opening;
+    expect(h.getEl("streamInner").innerHTML).toContain("fresh prompt");
+  });
+
+  test("a failed load shows an error with retry, not the old chat", async () => {
+    const h = openSetup();
+    h.setFetch(async () => { throw new Error("offline"); });
+    await h.app.selectTopic("task-1", { forceHistory: true });
+    const html = h.getEl("streamInner").innerHTML;
+    expect(html).not.toContain("OLD MAIN CHAT");
+    expect(html).toContain("empty.loadFailed");
+    expect(html).toContain("loadMessages('task-1')");
+  });
+
+  test("a slow response for a topic already left does not overwrite the current one", async () => {
+    const h = openSetup();
+    const slow = makeDeferred<unknown>();
+    h.setFetch(async (path: string) => path.includes("task-1") ? slow.promise : page("main prompt"));
+    const first = h.app.selectTopic("task-1", { forceHistory: true });
+    await h.app.selectTopic("main", { forceHistory: true });
+    slow.resolve(page("task prompt"));
+    await first;
+    expect(h.getEl("streamInner").innerHTML).toContain("main prompt");
+    expect(h.getEl("streamInner").innerHTML).not.toContain("task prompt");
+  });
+});

@@ -352,6 +352,10 @@ async function main(): Promise<void> {
     Bun.serve<WsData>({
       hostname: "127.0.0.1",
       port,
+      // Never close idle keep-alive connections. On Windows a running shell child
+      // inherits the socket handle, so the browser never sees the close: it reuses
+      // the dead connection and the request hangs until that child exits.
+      idleTimeout: 0,
       async fetch(req, serverRef) {
       const url = new URL(req.url);
       if (url.pathname === "/ws") {

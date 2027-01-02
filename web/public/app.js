@@ -1213,8 +1213,12 @@ async function selectTopic(topicId, opts = {}) {
   updateChatHead();
   if (!topicId) { renderStreamEmpty(curTopics().length ? t('empty.pickTopic') : t('sidebar.noTopics')); mountLiveTurn(); return; }
   const forceHistory = !!opts.forceHistory || !!topicById(topicId)?.isTaskTopic || topicHasRunningTask(topicId);
+  // Switch the pane before fetching: a slow or failed request must never leave
+  // the previous topic's chat under the new title.
+  if (state.msgCache[topicId]) renderHistory(topicId);
+  else { renderStreamEmpty(t('empty.loadingTopic')); mountLiveTurn(); }
   if (forceHistory || !state.msgCache[topicId]) await loadMessages(topicId);
-  else renderHistory(topicId);
+  if (topicId !== curTopicId()) return; // user moved on while this was loading
   loadTodos();
   loadPendingItems();
   loadSupervisor();
@@ -1246,7 +1250,17 @@ async function loadMessages(topicId, before) {
       }
     }
   } catch (e) {
-    if (!before) flushBufferedTaskLive(topicId);
+    if (!before && state.topicLoadToken[topicId] !== token) return; // a newer load owns the view
+    if (!before) {
+      delete state.topicLoading[topicId];
+      if (topicId === curTopicId() && !state.msgCache[topicId]) {
+        $('streamInner').innerHTML = `<div class="empty">${t('empty.loadFailed')}</div><button class="load-more" onclick="loadMessages('${topicId}')">${t('empty.retryLoad')}</button>`;
+        restoreLiveAfterHistoryRender(topicId);
+      }
+      // drop rather than replay: replaying a mid-run event would refetch in a loop
+      if (!state.taskLive[topicId]) delete state.taskLiveBuffered[topicId];
+      else flushBufferedTaskLive(topicId);
+    }
     toast(t('app.restFailed', { msg: esc(e.message) }), 'error');
     return;
   }
