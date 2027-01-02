@@ -115,6 +115,8 @@ export interface ToolRegistryOptions {
     originMessageId?: number | null;
   }) => string | Promise<string>;
   allowedTools?: string[];
+  /** Tools removed from this registry: hidden from the model and refused. */
+  disabledTools?: string[];
   denyPermissionPrompts?: boolean;
   /** MCP servers: their tools are registered as mcp__<server>__<tool>. */
   mcpManager?: McpManager;
@@ -481,6 +483,7 @@ export class ToolRegistry {
     originMessageId?: number | null;
   }) => string | Promise<string>;
   private readonly allowedTools: Set<string> | null;
+  private readonly disabledTools: Set<string>;
   private readonly denyPermissionPrompts: boolean;
   private readonly mcpManager?: McpManager;
   private readonly autoApproveAllFn?: () => boolean;
@@ -520,6 +523,7 @@ export class ToolRegistry {
     this.onTodoRead = options.onTodoRead;
     this.onTodoWrite = options.onTodoWrite;
     this.onLogForUser = options.onLogForUser;
+    this.disabledTools = new Set(options.disabledTools ?? []);
     this.allowedTools = Array.isArray(options.allowedTools)
       ? new Set(options.allowedTools)
       : null;
@@ -712,7 +716,10 @@ export class ToolRegistry {
     // MCP-first enforcement: mark gated write tools so the model sees the
     // restriction before attempting a call (run() enforces it regardless).
     const enforcement = this.mcpManager?.enforcementFor(this.cwd) ?? null;
-    return [...this.tools.values()].map((tool) => {
+    const visible = [...this.tools.values()].filter(
+      (tool) => !this.disabledTools.has(tool.schema.function.name),
+    );
+    return visible.map((tool) => {
       const name = tool.schema.function.name;
       if (enforcement && (name === "edit_file" || name === "write_file")) {
         return {
@@ -774,11 +781,12 @@ export class ToolRegistry {
       };
     }
     if (
-      this.allowedTools &&
-      !this.allowedTools.has(request.name) &&
-      // Task whitelists govern built-in tools; MCP tool availability is already
-      // governed by the manager (connected servers only) and the approval path.
-      !(this.mcpManager && request.name.startsWith("mcp__"))
+      this.disabledTools.has(request.name) ||
+      (this.allowedTools &&
+        !this.allowedTools.has(request.name) &&
+        // Task whitelists govern built-in tools; MCP tool availability is already
+        // governed by the manager (connected servers only) and the approval path.
+        !(this.mcpManager && request.name.startsWith("mcp__")))
     ) {
       const output = `tool disabled in this context: ${request.name}`;
       onTrace?.({
@@ -2050,6 +2058,22 @@ When the task completes, verify the result against its ACCEPTANCE CRITERIA befor
           }
         }
         const userExplicitlyAsked = args.user_explicitly_asked === true;
+        if (type === "convention") {
+          const equivalent = this.memoryService.findEquivalentConvention({
+            sessionCwd: this.turnContext.sessionCwd,
+            scope: scope === "user" ? "user" : "project",
+            content: redactSecrets(content),
+            appliesTo,
+          });
+          // An explicit user request may revive a rejected entry.
+          const userOverride = userExplicitlyAsked && this.turnContext.userRememberIntent;
+          if (equivalent?.status === "rejected" && !userOverride) {
+            return `not saved: the user already rejected equivalent convention #${equivalent.id}. Do not save it again unless the user asks.`;
+          }
+          if (equivalent && equivalent.status !== "rejected" && equivalent.id !== supersedesId) {
+            return `not saved: equivalent convention #${equivalent.id} (${equivalent.status}) already exists. Save nothing, or pass supersedes_id=${equivalent.id} with the same applies_to to improve it.`;
+          }
+        }
         const saved = this.memoryService.saveFact({
           type,
           content: redactSecrets(content),

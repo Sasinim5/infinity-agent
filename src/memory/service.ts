@@ -718,6 +718,69 @@ export class MemoryService {
     return resolved;
   }
 
+  /** Duplicate guard for conventions. Active matches win over rejected ones.
+      A project entry does not block saving a broader user-scope one. */
+  findEquivalentConvention(input: {
+    sessionCwd: string;
+    scope: "user" | "project";
+    content: string;
+    appliesTo: string[];
+  }): { id: number; status: FactStatus } | null {
+    const canonical = (patterns: string[]): string[] =>
+      patterns.map((pattern) => {
+        const parsed = parseAppliesToPattern(pattern);
+        return (parsed ? formatAppliesToPattern(parsed) : pattern.trim()).toLowerCase();
+      });
+    const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
+    const targetText = norm(input.content);
+    const targetTokens = new Set(tokenizeHybrid(targetText));
+    const targetPatterns = new Set(canonical(input.appliesTo));
+    const rows = this.store.db
+      .query(
+        `SELECT id, scope, status, content, COALESCE(applies_to, '[]') AS appliesToRaw
+         FROM facts
+         WHERE type = 'convention'
+           AND (scope = 'user' OR (scope = 'project' AND scope_key = ?1))
+           AND (valid_to IS NULL OR status = 'rejected')
+         ORDER BY CASE WHEN status = 'rejected' THEN 1 ELSE 0 END, id DESC`,
+      )
+      .all(normalizeProjectScopeKey(input.sessionCwd)) as Array<{
+      id: number;
+      scope: string;
+      status: FactStatus;
+      content: string;
+      appliesToRaw: string;
+    }>;
+    for (const row of rows) {
+      if (input.scope === "user" && row.scope === "project" && row.status !== "rejected") {
+        continue;
+      }
+      let patterns: string[] = [];
+      try {
+        const parsed = JSON.parse(row.appliesToRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          patterns = parsed.filter((item): item is string => typeof item === "string");
+        }
+      } catch {
+        continue;
+      }
+      if (!canonical(patterns).some((pattern) => targetPatterns.has(pattern))) {
+        continue;
+      }
+      const text = norm(row.content);
+      if (text !== targetText) {
+        const tokens = new Set(tokenizeHybrid(text));
+        const shared = [...tokens].filter((token) => targetTokens.has(token)).length;
+        const union = tokens.size + targetTokens.size - shared;
+        if (union === 0 || shared / union < 0.82) {
+          continue;
+        }
+      }
+      return { id: row.id, status: row.status };
+    }
+    return null;
+  }
+
   forgetFact(id: number): void {
     const ts = nowIso();
     const db = this.store.db;
