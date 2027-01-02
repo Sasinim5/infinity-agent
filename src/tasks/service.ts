@@ -998,6 +998,7 @@ Rules:
 - Preserve all existing behavior and invariants outside the contract.
 - You cannot ask the user questions. Make reasonable assumptions and state them explicitly in your result.
 - End your result with: (1) what was done, (2) how each ACCEPTANCE CRITERION is satisfied, (3) any deviations from the contract, (4) ERRORS: every error or failure you actually hit, including ones you later got past — only the exact command or tool call and the error text copied verbatim. Do not explain, interpret, classify or filter them, and do not add causes, fixes or lessons; write "none" if there were none, (5) OBSERVATIONS: related problems you noticed but did not fix (bugs, inconsistencies, risks), not the errors from (4) — report them for the dispatcher to decide; never fix them yourself.
+- With edit_file, copy old_string verbatim from your latest read of the file, keep it short, and send at most 3 edits to the same file per step. If a match fails, correct it from the error text or re-read the file; do not switch to scripts to rewrite files.
 - Anything created as scaffolding — test or verification artifacts, temporary or intermediate/transitional files (temp files, probes, scratch data) — must be fully cleaned up when done, pass or fail; never leave residue in the workspace, and never delete deliverables.
 - You may run CONCURRENTLY with other tasks in the same workspace. Direct writes to a file already claimed by another running task are refused by the runtime; stay strictly within the files your contract names, and if you need a file outside that scope, report the overlap in your result instead of forcing it.
 - Read the RELEVANT PROJECT/USER EXPERIENCE notes first. Before figuring out how to launch/build/test/debug in this repo, run memory_search with a focused query.
@@ -1517,9 +1518,14 @@ export class TaskService {
             delta: event.toolName === "shell" ? summarizeCommandDiff(event.commandText, success.commandText) : "",
           }
         : null;
+      // The closest-match hint differs per call; group failed matches without it.
+      const groupText =
+        event.toolName === "edit_file"
+          ? event.diagnostics.split(/ (?:Closest text in the file,|No similar text found in this file;)/)[0]!
+          : event.diagnostics;
       const key = [
         event.operationFamily || event.toolName,
-        event.diagnostics.toLowerCase().replace(/\d+/g, "#").slice(0, 400),
+        groupText.toLowerCase().replace(/\d+/g, "#").slice(0, 400),
       ].join("|");
       const existing = groups.get(key);
       if (existing) {

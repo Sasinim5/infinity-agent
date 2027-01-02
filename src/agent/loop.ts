@@ -44,7 +44,8 @@ export interface AgentLoopOptions {
   tools: ToolRegistry;
   baseMessages: ChatMessage[];
   maxSteps: number;
-  /** Consecutive-failure streak breaker per tool (per turn): at `streakWarn`
+  /** Consecutive-failure streak breaker per tool (per turn; edit_file is
+      counted per file, at most one failure per step): at `streakWarn`
       failures a change-strategy notice is appended to the tool result; at
       `streakBlock` further calls to that tool are refused for the rest of the
       turn. Defaults 3 / 5. */
@@ -548,10 +549,13 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
   let toolCallCount = 0;
   let finishedSteps = 0;
   const seenToolErrors = new Set<string>();
-  // Failure-streak breaker: per-tool consecutive failures this turn (success resets).
+  // Failure-streak breaker: consecutive failures this turn (success resets).
+  // Keyed by tool, except edit_file which is keyed by file so one bad file does
+  // not disable edits elsewhere. Edits sent in one step cannot react to each
+  // other's errors, so a step adds at most one failure per file.
   const streakWarn = Math.max(2, options.streakWarn ?? 3);
   const streakBlock = Math.max(streakWarn + 1, options.streakBlock ?? 5);
-  const failStreak = new Map<string, number>();
+  const failStreak = new Map<string, { count: number; step: number }>();
   const injectedConventionIds = new Set<number>();
   const conventionsCwd = options.conventions?.cwd ?? "";
   let conventionRunTokenBudgetRemaining = 6000;
@@ -798,14 +802,23 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
         name: call.function.name,
         argumentsText: call.function.arguments,
       });
-      const priorFails = failStreak.get(call.function.name) ?? 0;
+      const editPath = normalizedTool === "edit_file" ? touchedPaths[0] : undefined;
+      const streakKey = editPath
+        ? `edit_file\n${normalizeConventionPathKey(editPath, conventionsCwd)}`
+        : call.function.name;
+      const streakLabel = editPath ? `"edit_file" on ${editPath}` : `"${call.function.name}"`;
+      const priorStreak = failStreak.get(streakKey);
+      const priorFails = priorStreak?.count ?? 0;
+      const countedThisStep = editPath !== undefined && priorStreak?.step === step;
       let result: Awaited<ReturnType<ToolRegistry["run"]>>;
-      if (priorFails >= streakBlock) {
+      if (priorFails >= streakBlock && !countedThisStep) {
         result = {
           ok: false,
           output:
-            `blocked by the failure-streak breaker: "${call.function.name}" already failed ${priorFails} times this turn. ` +
-            `Further calls to it are disabled for this turn — work around it with other tools, or conclude and report the blocker.`,
+            `blocked by the failure-streak breaker: ${streakLabel} already failed ${priorFails} times this turn. ` +
+            (editPath
+              ? "Further edits to this file are disabled for this turn; other files can still be edited. Conclude and report the blocker if this file is required."
+              : "Further calls to it are disabled for this turn — work around it with other tools, or conclude and report the blocker."),
           durationMs: 0,
           isError: true,
           executed: false,
@@ -832,13 +845,22 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       let output = result.output;
       let lastErrorLine = "";
       if (!result.ok) {
-        const streak = priorFails + 1;
-        failStreak.set(call.function.name, streak);
+        const streak = countedThisStep ? priorFails : priorFails + 1;
+        // A call refused by the breaker must not open a new step for the file.
+        if (result.executed !== false || priorFails < streakBlock) {
+          failStreak.set(streakKey, { count: streak, step });
+        }
         lastErrorLine = (result.output.split(/\r?\n/)[0] ?? "").slice(0, 140);
-        if (streak === streakWarn) {
-          output += `\n\n[System] "${call.function.name}" has failed ${streak} times in a row this turn. Do NOT retry the same approach — switch tools, change the arguments materially, or explain the blocker in your final answer.`;
+        if (countedThisStep) {
+          // Already counted (and warned about) in this step.
+        } else if (streak === streakWarn) {
+          output +=
+            `\n\n[System] ${streakLabel} has failed ${streak} times in a row this turn. ` +
+            (editPath
+              ? "Re-read the file now and copy old_string exactly from that output, one small edit at a time."
+              : "Do NOT retry the same approach — switch tools, change the arguments materially, or explain the blocker in your final answer.");
         } else if (streak === streakBlock) {
-          output += `\n\n[System] "${call.function.name}" reached the failure-streak limit (${streakBlock}); further calls to it are blocked for this turn.`;
+          output += `\n\n[System] ${streakLabel} reached the failure-streak limit (${streakBlock}); further ${editPath ? "edits to this file" : "calls to it"} are blocked for this turn.`;
           try {
             options.onStreakTrip?.({
               toolName: call.function.name,
@@ -851,7 +873,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
           }
         }
       } else {
-        failStreak.delete(call.function.name);
+        failStreak.delete(streakKey);
         try {
           options.onToolSucceeded?.({
             toolName: call.function.name,

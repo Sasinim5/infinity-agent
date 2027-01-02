@@ -1,3 +1,4 @@
+import { describeClosestMatch } from "./edit-match";
 import type { TaskErrorReviewItem } from "../tasks/service";
 import { constants as fsConstants } from "node:fs";
 import {
@@ -1311,12 +1312,16 @@ export class ToolRegistry {
         type: "function",
         function: {
           name: "edit_file",
-          description: "Edit a file by exact string replacement",
+          description:
+            "Edit a file by exact string replacement. old_string must match exactly one place, character for character (including tabs and spaces): copy it from your most recent read of the file, never from memory, and keep it as short as is still unique. Make only a few edits to the same file per step; after a failed match, fix old_string from the text in the error or re-read the file.",
           parameters: {
             type: "object",
             properties: {
               path: { type: "string" },
-              old_string: { type: "string" },
+              old_string: {
+                type: "string",
+                description: "Exact text copied from the file, without read_file's line-number prefixes",
+              },
               new_string: { type: "string" },
             },
             required: ["path", "old_string", "new_string"],
@@ -1330,6 +1335,10 @@ export class ToolRegistry {
         const newString = this.readString(args, "new_string");
         if (typeof oldString !== "string" || typeof newString !== "string") {
           throw new Error("old_string and new_string are required");
+        }
+        // An empty needle matches everywhere and would never end the search below.
+        if (oldString === "") {
+          throw new Error("old_string must not be empty; use write_file to create or overwrite a file");
         }
 
         const original = await readFile(absolutePath, "utf8");
@@ -1355,14 +1364,25 @@ export class ToolRegistry {
         if (matches.length !== 1) {
           const lineNumbers = matches.map((idx) => parseLineNumberAt(normalizedSource, idx));
           if (matches.length === 0) {
-            throw new Error("exact unique match required, found 0 matches at lines (none)");
+            // Keep the first line constant: error de-duplication and failure
+            // observations key on it.
+            const closest = describeClosestMatch(normalizedSource, normalizedOld);
+            throw new Error(
+              "exact unique match required, found 0 matches at lines (none)\n" +
+                (closest ?? "No similar text found in this file; check the path and re-read the file."),
+            );
           }
           throw new Error(
             `exact unique match required, found ${matches.length} matches at lines ${lineNumbers.join(", ")}`,
           );
         }
 
-        const replaced = normalizedSource.replace(normalizedOld, normalizedNew);
+        // Not String.replace: it would expand $&, $$ and similar in new_string.
+        const matchStart = matches[0]!;
+        const replaced =
+          normalizedSource.slice(0, matchStart) +
+          normalizedNew +
+          normalizedSource.slice(matchStart + normalizedOld.length);
         const keepCrlf = original.includes("\r\n");
         const nextContent = keepCrlf ? replaced.replace(/\n/g, "\r\n") : replaced;
         this.writeGate?.(absolutePath);

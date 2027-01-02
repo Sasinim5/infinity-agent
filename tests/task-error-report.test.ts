@@ -666,3 +666,23 @@ describe("task error report", () => {
   });
 
 });
+
+test("failed edit matches stay one error even though their hints differ", async () => {
+  const store = await makeStore();
+  const { sessionId, topicId } = seed(store);
+  const service = makeTaskService({ store, memory: makeMemory(store) });
+  const { userMessageId } = await seedTaskAttempt(store, sessionId, topicId);
+  const ids = { sessionId, topicId, userMessageId };
+  const head = "exact unique match required, found 0 matches at lines (none)\n";
+  for (const hint of [
+    "Closest text in the file, lines 3-3 (nothing was edited):\n<<<\nalpha\n>>>",
+    "Closest text in the file, lines 9-9 (nothing was edited):\n<<<\nbravo\n>>>",
+    "No similar text found in this file; check the path and re-read the file.",
+  ]) {
+    addEvent(store, ids, "edit_file", { path: "a.ts", old_string: hint, new_string: "x" }, head + hint, 1);
+  }
+  const { errors } = (service as any).collectTaskErrors(topicId, userMessageId);
+  expect(errors).toHaveLength(1);
+  expect(errors[0].occurrences).toBe(3);
+  expect(errors[0].diagnostics).toContain("alpha");
+});
